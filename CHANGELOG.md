@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.35.13
+
+**An assistant is a visitor.** A growing share of a website's visitors are not people: a customer's
+shopping assistant comparing prices, a browsing agent booking a table, someone's AI asked to "find a
+plumber near me and get a quote". They trip on things a person never notices, so the read-only
+audit now reports a third kind, **for assistants**, beside *broken* and *worth a look* — three
+counts, never merged. What it reads, from the page as rendered, the HTML as served and robots.txt:
+a bot check standing in front of the page (named by vendor when the page says so — and a 403 that
+is really a bot check now says so in the audit's own error); robots.txt turning away the assistants
+that act for a person (ChatGPT-User, Claude-User, Perplexity-User, …; training crawlers are
+deliberately not mentioned — keeping those out is a choice about a corpus, not about customers);
+no schema.org data, so nothing says in a form a machine reads what the business is or sells;
+clickable things that are not a button or a link, which an assistant, a screen reader and the Tab
+key all miss; email, phone, name and address fields with no `autocomplete` hint; a homepage with no
+phone, email, contact, booking or shop link and no form; and pages that arrive empty and are drawn
+by JavaScript. The run detail, the Findings view, the chat, the CLI and the MCP tool each show the
+list under its own heading, and the pill reads `3 issues · 1 to notice · 2 for assistants`.
+Whether an assistant can *finish* a purchase or a booking takes clicks, and the audit's "not
+checked" says exactly that instead of guessing (ADR-0014).
+
+**A returning owner lands on their brands.** Opening the Studio with brands kept lands on the Brands
+list once, instead of on the first repository.
+
 ## 0.35.12
 
 **A brand is kept, and the change is the news.** The map you make of a brand is kept — its

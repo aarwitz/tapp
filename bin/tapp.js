@@ -467,7 +467,7 @@ function safeCommandUsage(verb) {
     app: "tapp app [repo] [--no-open] [--port PORT] [--connect [https://app.runtapp.com]]\n  --connect: drive this machine from the hosted Studio in your browser; everything still runs here",
     report: "tapp report [captureId|latest]\n  --journeys: list the journeys you own and how each one's last check went (exit 1 if any is failing)\n    Add --studio https://app.runtapp.com (or $TAPP_STUDIO) with a token from the Studio's “Your coding agent” card ($TAPP_TOKEN) to ask your hosted Studio.",
     feedback: "tapp feedback \"short title\" [--body TEXT|--body-file FILE] [--type bug|idea|question] [--capture ID|latest|none] [--as human] [--submit] [--json]\n  Drafts a public GitHub issue on aarwitz/tapp about tapp itself; --submit files it with the authenticated gh CLI.\n  Exit codes: 0 drafted or filed · 1 gh submission failed · 2 usage error",
-    audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages). Writes a capture with screenshots, evidence and report.html.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
+    audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  Also says, apart from defects, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see).\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages). Writes a capture with screenshots, evidence and report.html.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
     doctor: "tapp doctor [--json] [--install]\n  --install prebuilds the iOS exploration harness (~2 min; otherwise it builds on first use)\n  Exit codes: 0 environment healthy · 1 blocked (fix ❌ items)",
     install: "tapp doctor --install",
     mcp: "tapp mcp",
@@ -2021,6 +2021,14 @@ switch (command) {
           const findings = site.pages.flatMap((p) => p.findings);
           if (!site.error && !findings.length) console.log("   ✅ Nothing broken observed. Nothing was clicked — this is not a pass on behaviour.");
           for (const finding of findings) console.log(`   ${finding.severity === "high" || finding.severity === "critical" ? "🔴" : finding.severity === "medium" ? "🟠" : "🟡"} [${finding.type}] ${finding.title}`);
+          // Not defects, and not in the exit code: what a person would notice, and what an
+          // assistant acting for a customer meets. Two more counts the defect count never absorbs.
+          if (site.observationCount) console.log(`   👀 ${site.observationCount} thing(s) a person would notice — listed in report.html`);
+          const forAssistants = site.forAssistants || [];
+          if (forAssistants.length) {
+            console.log(`   🤖 For assistants (not defects): ${forAssistants.length} thing(s) an assistant acting for a customer meets`);
+            for (const item of forAssistants) console.log(`      🤖 [${item.type}] ${item.title}`);
+          }
           if (site.robotsBlocked?.length) console.log(`   robots.txt kept ${site.robotsBlocked.length} page(s) out of the crawl`);
           if (site.capture) console.log(`   📁 ${site.capture.path}\n   📄 ${site.capture.report}`);
         }

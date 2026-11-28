@@ -241,11 +241,16 @@
       <section class="workspace-view" data-view-panel="runs">
         <div class="view-heading simple"><div><p class="eyebrow">Runs</p><h1>Every run, with its evidence</h1><p>Release checks, explorations and read-only website audits. Each opens the report page the engine wrote.</p></div><button class="primary" id="run-gate" data-repo-only>Run release gate</button></div>
         <section class="panel section audit-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">Website</p><h2>Audit a website — read-only</h2><p>Up to twenty pages, nothing clicked. Safe on production or a site you do not own; no release verdict without source.</p></div></div>
+          <div class="section-heading compact"><div><p class="eyebrow">Website</p><h2>Audit a website — read-only</h2><p>Up to twenty pages, nothing clicked. Safe on production or a site you do not own; no release verdict without source. Says what is broken, what a person would notice, and what an assistant acting for a customer meets — three lists, never one number.</p></div></div>
           <form class="audit-form" id="runs-audit-form">
             <label class="field"><span>Website URL</span><input id="audit-url" name="url" type="url" inputmode="url" placeholder="https://example.com" required autocomplete="off"></label>
             <button class="primary" type="submit" id="audit-start">Audit read-only</button>
           </form>
+        </section>
+        <!-- Brands kept to come back to (ADR-0013): each with its last map and what changed. -->
+        <section class="panel section hidden" id="brands-panel">
+          <div class="section-heading compact"><div><p class="eyebrow">Brands</p><h2>What you keep an eye on <i id="brand-count" class="zero">0</i></h2><p id="brands-note">A brand you mapped is kept with its surfaces and how each looked. Check it again any time; what changed is the news.</p></div></div>
+          <div id="brands-list"><div class="empty">No brands yet. Map one from a name or a website.</div></div>
         </section>
         <section class="panel section hidden" id="actors-panel">
           <div class="section-heading compact"><div><p class="eyebrow">Test accounts</p><h2>What tapp can sign in as <i id="actor-count" class="zero">0</i></h2><p>Kept encrypted. Shown here is only the name and whether a password or a signed-in session is held — never the values. Forget one and tapp will ask again next time.</p></div></div>
@@ -276,11 +281,6 @@
             <div><p class="eyebrow">Your agent</p><h2>Who drives tapp from the chat</h2><p>tapp signs you in to nothing and holds no token: it finds the coding agent you already signed in to on this machine and drives it on your own plan. In the chat it gets tapp's tools and reading the project — never a shell, never an edit.</p></div>
           </div>
           <div id="engines-list"><div class="empty">Checking this machine…</div></div>
-        </section>
-        <!-- Brands kept to come back to (ADR-0013): each with its last map and what changed. -->
-        <section class="panel section hidden" id="brands-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">Brands</p><h2>What you keep an eye on <i id="brand-count" class="zero">0</i></h2><p id="brands-note">A brand you mapped is kept with its surfaces and how each looked. Check it again any time; what changed is the news.</p></div></div>
-          <div id="brands-list"><div class="empty">No brands yet. Map one from a name or a website.</div></div>
         </section>
         <section class="panel section" id="journeys-panel">
           <div class="section-heading compact"><div><p class="eyebrow">Journeys</p><h2>What this app has proven <i id="journey-count" class="zero">0</i></h2><p id="journeys-note">Each replays exactly as written — no model, no key. Keep one from any run that got somewhere; run it any time to prove it still works.</p></div></div>

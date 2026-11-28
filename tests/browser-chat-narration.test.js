@@ -41,6 +41,12 @@ test.describe("chat narration", () => {
     const gate = summarize("gate", { report: { gate: { outcome: "pass", reasons: ["All 3 contracts replayed"] } } });
     includes(gate, { tone: "ready", pill: "✓ Ready to merge" });
     assert.match(summarize("audit", { pagesAudited: 4, issueCount: 0 }).pill, /Nothing broken/);
+  // The third count is its own words, never folded into "issues".
+  const assistants = summarize("audit", { pagesAudited: 1, issueCount: 0, forAssistantsCount: 2 });
+  assert.equal(assistants.pill, "Nothing broken · 2 for assistants");
+  assert.match(assistants.text, /An assistant acting for a customer .* would meet 2 things/);
+  assert.match(assistants.text, /“For assistants”/);
+  assert.match(summarize("audit", { pagesAudited: 1, issueCount: 3, observationCount: 1, forAssistantsCount: 1 }).pill, /^3 issues · 1 to notice · 1 for assistants$/);
     assert.match(summarize("explore-build", { headline: "Explored 6 screens", screensExplored: 6, actionsPerformed: 20, findings: [] }).text, /not a release decision/);
     assert.doesNotMatch(JSON.stringify(gate), /\b\d{2,3}\/100\b/);
   });

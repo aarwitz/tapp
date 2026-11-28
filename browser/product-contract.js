@@ -41,5 +41,6 @@ export const customerProductContract = Object.freeze({
     "Findings groups for reading only: every finding the engine reported is inside exactly one group, and grouping never changes what was found or how a finding is identified.",
     "Coverage draws only transitions the engine recorded. A screen it reached with no recorded way in is shown as such, never implied to follow from the screen drawn beside it.",
     "The Platforms view states what this machine can start, computed from the machine; a platform with no driver says so in those words and is never described as needing different hardware.",
+    "A read-only audit keeps three kinds apart and never merges their counts: broken (structural defects), worth a look (what a person would notice), and for assistants (what an assistant acting for a customer meets — ADR-0014). The third is read from the page like the others; whether an assistant can finish a purchase is never claimed without clicks.",
   ],
 });

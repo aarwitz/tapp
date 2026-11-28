@@ -287,6 +287,8 @@ function listAudits(limit = 50, owner = null, hosted = false) {
       // Things a person would notice and not like — carried through so the run detail can show
       // them under "Worth a look", apart from the defect count.
       observations: (summary.observations || []).slice(0, 60), observationCount: summary.observationCount ?? (summary.observations || []).length,
+      // And the third kind — what an assistant acting for a customer meets — under "For assistants".
+      forAssistants: (summary.forAssistants || []).slice(0, 60), forAssistantsCount: summary.forAssistantsCount ?? (summary.forAssistants || []).length,
     });
   }
   return audits.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
@@ -683,8 +685,8 @@ export function withAuditPageUrls(audit) {
   }
   const label = value => urls.get(value) || value;
   const located = item => ({ ...item, ...(item.pages ? { pages: item.pages.map(label) } : {}), ...(item.screen ? { screen: label(item.screen) } : {}) });
-  return { ...audit, issues: (audit.issues || []).map(located), observations: (audit.observations || []).map(located),
-    pages: (audit.pages || []).map(page => ({ ...page, findings: (page.findings || []).map(located), observations: (page.observations || []).map(located) })),
+  return { ...audit, issues: (audit.issues || []).map(located), observations: (audit.observations || []).map(located), forAssistants: (audit.forAssistants || []).map(located),
+    pages: (audit.pages || []).map(page => ({ ...page, findings: (page.findings || []).map(located), observations: (page.observations || []).map(located), forAssistants: (page.forAssistants || []).map(located) })),
   };
 }
 

@@ -27,7 +27,7 @@ function apiRoute(route) {
 
 const state = {
   csrf: "", session: null, project: null, audits: [], explores: [], activeJob: null, activeView: "overview",
-  selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, brands: [], frameTimer: null, pendingInput: null,
+  selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, brands: [], landedOnBrands: false, frameTimer: null, pendingInput: null,
   chatCollapsed: false, shotScreens: new Set(), lastShotAt: 0,
 };
 {
@@ -915,6 +915,17 @@ function renderObservations(audit) {
     <ul class="detail-list">${observations.slice(0, 40).map((o) => `<li><b>${esc(o.severity)}</b> · ${esc(o.title)}${o.pages?.length > 1 ? ` <small>(${o.pages.length} pages)</small>` : ""}</li>`).join("")}</ul>`;
 }
 
+// The third kind, also not a defect: what a shopping or browsing assistant acting for a customer
+// meets on the site — a bot check, no schema.org data, a clickable <div> it cannot see. Kept
+// apart from issues and from what a person notices, because a person never meets any of it.
+function renderForAssistants(audit) {
+  const items = audit.forAssistants || [];
+  if (!items.length) return "";
+  return `<h3>For assistants <i class="zero">${items.length}</i></h3>
+    <p class="muted">Not broken — what an assistant acting for a customer meets here, read from the page. Whether one can finish a purchase or a booking takes clicks: explore the site for that.</p>
+    <ul class="detail-list">${items.slice(0, 40).map((o) => `<li><b>${esc(o.severity)}</b> · ${esc(o.title)}${o.pages?.length > 1 ? ` <small>(${o.pages.length} pages)</small>` : ""}</li>`).join("")}</ul>`;
+}
+
 function renderRuns() {
   renderAdmin();
   renderAlerts();
@@ -963,7 +974,7 @@ function renderRunDetail(run) {
     const counts = audit.findingCounts || {};
     const issues = audit.issues || [];
     $("#run-detail").innerHTML = `<div class="run-detail-head"><div><p class="eyebrow">READ-ONLY AUDIT</p><h2>${esc(audit.url)}</h2><small><code>${esc(audit.id)}</code> · ${compactDate(audit.createdAt)} · nothing was clicked</small></div>${evidenceLink(audit.id, "Visual report")}</div>
-      <p class="muted read-only-note">This pass only <b>looks</b>: it never presses, types or submits, so a pop-up stays where it is and anything behind a click was not seen.${state.session?.access === "anonymous" ? " Sign in and tapp goes inside instead — it gets past pop-ups, clicks the controls, and asks you for a test account when it meets a sign-in." : " Put a URL in the prompt and tapp goes inside instead."}</p><div class="run-stats"><div><strong>${audit.pagesAudited || 0}</strong><small>pages</small></div><div><strong>${issues.length}</strong><small>distinct issues</small></div><div><strong>${counts.high || 0}</strong><small>high</small></div><div><strong>${counts.medium || 0}</strong><small>medium</small></div></div><h3>Issues</h3>${issues.length ? `<ul class="detail-list">${issues.slice(0, 40).map((issue) => `<li><b>${esc(issue.severity)}</b> · ${esc(issue.title)}${issue.pages?.length > 1 ? ` <small>(${issue.pages.length} pages)</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken was observed. This says the pages are served without structural defects, not that the site works.</p>'}${renderObservations(audit)}${detailLists(audit)}`;
+      <p class="muted read-only-note">This pass only <b>looks</b>: it never presses, types or submits, so a pop-up stays where it is and anything behind a click was not seen.${state.session?.access === "anonymous" ? " Sign in and tapp goes inside instead — it gets past pop-ups, clicks the controls, and asks you for a test account when it meets a sign-in." : " Put a URL in the prompt and tapp goes inside instead."}</p><div class="run-stats"><div><strong>${audit.pagesAudited || 0}</strong><small>pages</small></div><div><strong>${issues.length}</strong><small>distinct issues</small></div><div><strong>${counts.high || 0}</strong><small>high</small></div><div><strong>${counts.medium || 0}</strong><small>medium</small></div></div><h3>Issues</h3>${issues.length ? `<ul class="detail-list">${issues.slice(0, 40).map((issue) => `<li><b>${esc(issue.severity)}</b> · ${esc(issue.title)}${issue.pages?.length > 1 ? ` <small>(${issue.pages.length} pages)</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken was observed. This says the pages are served without structural defects, not that the site works.</p>'}${renderObservations(audit)}${renderForAssistants(audit)}${detailLists(audit)}`;
     return;
   }
   if (run.kind === "explore") {
@@ -999,6 +1010,7 @@ function runSections(run) {
     return [
       { id: "issues", title: "Broken", note: "Structural defects the pages were served with.", empty: "Nothing broken was observed. That says the pages are served without structural defects, not that the site works.", items: (run.audit?.issues || []).map(page) },
       { id: "observations", title: "Worth a look", note: "Not broken — things a person would notice and may not like.", empty: "", items: (run.audit?.observations || []).map(page) },
+      { id: "assistants", title: "For assistants", note: "Not broken — what an assistant acting for a customer meets, read from the page; finishing a purchase takes clicks.", empty: "", items: (run.audit?.forAssistants || []).map(page) },
     ];
   }
   const report = run.kind === "explore" ? run.explore?.report : run.report;
@@ -1428,6 +1440,9 @@ function renderProject() {
     renderOwnedLink();
     if ((state.journeys?.length || state.audits.length || state.explores.length) && state.activeView === "runs") { showProduct(); renderRuns(); return; }
     if (state.promptRun) { showProduct(); renderRuns(); renderDeviceChrome(); renderChat(); return; }
+    // A returning owner with kept brands lands on them, once per visit (ADR-0013): the Brand is
+    // the home, the prompt is one press away under "Test something else".
+    if (!state.landedOnBrands && state.brands?.length) { state.landedOnBrands = true; showProduct(); activateView("runs"); renderRuns(); renderBrands(); return; }
     showPrompt();
     renderRuns();
     return;

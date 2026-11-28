@@ -53,7 +53,7 @@ modes; on a laptop most of them say "ready".
 |---|---|---|
 | Overview | The **stage**: the device as large as the window allows, in its platform's aspect ratio (phone portrait for iOS and Android, browser landscape for web), showing the live frame or the newest screenshot the run wrote. The **chat** floats over its corner on a translucent ground, collapses to a pill, and narrates the engine's own progress log one emoji-led line at a time (👆 Tapped, ⌨️ Typed, 🔐 Signed in, 📍 Opened, 🧭 Reached, 📸 screenshots inline), then attaches the recording and `report.html` and ends with a pill — `✓ Ready to merge`, `× Do not merge`, `◐ Inconclusive`, or for an exploration its counts — and the headline. Nothing is generated after the fact and nothing is a score. Below the stage: the detected targets (an explicit choice when there are several), the live-session controls, and the current decision from the last gate. | `open`, `initialize` (inspect, then build + explore), `explore-build`, live session `start / act / save-flow / end`, release check |
 | Runs | Every run on this repository, every exploration started from the prompt, and every read-only website audit, newest first; each opens its evidence page. A URL field runs an audit from here. | `gate`, `audit` |
-| Findings | What the selected run reported, **grouped by kind** and worst first: one row per kind with the count of places it covers (`Hard to read · 34 · 4 screens`), opening onto every individual place. The engine's identity for a finding is `type|screen|target`, so one site-wide problem arrives as dozens of lines and buries the two worth fixing; grouping is a reading aid in the view and drops nothing — every finding is inside exactly one group. A read-only audit's two kinds stay apart, as the engine draws them: **Broken** (structural defects) and **Worth a look** (not broken; what a person would notice). Never a verdict. | — |
+| Findings | What the selected run reported, **grouped by kind** and worst first: one row per kind with the count of places it covers (`Hard to read · 34 · 4 screens`), opening onto every individual place. The engine's identity for a finding is `type|screen|target`, so one site-wide problem arrives as dozens of lines and buries the two worth fixing; grouping is a reading aid in the view and drops nothing — every finding is inside exactly one group. A read-only audit's three kinds stay apart, as the engine draws them: **Broken** (structural defects), **Worth a look** (not broken; what a person would notice) and **For assistants** (not broken; what an assistant acting for a customer meets — ADR-0014). Never a verdict. | — |
 | Coverage | The screens the selected run reached, in columns by distance from the screen it started on, each a card with the still the run wrote and the actions that led on from it (`tap "Pricing" → Pricing`). Built from the `ui-map.json` the engine writes into every capture: `nodes` are screens, `edges` the recorded transitions. Only recorded transitions are drawn — a screen reached with no recorded way in gets its own column and says so, and a run with no transitions at all (a read-only audit clicks nothing) is a plain grid of what it opened, with the reason stated. | — |
 
 A **website audit** is `explore --read-only`: up to twenty same-origin pages (twelve by default) are rendered and read —
@@ -61,7 +61,14 @@ dead controls, broken images/assets/links, failed requests, JS exceptions, mixed
 horizontal overflow — and nothing is clicked, typed, submitted or hovered, so it is safe on
 production or a site you do not own. A website has no source revision, so it has no release
 verdict; the audit says what it checked and what it could not (its detectors were qualified on 25
-real small-business sites in October 2026; the remaining findings were verified by hand).
+real small-business sites in October 2026; the remaining findings were verified by hand). It reports
+three kinds and never merges their counts: **broken**, **worth a look** (what a person would notice
+— faint text, a button too small for a thumb, lorem ipsum), and **for assistants** (what a shopping
+or browsing assistant acting for a customer meets — a bot check in front of the page, robots.txt
+turning assistants away, no schema.org data, a clickable `<div>` it cannot see, unhinted form
+fields, no way to act from the homepage, a page that is empty until JavaScript runs; ADR-0014,
+`mcp-server/src/agent-readiness.js`). Whether an assistant can *finish* a purchase is never claimed:
+that needs clicks, and the audit's "not checked" list says so.
 
 ## What was removed, and where it lives instead
 

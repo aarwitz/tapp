@@ -23,6 +23,7 @@ import { writeHtmlReport } from "./html-report.js";
 import { buildUiMapFromMarkers, writeUiMap } from "./ui-map.js";
 import { writeCaptureProvenance } from "./capture-provenance.js";
 import { passiveUrlRisk } from "./business-observation.js";
+import { collectAgentReadiness, agentReadinessFindings, robotsKeepsAssistantsOut, challengeVendor, servedText, ASSISTANT_SCOPE } from "./agent-readiness.js";
 
 const require = createRequire(import.meta.url);
 const VERSION = (() => { try { return require("../../package.json").version; } catch { return "0.0.0"; } })();
@@ -34,7 +35,7 @@ const LINK_CHECK_TIMEOUT_MS = 10_000;
 
 // What an audit does and does not look at. Spelled out so a report never borrows the exploration
 // run's "checked for" list and claims clicks that never happened.
-export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1, wiringUnverifiable = [] } = {}) {
+export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1, wiringUnverifiable = [], botChecks = 0 } = {}) {
   const checkedFor = [
     "controls that were never alive: dead in-page anchors, placeholder links, aria-controls naming nothing, buttons with no handler/form/link",
     "images that failed to load",
@@ -42,6 +43,7 @@ export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1,
     "uncaught JavaScript exceptions during page load",
     "mixed content (http:// resources on an https:// page)",
     "page wider than its viewport (horizontal scrolling) and a missing viewport meta tag",
+    ASSISTANT_SCOPE.checked,
   ];
   if (linksChecked.total) {
     checkedFor.push(linksChecked.total > linksChecked.checked
@@ -50,6 +52,7 @@ export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1,
   }
   const notChecked = [
     "anything that needs a click: nothing was pressed, typed, submitted, or hovered (run `tapp explore` on an environment you own for that)",
+    ASSISTANT_SCOPE.notChecked,
     "off-site links (only same-origin links are fetched; outbound reachability is an explore check)",
     "app-specific business logic, content accuracy, privacy, brand, visual quality",
     pages > 1 ? `pages beyond the ${pages} audited` : "pages other than the one audited (pass --pages N to crawl same-origin links)",
@@ -58,6 +61,7 @@ export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1,
     const reasons = [...new Set(wiringUnverifiable)];
     notChecked.unshift(`dead controls and placeholder links on ${wiringUnverifiable.length} page(s) where the check would accuse working controls: ${reasons.join("; ")}`);
   }
+  if (botChecks) notChecked.unshift(ASSISTANT_SCOPE.botChecks(botChecks));
   return { checkedFor, notChecked };
 }
 
@@ -245,7 +249,15 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
 
   try {
     const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: bounded });
-    if (response && response.status() >= 400) throw new Error(`Could not open ${target.href}: HTTP ${response.status()}`);
+    if (response && response.status() >= 400) {
+      // A 403 that is really a bot check is the agent-readiness finding of the whole site: say
+      // which wall it was, because an assistant acting for a customer meets the same one.
+      const html = await response.text().catch(() => "");
+      const vendor = challengeVendor(html, { title: (html.match(/<title[^>]*>([^<]*)/i) || [])[1] || "", text: servedText(html) });
+      throw new Error(`Could not open ${target.href}: HTTP ${response.status()}${vendor ? ` — ${vendor} stood in front of the page; an assistant acting for a customer meets the same wall` : ""}`);
+    }
+    // The document as served, for the checks that compare it with the page as drawn.
+    const servedHtml = response ? await response.text().catch(() => "") : "";
     await waitForWebStability(page, { timeoutMs: Math.min(5_000, bounded) });
 
     const controls = await auditStructuralControls(page);
@@ -270,8 +282,11 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
         target: overlay.heading || overlay.buttons[0] || "overlay",
       });
     }
+    // What an assistant acting for a customer meets on this page — a third kind, apart from
+    // defects and from what a person would notice. See agent-readiness.js.
+    const forAssistants = agentReadinessFindings(await collectAgentReadiness(page, { servedHtml, isHome: target.pathname === "/" }));
     const screen = target.pathname + target.search;
-    for (const f of [...findings, ...observations]) { f.screen = screen; if (!f.url) f.url = page.url(); }
+    for (const f of [...findings, ...observations, ...forAssistants]) { f.screen = screen; if (!f.url) f.url = page.url(); }
 
     // Where this page's screenshot landed, so a live viewer can show the page being audited
     // instead of an empty panel. Absolute, because that is what the progress channel forwards.
@@ -288,7 +303,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
       framePath = path.join(capture.dir, `frame_${capture.states}.png`);
       await page.screenshot({ path: framePath }).catch(() => { framePath = statePath; });
       capture.emit("STATE", { screen, url: page.url(), elements: controls.controlCount, role: "page", controls: controls.dead.map((d) => d.label).filter(Boolean).slice(0, 40), inputs: [], settled: true, screenshot: stateName });
-      for (const f of [...findings, ...observations]) {
+      for (const f of [...findings, ...observations, ...forAssistants]) {
         if (f.selector) {
           capture.evidence += 1;
           const name = `evidence_${capture.evidence}_${slug(f.type)}.png`;
@@ -298,12 +313,14 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
         capture.emit("ISSUE", { type: f.type, severity: f.severity, ...(f.category ? { category: f.category } : {}), title: f.title, screen, ...(f.target ? { target: f.target } : {}), url: f.url, ...(f.evidence ? { evidence: f.evidence } : {}) });
       }
     }
-    for (const f of [...findings, ...observations]) delete f.selector;
+    for (const f of [...findings, ...observations, ...forAssistants]) delete f.selector;
 
     return {
       url: page.url(),
       title: controls.title,
       observations,
+      forAssistants,
+      ...(forAssistants.some((f) => f.type === "bot_check") ? { botCheck: true } : {}),
       ...(observationOnly ? { visibleText: await page.locator("body").innerText({ timeout: bounded }).then(text => text.slice(0, 12000)).catch(() => ""),
         visibleTextLimit: 12000 } : {}),
       ...(page.video() ? { recording: path.basename(await page.video().path()) } : {}),
@@ -338,14 +355,14 @@ export function auditCaptureId(now = new Date()) {
   return `web-audit-${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
 }
 
-function finalizeCapture(capture, { startUrl, pages, findings, robotsBlocked, linksChecked, observationLimits = [], skippedLinks = [], wiringUnverifiable = [] }) {
+function finalizeCapture(capture, { startUrl, pages, findings, robotsBlocked, linksChecked, observationLimits = [], skippedLinks = [], wiringUnverifiable = [], botChecks = 0 }) {
   capture.emit("COMPLETE", { actions: 0, screens: pages.length, credentialsProvided: false, credentialsUsed: false, timedOut: false, stop: "audit-complete", readOnly: true, robotsBlocked });
   capture.close();
   const markers = path.join(capture.dir, "ocqa-markers.txt");
   const report = buildQaReport(markers, { platform: "web", target: startUrl });
   if (!report) return null;
   // The exploration report's coverage floor and wording assume clicks; an audit has none by design.
-  const scope = auditScope({ linksChecked, pages: pages.length, wiringUnverifiable });
+  const scope = auditScope({ linksChecked, pages: pages.length, wiringUnverifiable, botChecks });
   const counts = report.deterministicFindingCounts || report.findingCounts || { critical: 0, high: 0, medium: 0, low: 0 };
   Object.assign(report, {
     kind: "tapp-structural-audit",
@@ -446,13 +463,13 @@ export async function auditWebSite({
     await installWebListenerTracking(context);
     if (capture) capture.emit("CONTEXT", { ...(String(device || "").trim() ? { device: String(device).trim() } : {}), viewport: contextOptions.viewport, deviceScaleFactor: contextOptions.deviceScaleFactor ?? 1, mode: "audit", readOnly: true });
 
+    // robots.txt is read for every audit: it decides what a crawl may open, and it is the first
+    // thing an assistant reads about a site (agent-readiness.js).
     let robots = [];
-    if (maxPages > 1 || observationOnly) {
-      try {
-        const res = await context.request.get(new URL("/robots.txt", start).href, { timeout: 5_000, failOnStatusCode: false });
-        if (res.ok()) robots = parseRobots(await res.text());
-      } catch { /* unreachable robots.txt: everything allowed */ }
-    }
+    try {
+      const res = await context.request.get(new URL("/robots.txt", start).href, { timeout: 5_000, failOnStatusCode: false });
+      if (res.ok()) robots = parseRobots(await res.text());
+    } catch { /* unreachable robots.txt: everything allowed */ }
 
     const results = [];
     const robotsBlocked = [];
@@ -511,12 +528,18 @@ export async function auditWebSite({
     await context.close();
     const findings = results.flatMap((r) => r.findings);
     const observations = dedupeSiteIssues(results.flatMap((r) => r.observations || []));
+    // What an assistant acting for a customer meets: robots.txt for the site, then each page.
+    const robotsUrl = new URL("/robots.txt", start).href;
+    const siteForAssistants = agentReadinessFindings(robotsKeepsAssistantsOut((agent) => robotsAllows(robots, "/", agent))).map((f) => ({ ...f, screen: "/", url: robotsUrl }));
+    if (capture) for (const f of siteForAssistants) capture.emit("ISSUE", { type: f.type, severity: f.severity, category: f.category, title: f.title, screen: "/", target: f.target, url: robotsUrl });
+    const forAssistants = dedupeSiteIssues([...siteForAssistants, ...results.flatMap((r) => r.forAssistants || [])]);
+    const botChecks = results.filter((r) => r.botCheck).length;
     const coveredPages = results.filter((r) => r.blockedByOverlay).length;
     const issues = dedupeSiteIssues(findings);
     const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
     for (const f of findings) if (f.severity in bySeverity) bySeverity[f.severity] += 1;
     const wiringUnverifiable = results.map((r) => r.wiringUnverifiable).filter(Boolean);
-    const scope = auditScope({ linksChecked: { total: linksTotal, checked: linksChecked }, pages: results.length, wiringUnverifiable });
+    const scope = auditScope({ linksChecked: { total: linksTotal, checked: linksChecked }, pages: results.length, wiringUnverifiable, botChecks });
     const summary = {
       kind: "tapp-structural-audit",
       readOnly: true,
@@ -539,6 +562,10 @@ export async function auditWebSite({
       observations,
       observationCount: observations.length,
       lookedForAlso: OBSERVATION_SCOPE,
+      // The third kind: what an assistant acting for a customer meets. Never a defect, never
+      // merged with the two counts above.
+      forAssistants,
+      forAssistantsCount: forAssistants.length,
       checkedFor: scope.checkedFor,
       notChecked: [
         ...scope.notChecked,
@@ -550,7 +577,7 @@ export async function auditWebSite({
       capture: null,
     };
     if (capture) {
-      finalizeCapture(capture, { startUrl: start.href, pages: results, findings, robotsBlocked, linksChecked: { total: linksTotal, checked: linksChecked }, observationLimits: [...observationLimits], skippedLinks: [...skippedLinks.values()], wiringUnverifiable });
+      finalizeCapture(capture, { startUrl: start.href, pages: results, findings, robotsBlocked, linksChecked: { total: linksTotal, checked: linksChecked }, observationLimits: [...observationLimits], skippedLinks: [...skippedLinks.values()], wiringUnverifiable, botChecks });
       summary.capture = { id: capture.id, path: capture.dir, report: path.join(capture.dir, "report.html"), provenance };
       fs.writeFileSync(path.join(capture.dir, "audit.json"), JSON.stringify(summary, null, 2));
     }
@@ -572,6 +599,7 @@ export async function auditWebPage({ url, timeoutMs = NAV_TIMEOUT_MS, device = "
     linksChecked: page.linksChecked,
     findings: page.findings,
     observations: page.observations || [],
+    forAssistants: page.forAssistants || [],
     checkedFor: site.checkedFor,
     notChecked: site.notChecked,
     capture: site.capture,

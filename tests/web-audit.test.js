@@ -34,7 +34,7 @@ async function serveSite() {
   };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
-    if (url.pathname === "/robots.txt") { res.writeHead(200, { "content-type": "text/plain" }); return res.end("User-agent: *\nDisallow: /about\n"); }
+    if (url.pathname === "/robots.txt") { res.writeHead(200, { "content-type": "text/plain" }); return res.end("User-agent: *\nDisallow: /about\n\nUser-agent: ChatGPT-User\nDisallow: /\n"); }
     const html = pages[url.pathname];
     if (!html) { res.writeHead(404, { "content-type": "text/plain" }); return res.end("nope"); }
     if (req.method === "HEAD") { res.writeHead(200, { "content-type": "text/html" }); return res.end(); }
@@ -153,6 +153,20 @@ test("crawl: follows same-origin links breadth-first, honours robots.txt, one ca
     assert.ok(files.some((f) => /^state_1_/.test(f)) && files.some((f) => /^state_2_services\.png$/.test(f)), `${files}`);
     const html = fs.readFileSync(path.join(result.capture.path, "report.html"), "utf8");
     assert.match(html, /Read-only audit|without clicking anything/);
+    // The third kind: what an assistant acting for a customer meets. robots.txt turns one away,
+    // no page carries schema.org data — and none of it is a defect or counted as one.
+    const forAssistants = result.forAssistants.map((f) => `${f.type}: ${f.title}`).join("\n");
+    assert.match(forAssistants, /robots_keeps_out: robots\.txt tells 1 assistant acting for a person to stay out \(ChatGPT-User\)/, forAssistants);
+    assert.match(forAssistants, /no_structured_data: Nothing on the page says/, forAssistants);
+    assert.equal(result.forAssistants.find((f) => f.type === "no_structured_data").pages.length, 2, "one line for the site, with the pages it is true of");
+    assert.equal(result.forAssistantsCount, result.forAssistants.length);
+    assert.ok(result.forAssistants.every((f) => f.category === "agent"));
+    assert.ok(!result.issues.some((f) => f.category === "agent"), "never merged into the defect list");
+    assert.equal(result.findingCounts.total, result.pages.reduce((n, p) => n + p.findings.length, 0), "or into the defect count");
+    assert.ok(result.pages.every((p) => !p.findings.some((f) => f.category === "agent")));
+    assert.ok(result.checkedFor.some((line) => /what an assistant acting for a customer meets/.test(line)), result.checkedFor.join("\n"));
+    assert.ok(result.notChecked.some((line) => /finish a purchase/.test(line)), result.notChecked.join("\n"));
+    assert.match(html, /robots_keeps_out|stay out/, "and it is in the evidence page too");
   } finally {
     server.close();
     fs.rmSync(home, { recursive: true, force: true });

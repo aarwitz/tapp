@@ -2796,7 +2796,8 @@ export const TOOLS = [
       "navigates — and return findings, coverage and evidence. It OBSERVES: no score, no ship verdict; the deterministic gate " +
       "(`npx -y @aarwitz/tapp@latest ci`) judges. Runs for minutes; for one screen use tapp_look, for a journey use tapp_session. " +
       "readOnly:true turns it into the read-only audit (renders and reads, never clicks, crawls `pages` same-origin pages) — the only " +
-      "mode safe against production or a site you do not own. goal:\"…\" locates a named screen/control from source + the observed " +
+      "mode safe against production or a site you do not own; it reports defects, what a person would notice, and what an assistant " +
+      "acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see) as three separate lists. goal:\"…\" locates a named screen/control from source + the observed " +
       "UI Map and, inside an active session, takes the shortest observed route there. If the app barely explored (sign-in wall, crash) " +
       "the result is `inconclusive` — absence of findings is never a pass. When fields were encountered and you have no values, ASK the user.",
     inputSchema: {
@@ -3598,6 +3599,10 @@ async function handleTool(name, args = {}) {
           : "✅ Nothing broken observed. Not a pass on behaviour — nothing was exercised.",
         ...findings.slice(0, 25).map((f) => `  ${SEV[f.severity] || "·"} [${f.type}] ${f.title}${f.screen ? ` — on ${f.screen}` : ""}`),
         ...(findings.length > 25 ? [`  … ${findings.length - 25} more in structuredContent`] : []),
+        // Not defects: what a person would notice, and what an assistant acting for a customer meets.
+        ...(site.observationCount ? [`👀 ${site.observationCount} thing(s) a person would notice — in structuredContent.observations`] : []),
+        ...(site.forAssistants?.length ? [`🤖 For assistants (not defects): ${site.forAssistants.length} thing(s) an assistant acting for a customer meets`,
+          ...site.forAssistants.slice(0, 10).map((f) => `  🤖 [${f.type}] ${f.title}`)] : []),
         ...(site.robotsBlocked?.length ? [`robots.txt kept ${site.robotsBlocked.length} page(s) out of the crawl`] : []),
         ...(site.capture ? [`📁 ${site.capture.path}`, `📄 ${site.capture.report}`] : []),
         "Next: to exercise the controls (clicks, forms) run tapp_explore — only on an environment you own.",

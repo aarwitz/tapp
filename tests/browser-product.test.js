@@ -500,6 +500,10 @@ test("the Studio audits a website read-only without a repository and lists it wi
     assert.equal(audits.audits.length, 1);
     assert.equal(audits.audits[0].id, job.result.capture.id);
     assert.equal(audits.audits[0].issueCount, 1);
+    // The third kind rides along, apart from the defect count: this homepage has no schema.org
+    // data and nothing to press to reach the business.
+    assert.ok(audits.audits[0].forAssistantsCount >= 2, JSON.stringify(audits.audits[0].forAssistants));
+    assert.ok(audits.audits[0].forAssistants.some((f) => f.type === "no_contact_path"));
     const report = await fetch(`${product.origin}/evidence/captures/${audits.audits[0].id}/report.html`, { headers:{ cookie } });
     assert.equal(report.status, 200, "the evidence page the engine wrote is served, not re-rendered");
   } finally {
