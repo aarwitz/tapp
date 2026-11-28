@@ -326,6 +326,31 @@ export function coverageGraph(uiMap, shots = [], { platform = "" } = {}) {
 // runtime opens the hosted page with its own address and the launch secret in the URL FRAGMENT,
 // which a browser never sends to the server — so the hosted Studio learns where the machine is
 // without the cloud ever seeing the secret.
+// The audit that belongs to a brand's website row: the newest read-only audit of the same host.
+// A brand map says what a visitor is shown of each surface; the audit says what is broken on the
+// website itself, what a person would notice and what an assistant meets (ADR-0014). The row
+// carries both, so the brand page answers "can an assistant buy from me?" without opening a run.
+export function latestAuditFor(audits = [], url = "") {
+  const hostOf = (value) => { try { return new URL(value).host.replace(/^www\./, "").toLowerCase(); } catch { return ""; } };
+  const host = hostOf(url);
+  if (!host) return null;
+  const same = (audits || []).filter((audit) => hostOf(audit?.url) === host);
+  if (!same.length) return null;
+  return [...same].sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0];
+}
+
+// The audit's three counts in one short line, never one number: "1 issue · 2 to notice · 2 for assistants".
+export function auditCountsLine(audit) {
+  if (!audit) return "";
+  const issues = audit.issueCount ?? (audit.issues || []).length;
+  const noticed = audit.observationCount ?? (audit.observations || []).length;
+  const assistants = audit.forAssistantsCount ?? (audit.forAssistants || []).length;
+  const parts = [issues ? `${issues} issue${issues === 1 ? "" : "s"}` : "nothing broken"];
+  if (noticed) parts.push(`${noticed} to notice`);
+  if (assistants) parts.push(`${assistants} for assistants`);
+  return parts.join(" · ");
+}
+
 export function parseConnectFragment(hash = "") {
   const params = new URLSearchParams(String(hash || "").replace(/^#/, ""));
   const origin = String(params.get("connect") || "").trim().replace(/\/$/, "");

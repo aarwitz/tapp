@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 // Node 20 has no assert.partialDeepStrictEqual.
 const includes = (actual, expected) => { for (const [key, value] of Object.entries(expected)) assert.deepEqual(actual[key], value, key); };
-import { classifyPrompt, narrate, narrateFinding, summarize, parseConnectFragment } from "../browser/view-model.js";
+import { classifyPrompt, narrate, narrateFinding, summarize, parseConnectFragment, latestAuditFor, auditCountsLine } from "../browser/view-model.js";
 
 test.describe("prompt classification", () => {
   test("routes every kind of thing a person can point tapp at", () => {
@@ -77,4 +77,24 @@ test("a brand map narrates each surface and sums up without claiming to have see
   assert.match(summary.text, /2 could not be checked/);
   assert.match(summary.text, /never signs in to a social account/);
   assert.equal(summarize("brand", { name: "Acme", surfaces: [{}], counts: { ok: 1, warning: 1 } }).tone, "caution");
+});
+
+test("a brand's website row carries the newest audit of that host, in the audit's three counts (ADR-0014)", () => {
+  const audits = [
+    { id: "web-audit-1", url: "https://www.acme.example/", createdAt: "2026-11-27T10:00:00Z", issueCount: 3, observationCount: 0, forAssistantsCount: 0 },
+    { id: "web-audit-2", url: "https://acme.example/pricing", createdAt: "2026-11-28T10:00:00Z", issueCount: 1, observationCount: 2, forAssistantsCount: 2 },
+    { id: "web-audit-3", url: "https://other.example/", createdAt: "2026-11-29T10:00:00Z", issueCount: 0 },
+  ];
+  // Same host, www or not, any path — and the newest wins, not the first.
+  assert.equal(latestAuditFor(audits, "https://acme.example/")?.id, "web-audit-2");
+  assert.equal(latestAuditFor(audits, "http://www.acme.example")?.id, "web-audit-2");
+  assert.equal(latestAuditFor(audits, "https://nobody.example/"), null);
+  assert.equal(latestAuditFor(audits, "not a url"), null);
+  assert.equal(latestAuditFor([], "https://acme.example/"), null);
+  // Three counts, never one number; "nothing broken" is said, never implied by a zero.
+  assert.equal(auditCountsLine(audits[1]), "1 issue · 2 to notice · 2 for assistants");
+  assert.equal(auditCountsLine(audits[0]), "3 issues");
+  assert.equal(auditCountsLine({ issueCount: 0, observationCount: 0, forAssistantsCount: 1 }), "nothing broken · 1 for assistants");
+  assert.equal(auditCountsLine({ issues: [], observations: [{}], forAssistants: [] }), "nothing broken · 1 to notice");
+  assert.equal(auditCountsLine(null), "");
 });

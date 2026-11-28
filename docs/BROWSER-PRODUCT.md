@@ -138,7 +138,11 @@ a platform shows the page only to signed-in users (X, without even asking). Four
 with a sentence: `ok`, `warning`, `not-checked`, `unreachable`. The Overview shows the **Brand**
 panel — one row per surface with its status, note and link, *Audit the website read-only* and
 *Map again* — and the chat narrates each surface as it is checked; after a URL audit the panel
-offers to map the rest of the brand. An owner's map is kept under `TAPP_HOME/brands/`; a
+offers to map the rest of the brand. The website row also carries the newest read-only audit of
+that host in the audit's three counts (`1 issue · 2 to notice · 2 for assistants`, ADR-0014) with
+*Open the audit* beside it, and the Brands list on the Runs view says the same for every kept
+brand (`latestAuditFor` / `auditCountsLine` in `browser/view-model.js`; the pairing is by host,
+newest audit first, computed in the page from the audits it already lists). An owner's map is kept under `TAPP_HOME/brands/`; a
 visitor's is not. tapp never signs in to a social account.
 
 **Keeping a brand.** An owner's map is kept (`BrandStore`, `TAPP_HOME/brands/<owner>/<slug>.json`,

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.35.14
+
+**The brand page carries the audit.** A brand's website row now shows the newest read-only audit
+of that site in the audit's own three counts — `1 issue · 2 to notice · 2 for assistants` — with
+the audit one press away, and the Brands list says the same for every brand you keep. So the brand
+page answers *can an assistant buy from me?* without opening a run. And runtapp.com's own landing
+page, which the new audit kind caught with no way to reach the business, now carries
+hello@runtapp.com in its footer.
+
 ## 0.35.13
 
 **An assistant is a visitor.** A growing share of a website's visitors are not people: a customer's
