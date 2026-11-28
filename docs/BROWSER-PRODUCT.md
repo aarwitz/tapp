@@ -134,6 +134,18 @@ panel — one row per surface with its status, note and link, *Audit the website
 offers to map the rest of the brand. An owner's map is kept under `TAPP_HOME/brands/`; a
 visitor's is not. tapp never signs in to a social account.
 
+**Keeping a brand.** An owner's map is kept (`BrandStore`, `TAPP_HOME/brands/<owner>/<slug>.json`,
+0600) with its last thirty checks, and the next map of the same website is compared with the
+one before: `broke` (seen → missing or unreachable) and `recovered` are the two that matter,
+`appeared` and `gone` say what the site started or stopped linking, `seen` and `unseen` say the
+platform showed or hid the page — the platform's mood, not the brand's fault. The chat says each
+change; the Brand panel repeats them; **Brands** on the Runs view lists every kept brand with its
+counts, last check and last changes, with *Open*, *Check again* and *Forget*
+(`GET /api/brands`, `GET|DELETE /api/brands/<slug>`). On the hosted Studio an account's kept
+brands are mapped again daily (the journeys' cadence, `TAPP_JOURNEY_CHECK_HOURS`), and a surface
+that stopped answering or is answering again is posted to the account's webhook the way a
+journey's pass↔fail is (`brandAlertMessage`). A visitor keeps nothing.
+
 Each kind of surface has one small adapter (`SURFACE_CHECKERS` in `surfaces.js`), and what an
 adapter can see is set by the platform: YouTube has an official, free, read-only API for public
 data, so with `TAPP_YOUTUBE_API_KEY` set (a Google Cloud API key with the YouTube Data API v3

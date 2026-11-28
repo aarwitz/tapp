@@ -23,9 +23,9 @@ import { createMailer, signInMessage } from "./mailer.js";
 import { accessConfig, createAccessVerifier } from "./access-jwt.js";
 import { oauthProviders, oauthAuthorizeUrl, oauthEmailFromCode, isOauthProvider } from "./oauth.js";
 import { journeyFromCapture, JourneyStore, slugify } from "./journeys.js";
-import { AlertStore, alertForChange, alertMessage, deliverAlert } from "./alerts.js";
+import { AlertStore, alertForChange, alertMessage, brandAlertMessage, deliverAlert } from "./alerts.js";
 import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, tappMcpConfig } from "./engines.js";
-import { mapBrand, fetchPublicPage } from "./surfaces.js";
+import { mapBrand, fetchPublicPage, BrandStore, dueBrands } from "./surfaces.js";
 import { publicGet } from "./public-network.js";
 import { platformStates, selfHostAnswer, PLATFORM_TARGETS, hostToolchain } from "./platforms.js";
 import { isMacosAppBundle } from "./macos-driver.js";
@@ -210,6 +210,9 @@ function accountAllows(method, pathname) {
   if (method === "POST" && (/^\/api\/captures\/[A-Za-z0-9._-]{1,128}\/keep$/.test(pathname) || pathname === "/api/operations/run-flow" || pathname === "/api/journeys")) return true;
   // A journey run on the owner's own machine reports how it went (ADR-0011 §4).
   if (method === "POST" && pathname === "/api/journeys/report") return true;
+  // Brands kept to come back to (ADR-0013): list, open, forget.
+  if (method === "GET" && (pathname === "/api/brands" || /^\/api\/brands\/[a-z0-9-]{1,80}$/.test(pathname))) return true;
+  if (method === "DELETE" && /^\/api\/brands\/[a-z0-9-]{1,80}$/.test(pathname)) return true;
   if (method === "DELETE" && /^\/api\/journeys\/[a-z0-9-]{1,60}$/.test(pathname)) return true;
   return false;
 }
@@ -439,8 +442,25 @@ function studioLinkSummary() {
 
 // The person's own agent drives tapp from the chat (ADR-0012). Which one, and the session each
 // chat thread continues, live beside the machine's other state.
+function homeRoot() { return process.env.TAPP_HOME || path.join(os.homedir(), ".tapp"); }
 function agentRoot() {
-  return path.join(process.env.TAPP_HOME || path.join(os.homedir(), ".tapp"), "agent");
+  return path.join(homeRoot(), "agent");
+}
+
+// A kept brand's surfaces that stopped answering, or are answering again, are told the way a
+// journey's pass↔fail is (ADR-0013): to the account's webhook, one line per surface.
+async function announceBrandChanges({ alerts, brandName, changes, origin }) {
+  if (!alerts) return [];
+  const settings = alerts.read();
+  if (!settings.webhook) return [];
+  const sent = [];
+  for (const change of changes.filter((c) => c.change === "broke" || c.change === "recovered")) {
+    const message = brandAlertMessage({ kind: change.change, brand: brandName, surface: change, origin });
+    const delivery = await deliverAlert({ webhook: settings.webhook, message });
+    alerts.write({ lastDelivery: { at: new Date().toISOString(), journey: `${brandName} · ${message.surface}`, change: change.change, ...delivery } });
+    sent.push({ surface: message.surface, change: change.change, delivered: delivery.delivered });
+  }
+  return sent;
 }
 function readJsonFile(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
@@ -957,9 +977,42 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       }
     }
   };
-  const checkTimer = publicAccess ? setInterval(() => { runJourneyChecks().catch(() => {}); }, 60 * 60 * 1000) : null;
+  // Daily looks at every account's kept brands (public Studio only, like the journeys): the
+  // website and its surfaces mapped again, compared with the last map, the changes announced.
+  const runBrandChecks = async () => {
+    if (!accounts) return;
+    const brandsRoot = path.join(homeRoot(), "brands");
+    let owners = [];
+    try { owners = fs.readdirSync(brandsRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && /^acct_[a-f0-9]{24}$/.test(d.name)).map((d) => d.name.slice(5)); } catch { return; }
+    for (const accountId of owners) {
+      const ownerKey = `acct:${accountId}`;
+      const store = BrandStore.forOwner(homeRoot(), ownerKey);
+      const record = accounts.getAccount(accountId);
+      if (record && !isAdmin(record) && !accounts.entitlement(record).allowed) continue;
+      for (const row of dueBrands(store.list(), { intervalMs: checkIntervalMs })) {
+        let job;
+        try {
+          job = startJob("brand-check", async (progress) => {
+            const fetchPage = enforcePublicEgress ? publicGet : fetchPublicPage;
+            const home = await fetchPage(row.url);
+            if (home.status < 200 || home.status >= 400) throw new Error(`${row.host} answered ${home.status}`);
+            const brand = await mapBrand({ baseUrl: home.url || row.url, html: home.text, fetchPage, youtubeKey: String(process.env.TAPP_YOUTUBE_API_KEY || "").trim(), onProgress: (text) => progress({ phase: "brand", text }) });
+            const counts = { ok: 0, warning: 0, "not-checked": 0, unreachable: 0 };
+            for (const surface of [brand.website, ...brand.surfaces]) counts[surface.check.status] = (counts[surface.check.status] || 0) + 1;
+            const kept = store.keep(row.slug, { ...brand, url: row.url, counts });
+            const alertsSent = await announceBrandChanges({ alerts: AlertStore.forAccount(accounts.root, accountId), brandName: brand.name, changes: kept.changes, origin: publicOrigins[0] || "" });
+            return { kind: "brand", slug: row.slug, counts, changes: kept.changes, alertsSent };
+          }, null, { lane: ownerKey });
+        } catch { continue; /* the owner is busy; next tick */ }
+        job.ownerKey = ownerKey;
+        await new Promise((resolve) => { const tick = () => (job.status === "running" ? setTimeout(tick, 1000) : resolve()); tick(); });
+        logUsage("brand.checked", { owner: ownerKey.slice(0, 13), host: row.host, changes: job.result?.changes?.length ?? null, failed: job.status === "failed" });
+      }
+    }
+  };
+  const checkTimer = publicAccess ? setInterval(() => { runJourneyChecks().catch(() => {}); runBrandChecks().catch(() => {}); }, 60 * 60 * 1000) : null;
   if (checkTimer?.unref) checkTimer.unref();
-  const firstCheck = publicAccess ? setTimeout(() => { runJourneyChecks().catch(() => {}); }, 10 * 60 * 1000) : null;
+  const firstCheck = publicAccess ? setTimeout(() => { runJourneyChecks().catch(() => {}); runBrandChecks().catch(() => {}); }, 10 * 60 * 1000) : null;
   if (firstCheck?.unref) firstCheck.unref();
 
   const server = http.createServer(async (request, response) => {
@@ -1421,6 +1474,25 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
         fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), email })}\n`, { mode: 0o600 });
         logUsage("cloud.interest", { visitor: (visitorId || "").slice(0, 8) });
+        json(response, 200, { ok: true });
+        return;
+      }
+      // Brands kept to come back to (ADR-0013). An owner's, by the same key as everything else
+      // they own; a visitor keeps nothing and is told so by the allowlist.
+      if (!anonymous && url.pathname === "/api/brands" && request.method === "GET") {
+        json(response, 200, { brands: BrandStore.forOwner(homeRoot(), ownerKey).list() });
+        return;
+      }
+      const brandMatch = !anonymous ? url.pathname.match(/^\/api\/brands\/([a-z0-9-]{1,80})$/) : null;
+      if (brandMatch && request.method === "GET") {
+        const brand = BrandStore.forOwner(homeRoot(), ownerKey).get(brandMatch[1]);
+        if (!brand) { json(response, 404, { error: "No brand kept under that name" }); return; }
+        json(response, 200, { kind: "brand", ...brand });
+        return;
+      }
+      if (brandMatch && request.method === "DELETE") {
+        guardMutation(request);
+        BrandStore.forOwner(homeRoot(), ownerKey).forget(brandMatch[1]);
         json(response, 200, { ok: true });
         return;
       }
@@ -2065,15 +2137,19 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           const brand = await mapBrand({ baseUrl: home.url || site.href, html: home.text, fetchPage, youtubeKey: String(process.env.TAPP_YOUTUBE_API_KEY || "").trim(), onProgress: (text) => progress({ phase: "brand", text }) });
           const counts = { ok: 0, warning: 0, "not-checked": 0, unreachable: 0 };
           for (const surface of [brand.website, ...brand.surfaces]) counts[surface.check.status] = (counts[surface.check.status] || 0) + 1;
-          // A visitor's map is theirs for the page; an owner's is kept to come back to.
+          // A visitor's map is theirs for the page; an owner's is kept to come back to, and
+          // compared with the one before it — the change is the news.
+          let changes = [];
+          let alertsSent = [];
           if (!anonymous) {
-            const owner = ownerKey ? ownerKey.replace(/[^A-Za-z0-9]/g, "_") : "operator";
-            const file = path.join(process.env.TAPP_HOME || path.join(os.homedir(), ".tapp"), "brands", owner, `${slugify(brandHost)}.json`);
-            fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-            fs.writeFileSync(file, JSON.stringify({ ...brand, url: site.href }), { mode: 0o600 });
+            const store = BrandStore.forOwner(homeRoot(), ownerKey);
+            const kept = store.keep(slugify(brandHost), { ...brand, url: site.href, counts });
+            changes = kept.changes;
+            for (const change of changes) progress({ phase: "brand", text: `${change.label}${change.handle && change.kind !== "website" ? ` ${change.handle}` : ""}: ${change.change === "broke" ? "stopped answering" : change.change === "recovered" ? "answering again" : change.change === "appeared" ? "newly linked from the site" : change.change === "gone" ? "no longer linked from the site" : change.change === "seen" ? "shown to a visitor now" : "no longer shown to a visitor"}.` });
+            if (account) alertsSent = await announceBrandChanges({ alerts: AlertStore.forAccount(accounts.root, account.id), brandName: brand.name, changes, origin: publicOrigins[0] || "" });
           }
-          logUsage("brand.mapped", { visitor: (visitorId || "operator").slice(0, 8), host: safeHost(site.href), surfaces: brand.surfaces.length, ...counts });
-          return { kind: "brand", url: site.href, counts, ...brand };
+          logUsage("brand.mapped", { visitor: (visitorId || "operator").slice(0, 8), host: safeHost(site.href), surfaces: brand.surfaces.length, changes: changes.length, ...counts });
+          return { kind: "brand", url: site.href, slug: slugify(brandHost), counts, changes, alertsSent, ...brand };
         }, null, { lane: ownerKey || OPERATOR_LANE });
         job.ownerKey = ownerKey;
         json(response, 202, { job: publicJob(job, { hosted }) });

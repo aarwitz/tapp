@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.35.12
+
+**A brand is kept, and the change is the news.** The map you make of a brand is kept — its
+surfaces and how each looked — and the next map of the same website is compared with the last.
+A listing or a page that was seen and is now missing or unreachable *stopped answering*; one
+that is back is *answering again*; a surface the site started or stopped linking *appeared* or
+is *gone*; a page the platform showed or hid to a visitor is *seen* or *unseen*, which is the
+platform's mood and not your brand's fault. The chat says each change, the Brand panel repeats
+them, and **Brands** on the Runs view lists every brand you keep with its counts, last check and
+last changes — Open, Check again, Forget. On app.runtapp.com an account's kept brands are mapped
+again daily, and a surface that stopped answering or is answering again is posted to the
+account's webhook the way a journey's pass↔fail is. A visitor's map is theirs for the page and
+is not kept.
+
 ## 0.35.11
 
 **A name or a website becomes a brand map.** A business has surfaces — a website, a listing in

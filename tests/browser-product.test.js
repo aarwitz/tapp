@@ -1299,6 +1299,30 @@ test("a name or a website becomes a brand map — read-only, never signed in —
     const kept = JSON.parse(fs.readFileSync(path.join(home1, "brands", "operator", "acme-test.json"), "utf8"));
     assert.equal(kept.name, "Acme Bakery");
     assert.equal(kept.surfaces.length, 4);
+    assert.equal(kept.checks.length, 1);
+    // Kept brands are listed, opened whole, checked again — the change is the news — and forgotten.
+    const list = await (await fetch(`${local.origin}/api/brands`, { headers: { cookie } })).json();
+    assert.equal(list.brands.length, 1);
+    assert.equal(list.brands[0].slug, "acme-test");
+    assert.equal(list.brands[0].host, "www.acme.test");
+    assert.equal(list.brands[0].surfaces, 4);
+    assert.equal((await fetch(`${local.origin}/api/brands/acme-test`, { headers: { cookie } })).status, 200);
+    assert.equal((await fetch(`${local.origin}/api/brands/nope`, { headers: { cookie } })).status, 404);
+    assert.equal((await fetch(`${local.origin}/api/brands`)).status, 401, "a stranger keeps nothing");
+    // The channel disappears; the next map says so, and the history keeps both looks.
+    pages["https://www.youtube.com/@acmebakery"] = { status: 404, text: "" };
+    const again = await (await fetch(`${local.origin}/api/operations/brand`, { method: "POST", headers: { cookie, origin: local.origin, "x-tapp-csrf": session.csrfToken, "content-type": "application/json" }, body: JSON.stringify({ url: "https://www.acme.test/" }) })).json();
+    let job2; for (;;) { job2 = await (await fetch(`${local.origin}/api/jobs/${again.job.id}`, { headers: { cookie } })).json(); if (job2.status !== "running") break; await new Promise((r) => setTimeout(r, 50)); }
+    assert.equal(job2.status, "completed", JSON.stringify(job2.error));
+    assert.deepEqual(job2.result.changes.map((c) => `${c.kind}:${c.change}`), ["youtube:broke"]);
+    assert.ok(job2.progress.some((p) => /^YouTube @acmebakery: stopped answering\./.test(p.text)), "the chat says what changed");
+    const opened = await (await fetch(`${local.origin}/api/brands/acme-test`, { headers: { cookie } })).json();
+    assert.equal(opened.checks.length, 2);
+    assert.deepEqual(opened.checks[1].changes.map((c) => c.change), ["broke"]);
+    assert.equal(opened.keptAt, kept.mappedAt, "kept since the first map");
+    assert.equal((await fetch(`${local.origin}/api/brands/acme-test`, { method: "DELETE", headers: { cookie, origin: local.origin, "x-tapp-csrf": session.csrfToken } })).status, 200);
+    assert.deepEqual((await (await fetch(`${local.origin}/api/brands`, { headers: { cookie } })).json()).brands, []);
+    pages["https://www.youtube.com/@acmebakery"] = { status: 200, text: '<meta property="og:title" content="Acme Bakery">' };
   } finally {
     await local.close();
     if (previousHome === undefined) delete process.env.TAPP_HOME; else process.env.TAPP_HOME = previousHome;

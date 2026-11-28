@@ -13,6 +13,17 @@ import path from "node:path";
 export const ALERT_EVENTS = Object.freeze(["broke", "recovered"]);
 
 /** Did this result change anything worth telling someone about? */
+/** A brand's surface that stopped answering, or is answering again (ADR-0013). */
+export function brandAlertMessage({ kind, brand, surface, origin = "" }) {
+  const where = origin ? `${origin.replace(/\/$/, "")}/#runs` : "";
+  const name = `${surface.label}${surface.handle && surface.kind !== "website" ? ` ${surface.handle}` : ""}`;
+  const reason = String(surface.note || "").trim().replace(/\.$/, "");
+  if (kind === "broke") {
+    return { text: `❌ “${brand}”: ${name} stopped answering — ${reason || "it could not be reached"}.${where ? ` ${where}` : ""}`, brand, surface: name, state: "broke", at: new Date().toISOString() };
+  }
+  return { text: `✅ “${brand}”: ${name} is answering again${reason ? ` — ${reason}` : ""}.${where ? ` ${where}` : ""}`, brand, surface: name, state: "recovered", at: new Date().toISOString() };
+}
+
 export function alertForChange({ previous, current }) {
   if (!current) return null;
   // A journey's first run is not news: nothing has changed yet, it has only started.

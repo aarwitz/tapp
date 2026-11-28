@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { SURFACE_KINDS, SURFACE_CHECKERS, classifySurface, discoverSurfaces, pageTitle, checkSurface, mapBrand } from "../mcp-server/src/surfaces.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SURFACE_KINDS, SURFACE_CHECKERS, classifySurface, discoverSurfaces, pageTitle, checkSurface, mapBrand, brandChanges, BrandStore, dueBrands } from "../mcp-server/src/surfaces.js";
 
 test("a link is read as the surface it points at, and share links, logins and strangers are not surfaces", () => {
   const kind = (href) => classifySurface(href)?.kind ?? null;
@@ -146,4 +149,48 @@ test("with a key, YouTube is read through its official API — subscribers, vide
   // Without a key the public page is all there is.
   const plain = await checkSurface({ kind: "youtube", handle: "@acmebakery", url: "https://www.youtube.com/@acmebakery", label: "YouTube" }, { fetchPage: refusing });
   assert.equal(plain.note, "Channel: Acme Bakery");
+});
+
+test("the change between two maps is the news: broke and recovered, appeared and gone — and a platform's mood is not the brand's fault", () => {
+  const site = (status) => ({ kind: "website", label: "Website", handle: "acme.test", check: { status } });
+  const yt = (status, note = "") => ({ kind: "youtube", label: "YouTube", handle: "@acme", check: { status, note } });
+  const ig = (status) => ({ kind: "instagram", label: "Instagram", handle: "@acme", check: { status } });
+  const store = (status) => ({ kind: "app-store", label: "App Store", handle: "id1", check: { status } });
+  const before = { website: site("ok"), surfaces: [yt("ok"), ig("not-checked"), store("ok")] };
+  const after = { website: site("unreachable"), surfaces: [yt("warning", "No channel at that address."), ig("ok"), { kind: "tiktok", label: "TikTok", handle: "@acme", check: { status: "not-checked" } }] };
+  const changes = brandChanges(before, after);
+  assert.deepEqual(changes.map((c) => `${c.kind}:${c.change}`), ["website:broke", "youtube:broke", "instagram:seen", "tiktok:appeared", "app-store:gone"]);
+  assert.equal(changes[1].note, "No channel at that address.", "a broken surface carries its reason");
+  assert.deepEqual(brandChanges(after, before).map((c) => `${c.kind}:${c.change}`), ["website:recovered", "youtube:recovered", "instagram:unseen", "app-store:appeared", "tiktok:gone"]);
+  assert.deepEqual(brandChanges(before, before), [], "nothing changed, nothing to say");
+  assert.deepEqual(brandChanges(null, after), [], "a first map has nothing to compare with");
+  // ok → not-checked is the platform hiding the page from a visitor, not the brand breaking.
+  assert.deepEqual(brandChanges({ website: site("ok"), surfaces: [yt("ok")] }, { website: site("ok"), surfaces: [yt("not-checked")] }).map((c) => c.change), ["unseen"]);
+});
+
+test("a kept brand remembers its last map and its last thirty checks, lists as a row, and is forgotten whole", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-brands-"));
+  const store = BrandStore.forOwner(home, "acct:abc");
+  assert.equal(store.root, path.join(home, "brands", "acct_abc"));
+  assert.equal(BrandStore.forOwner(home, null).root, path.join(home, "brands", "operator"));
+  const map = (status, at) => ({ name: "Acme", url: "https://acme.test/", website: { kind: "website", label: "Website", handle: "acme.test", check: { status: "ok" } }, surfaces: [{ kind: "youtube", label: "YouTube", handle: "@acme", check: { status } }], mappedAt: at, counts: { ok: status === "ok" ? 2 : 1 } });
+  const first = store.keep("acme-test", map("ok", "2026-11-25T10:00:00.000Z"));
+  assert.deepEqual(first.changes, []);
+  assert.equal(first.brand.keptAt, "2026-11-25T10:00:00.000Z");
+  assert.equal((fs.statSync(store.file("acme-test")).mode & 0o777), 0o600);
+  const second = store.keep("acme-test", map("warning", "2026-11-26T10:00:00.000Z"));
+  assert.deepEqual(second.changes.map((c) => c.change), ["broke"]);
+  assert.equal(second.brand.keptAt, "2026-11-25T10:00:00.000Z", "kept since the first map");
+  assert.equal(second.brand.checks.length, 2);
+  for (let i = 0; i < 40; i += 1) store.keep("acme-test", map("warning", `2026-12-${String(1 + (i % 28)).padStart(2, "0")}T10:00:00.000Z`));
+  assert.equal(store.get("acme-test").checks.length, 30, "history is bounded");
+  const [row] = store.list();
+  assert.equal(row.slug, "acme-test");
+  assert.equal(row.host, "acme.test");
+  assert.equal(row.surfaces, 1);
+  assert.equal(row.checks, 30);
+  assert.equal(store.get("../etc"), null, "a slug is a slug");
+  assert.deepEqual(dueBrands([{ slug: "a", mappedAt: "2026-11-25T00:00:00Z" }, { slug: "b", mappedAt: "2026-11-26T11:00:00Z" }, { slug: "c" }], { intervalMs: 24 * 3600_000, now: Date.parse("2026-11-26T12:00:00Z") }).map((r) => r.slug), ["a", "c"]);
+  assert.equal(store.forget("acme-test"), true);
+  assert.deepEqual(store.list(), []);
 });

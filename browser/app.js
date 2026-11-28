@@ -27,7 +27,7 @@ function apiRoute(route) {
 
 const state = {
   csrf: "", session: null, project: null, audits: [], explores: [], activeJob: null, activeView: "overview",
-  selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, frameTimer: null, pendingInput: null,
+  selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, brands: [], frameTimer: null, pendingInput: null,
   chatCollapsed: false, shotScreens: new Set(), lastShotAt: 0,
 };
 {
@@ -494,9 +494,11 @@ function renderOwnedLink() {
   const slot = $("#owned-link");
   if (!slot) return;
   const journeys = state.journeys?.length || 0;
-  const show = state.session?.access === "account" && journeys > 0;
+  const brands = state.brands?.length || 0;
+  const show = (state.session?.access === "account" || state.session?.mode === "local") && (journeys > 0 || brands > 0);
   slot.classList.toggle("hidden", !show);
-  if (show) slot.innerHTML = `<button type="button" class="quiet" data-open-owned>You have ${journeys} journey${journeys === 1 ? "" : "s"} — see how they are doing →</button>`;
+  const parts = [brands ? `${brands} brand${brands === 1 ? "" : "s"}` : "", journeys ? `${journeys} journey${journeys === 1 ? "" : "s"}` : ""].filter(Boolean);
+  if (show) slot.innerHTML = `<button type="button" class="quiet" data-open-owned>You have ${parts.join(" and ")} — see how they are doing →</button>`;
 }
 
 function showPrompt() {
@@ -780,6 +782,41 @@ function watchDeviceAuth() {
       if (codex?.billing === "plan") toast("Codex is signed in with your ChatGPT plan.");
     }
   }, 3000);
+}
+
+// Brands kept to come back to (ADR-0013).
+async function loadBrands() {
+  if (!state.session || state.session.access === "anonymous") { state.brands = []; return; }
+  state.brands = (await api("/api/brands").catch(() => ({ brands: [] }))).brands || [];
+}
+
+function renderBrands() {
+  const panel = $("#brands-panel");
+  const node = $("#brands-list");
+  if (!panel || !node) return;
+  const allowed = state.session?.access === "account" || state.session?.mode === "local";
+  panel.classList.toggle("hidden", !allowed);
+  if (!allowed) return;
+  const brands = state.brands || [];
+  setCount("#brand-count", brands.length);
+  if (!brands.length) { node.innerHTML = '<div class="empty">No brands yet. Map one from a name or a website on the first screen.</div>'; return; }
+  const news = (changes) => {
+    const broke = changes.filter((c) => c.change === "broke").length;
+    const recovered = changes.filter((c) => c.change === "recovered").length;
+    const other = changes.length - broke - recovered;
+    return [broke ? `<b class="journey-status failing">${broke} stopped answering</b>` : "", recovered ? `<b class="journey-status passing">${recovered} back</b>` : "", other ? `${other} other change${other === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+  };
+  node.innerHTML = brands.map((b) => `<div class="journey-row"><span class="journey-platform web">brand</span><span class="journey-name">${esc(b.name || b.host)}<br><small>${esc(b.host)} · ${b.surfaces} surface${b.surfaces === 1 ? "" : "s"} · ${b.counts?.ok || 0} seen${b.counts?.warning ? ` · ${b.counts.warning} missing` : ""} · checked ${esc(compactDate(b.mappedAt))}${b.lastChanges?.length ? ` · ${news(b.lastChanges)}` : ""}</small></span><span></span><span class="journey-actions"><button class="quiet" data-open-brand="${esc(b.slug)}">Open</button><button class="quiet" data-brand-site="${esc(b.url)}" title="Map it again and see what changed">Check again</button><button class="quiet" data-forget-brand="${esc(b.slug)}">Forget</button></span></div>`).join("");
+}
+
+async function openBrand(slug) {
+  const brand = await api(`/api/brands/${encodeURIComponent(slug)}`);
+  state.brand = brand; state.brandOffer = null;
+  state.promptRun = true; state.promptPlatform = "web";
+  showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
+  document.querySelector(".device-stage")?.classList.add("hidden");
+  setHeading(brand.name || new URL(brand.url).host, `${brand.surfaces.length} surface${brand.surfaces.length === 1 ? "" : "s"} · last checked ${compactDate(brand.mappedAt)}.`, { owned: true });
+  renderBrand();
 }
 
 function renderJourneys() {
@@ -1450,8 +1487,9 @@ async function refresh() {
     state.audits = runs.audits || [];
     state.explores = runs.explores || [];
     state.actors = actors.apps || [];
-    await Promise.all([loadJourneys(), loadTokens(), loadAdmin(), loadAlerts()]);
+    await Promise.all([loadJourneys(), loadTokens(), loadAdmin(), loadAlerts(), loadBrands()]);
     renderAdmin();
+    renderBrands();
     renderProject();
     return;
   }
@@ -1460,9 +1498,10 @@ async function refresh() {
   state.live = live;
   state.audits = runs.audits || [];
   state.explores = runs.explores || [];
-  await Promise.all([loadJourneys(), loadEngines()]);
+  await Promise.all([loadJourneys(), loadEngines(), loadBrands()]);
   renderProject();
   renderEngines();
+  renderBrands();
 }
 
 async function runOperation(name, body = {}, { input = "" } = {}) {
@@ -1588,6 +1627,7 @@ async function mapBrand(url) {
   state.brand = result;
   setHeading(result.name || "Brand", `${result.surfaces.length} surface${result.surfaces.length === 1 ? "" : "s"} found from ${new URL(result.url).host}.`, { owned: true });
   renderBrand();
+  await loadBrands(); renderBrands(); renderOwnedLink();
 }
 
 function renderBrand() {
@@ -1607,7 +1647,12 @@ function renderBrand() {
   const pill = (status) => status === "ok" ? `<span class="journey-status passing">seen</span>` : status === "warning" ? `<span class="journey-status warning">missing</span>` : status === "unreachable" ? `<span class="journey-status failing">unreachable</span>` : `<span class="journey-status never">not checked</span>`;
   $("#brand-title").textContent = brand.name || new URL(brand.url).host;
   $("#brand-sub").textContent = `${brand.surfaces.length} surface${brand.surfaces.length === 1 ? "" : "s"} found from ${new URL(brand.url).host} · ${brand.counts?.ok || 0} seen${brand.counts?.["not-checked"] ? ` · ${brand.counts["not-checked"]} could not be checked` : ""}${brand.counts?.warning ? ` · ${brand.counts.warning} missing` : ""}. tapp reads what a visitor is shown and never signs in to a social account.`;
-  $("#brand-actions").innerHTML = `<button class="secondary" type="button" data-brand-audit="${esc(brand.url)}">Audit the website read-only</button><button class="quiet" type="button" data-brand-site="${esc(brand.url)}">Map again</button>`;
+  $("#brand-actions").innerHTML = `<button class="secondary" type="button" data-brand-audit="${esc(brand.url)}">Audit the website read-only</button><button class="quiet" type="button" data-brand-site="${esc(brand.url)}">Check again</button>`;
+  const changed = brand.changes || [];
+  if (changed.length) {
+    const word = { broke: "stopped answering", recovered: "answering again", appeared: "newly linked from the site", gone: "no longer linked from the site", seen: "shown to a visitor now", unseen: "no longer shown to a visitor" };
+    $("#brand-sub").textContent += ` Since the last check: ${changed.map((c) => `${c.label}${c.handle && c.kind !== "website" ? ` ${c.handle}` : ""} ${word[c.change] || c.change}`).join("; ")}.`;
+  }
   const row = (surface) => `<div class="surface-row"><span class="surface-icon">${SURFACE_ICONS[surface.kind] || "•"}</span><span><strong>${esc(surface.label)}</strong>${surface.kind !== "website" && surface.handle ? ` <small style="display:inline">${esc(surface.handle)}</small>` : ""}<small>${esc(surface.check?.note || "")}</small></span>${pill(surface.check?.status)}<a href="${esc(surface.url)}" target="_blank" rel="noreferrer">Open</a></div>`;
   $("#brand-list").innerHTML = [brand.website, ...brand.surfaces].map(row).join("");
 }
@@ -1840,6 +1885,10 @@ document.addEventListener("click", (event) => {
   }
   if (event.target.closest("[data-signout]")) { event.preventDefault(); signOut(); }
   if (event.target.closest("[data-keep=dismiss]")) { event.preventDefault(); state.pendingKeep = null; renderChat(); }
+  const openB = event.target.closest("[data-open-brand]");
+  if (openB) { event.preventDefault(); openBrand(openB.dataset.openBrand).catch((error) => toast(error.message, true)); return; }
+  const forgetB = event.target.closest("[data-forget-brand]");
+  if (forgetB) { event.preventDefault(); api(`/api/brands/${encodeURIComponent(forgetB.dataset.forgetBrand)}`, { method:"DELETE" }).then(async () => { toast("Forgotten."); await loadBrands(); renderBrands(); renderOwnedLink(); }).catch((error) => toast(error.message, true)); return; }
   const forgetJ = event.target.closest("[data-forget-journey]");
   if (forgetJ) { event.preventDefault(); forgetJourney(forgetJ.dataset.forgetJourney).catch((error) => toast(error.message, true)); }
   if (event.target.closest("[data-open-owned]")) { event.preventDefault(); showProduct(); activateView("runs"); renderRuns(); }

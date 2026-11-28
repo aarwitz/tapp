@@ -8,7 +8,8 @@
 // by saying so. tapp never signs in to a social account: acting on a brand's social presence by
 // automation is against every one of those platforms' terms and gets the brand banned, which is
 // the opposite of help. Read-only, public, and "could not check — here is why" everywhere else.
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
+import path from "node:path";
 
 /** What a surface is, how it is shown, and the honest limit of what tapp can see of it. */
 export const SURFACE_KINDS = Object.freeze({
@@ -290,4 +291,91 @@ export async function mapBrand({ baseUrl, html, fetchPage = fetchPublicPage, con
 /** For tests and the CLI: a brand map from a saved HTML file, without the network. */
 export function discoverFromFile(file, baseUrl) {
   return discoverSurfaces({ baseUrl, html: readFileSync(file, "utf8") });
+}
+
+// ——— Keeping a brand (ADR-0013, "what this decides later" → built) ————————————————————————————
+// A brand map is worth keeping because the next one can be compared with it: a listing that
+// stops answering, a channel that disappears from the site, a page that is suddenly shown
+// again. The change is the news, as it is for journeys.
+
+const key = (surface) => `${surface.kind}:${String(surface.handle || "").toLowerCase()}`;
+const BAD = new Set(["warning", "unreachable"]);
+
+/**
+ * What changed between two maps of the same brand, surface by surface. `broke` and `recovered`
+ * are the two worth an alert; the rest are worth a line. A surface the platform merely stopped
+ * showing to a visitor is `unseen`, not `broke` — the platform's mood is not the brand's fault.
+ */
+export function brandChanges(previous, current) {
+  if (!previous || !current) return [];
+  const before = new Map([previous.website, ...(previous.surfaces || [])].filter(Boolean).map((s) => [key(s), s]));
+  const after = new Map([current.website, ...(current.surfaces || [])].filter(Boolean).map((s) => [key(s), s]));
+  const changes = [];
+  for (const [id, surface] of after) {
+    const old = before.get(id);
+    const from = old?.check?.status || null;
+    const to = surface.check?.status || null;
+    const describe = (change) => ({ kind: surface.kind, label: surface.label, handle: surface.handle, from, to, change, note: surface.check?.note || "" });
+    if (!old) { changes.push(describe("appeared")); continue; }
+    if (from === to) continue;
+    if (from === "ok" && BAD.has(to)) changes.push(describe("broke"));
+    else if (BAD.has(from) && to === "ok") changes.push(describe("recovered"));
+    else if (to === "ok") changes.push(describe("seen"));
+    else if (from === "ok") changes.push(describe("unseen"));
+  }
+  for (const [id, surface] of before) if (!after.has(id)) changes.push({ kind: surface.kind, label: surface.label, handle: surface.handle, from: surface.check?.status || null, to: null, change: "gone", note: "No longer linked from the website." });
+  return changes;
+}
+
+/** A brand kept to come back to: its last map, and the last thirty checks with what changed. */
+export class BrandStore {
+  constructor({ root }) { this.root = root; }
+
+  /** One store per owner; a visitor has none. */
+  static forOwner(home, ownerKey) {
+    const owner = ownerKey ? String(ownerKey).replace(/[^A-Za-z0-9]/g, "_") : "operator";
+    return new BrandStore({ root: path.join(home, "brands", owner) });
+  }
+
+  file(slug) { return path.join(this.root, `${slug}.json`); }
+
+  get(slug) {
+    if (!/^[a-z0-9-]{1,80}$/.test(String(slug || ""))) return null;
+    try { return JSON.parse(fs.readFileSync(this.file(slug), "utf8")); } catch { return null; }
+  }
+
+  /** Keep a fresh map, compared with the one before it. Returns the kept brand and the changes. */
+  keep(slug, brand) {
+    const previous = this.get(slug);
+    const changes = brandChanges(previous, brand);
+    const checks = [...(previous?.checks || []), { at: brand.mappedAt, counts: brand.counts || null, changes }].slice(-30);
+    const kept = { ...brand, slug, keptAt: previous?.keptAt || brand.mappedAt, checks };
+    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(this.file(slug), JSON.stringify(kept), { mode: 0o600 });
+    return { brand: kept, changes };
+  }
+
+  forget(slug) {
+    if (!/^[a-z0-9-]{1,80}$/.test(String(slug || ""))) return false;
+    try { fs.rmSync(this.file(slug), { force: true }); return true; } catch { return false; }
+  }
+
+  /** Every kept brand, newest check first, as a row: enough to show, not the whole map. */
+  list() {
+    let names = [];
+    try { names = fs.readdirSync(this.root).filter((n) => n.endsWith(".json")); } catch { return []; }
+    const rows = [];
+    for (const name of names) {
+      const brand = this.get(name.replace(/\.json$/, ""));
+      if (!brand) continue;
+      const last = brand.checks?.[brand.checks.length - 1] || null;
+      rows.push({ slug: brand.slug, name: brand.name, url: brand.url, host: (() => { try { return new URL(brand.url).host; } catch { return ""; } })(), surfaces: (brand.surfaces || []).length, counts: brand.counts || null, mappedAt: brand.mappedAt, keptAt: brand.keptAt, checks: (brand.checks || []).length, lastChanges: last?.changes || [] });
+    }
+    return rows.sort((a, b) => String(b.mappedAt).localeCompare(String(a.mappedAt)));
+  }
+}
+
+/** Which kept brands are due another look: none newer than the interval. */
+export function dueBrands(rows, { intervalMs, now = Date.now() }) {
+  return rows.filter((row) => !row.mappedAt || now - Date.parse(row.mappedAt) >= intervalMs);
 }
