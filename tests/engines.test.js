@@ -4,18 +4,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { findBinary, claudeStatus, codexStatus, geminiStatus, detectEngines, claudeArguments, tappMcpConfig, agentLines, runClaude, AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS } from "../mcp-server/src/engines.js";
+import { findBinary, claudeStatus, codexStatus, geminiStatus, detectEngines, claudeArguments, tappMcpConfig, tappMcpServer, agentLines, runClaude, codexArguments, codexLines, runCodex, AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS } from "../mcp-server/src/engines.js";
 
 // A machine with a `claude` on it, as a stub: `auth status` answers like the real one (captured
 // 2026-11-22 from Claude Code 2.1.270 on a Max plan), and a prompt run prints the event stream.
-function machine({ claude = true, codex = false, auth = { loggedIn: true, authMethod: "claude.ai", email: "o@example.test", subscriptionType: "max" }, codexText = "Logged in using ChatGPT", run = "" } = {}) {
+function machine({ claude = true, codex = false, auth = { loggedIn: true, authMethod: "claude.ai", email: "o@example.test", subscriptionType: "max" }, codexText = "Logged in using ChatGPT", run = "", codexRun = "" } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-engines-home-"));
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
   if (claude) {
     fs.writeFileSync(path.join(bin, "claude"), `#!${process.execPath}\nconst a = process.argv.slice(2);\nif (a[0] === "auth") { console.log(${JSON.stringify(JSON.stringify(auth))}); process.exit(0); }\n${run}\n`, { mode: 0o755 });
   }
-  if (codex) fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\necho "${codexText}"\n`, { mode: 0o755 });
+  // The Codex stub answers `login status` with a sentence; with `codexRun`, a prompt run prints events.
+  if (codex) fs.writeFileSync(path.join(bin, "codex"), codexRun
+    ? `#!${process.execPath}\nconst a = process.argv.slice(2);\nif (a[0] === "login") { console.log(${JSON.stringify(codexText)}); process.exit(0); }\n${codexRun}\n`
+    : `#!/bin/sh\necho "${codexText}"\n`, { mode: 0o755 });
   return { home, bin, env: { PATH: bin } };
 }
 
@@ -54,11 +57,11 @@ test("Claude Code is reported by how it is signed in: a plan, an API key, or not
   assert.match(none.fix, /claude\.com\/code/);
 });
 
-test("Codex and Gemini are read the same way, and never drive the chat yet", () => {
+test("Codex is read the same way and drives the chat; Gemini is read and does not yet", () => {
   const chat = codexStatus(machine({ codex: true }));
   assert.equal(chat.state, "ok");
   assert.equal(chat.billing, "plan");
-  assert.equal(chat.drives, false);
+  assert.equal(chat.drives, true);
   const key = codexStatus(machine({ codex: true, codexText: "Logged in using an API key" }));
   assert.equal(key.billing, "api-key");
   const out = codexStatus(machine({ codex: true, codexText: "Not logged in" }));
@@ -96,6 +99,9 @@ test("Claude Code's events become the lines a person should see", () => {
   assert.deepEqual(agentLines(rate), []);
   assert.deepEqual(agentLines(said), [{ phase: "agent", text: "Looking at the sign-in page." }, { phase: "agent-tool", text: "tapp_look — url: http://localhost:3000/login" }]);
   assert.deepEqual(agentLines(failed), [{ phase: "agent-warning", text: "Tool error: No booted simulator" }]);
+  // With hands, a command and an edit are shown as what they were.
+  const ran = { type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "npm install", description: "Install deps" } }, { type: "tool_use", name: "Write", input: { file_path: "/proj/hands.txt", content: "hi" } }, { type: "tool_use", name: "Edit", input: { file_path: "/proj/a.js", old_string: "x", new_string: "y" } }] } };
+  assert.deepEqual(agentLines(ran), [{ phase: "agent-tool", text: "$ npm install" }, { phase: "agent-tool", text: "wrote /proj/hands.txt" }, { phase: "agent-tool", text: "edited /proj/a.js" }]);
   assert.deepEqual(agentLines(fine), [], "a tool that answered is not news; what it found arrives in the agent's words");
   assert.deepEqual(agentLines(done), [{ phase: "agent-done", text: "The sign-in works." }]);
   assert.deepEqual(agentLines({ ...done, is_error: true, result: "" }), [{ phase: "agent-warning", text: "Claude Code stopped with an error." }]);
@@ -117,4 +123,74 @@ test("a turn resolves with the result's facts, fails with the reason, and stops 
   await new Promise((resolve) => setTimeout(resolve, 300));
   run.stop();
   await assert.rejects(run.done, /without a result|stopped/);
+});
+
+test("Codex is run non-interactively with tapp's server attached by override, read-only, approvals off; a thread resumes by id", () => {
+  const server = tappMcpServer({ packageRoot: "/pkg dir", env: { TAPP_HOME: "/Users/o/.tapp" }, node: "/usr/local/bin/node" });
+  assert.deepEqual(server, { command: "/usr/local/bin/node", args: ["/pkg dir/bin/tapp.js", "mcp"], env: { TAPP_HOME: "/Users/o/.tapp" } });
+  const fresh = codexArguments({ prompt: 'Check the "sign-in"', mcpServer: server, cwd: "/proj" });
+  assert.deepEqual(fresh.slice(0, 5), ["exec", "--json", "--skip-git-repo-check", "-C", "/proj"]);
+  assert.ok(fresh.includes('sandbox_mode="read-only"'), "a command that would change this machine is refused");
+  assert.ok(fresh.includes('approval_policy="never"'), "and never asked about, since nobody is at a terminal");
+  assert.ok(fresh.includes('mcp_servers.tapp.command="/usr/local/bin/node"'));
+  assert.ok(fresh.includes('mcp_servers.tapp.args=["/pkg dir/bin/tapp.js","mcp"]'), "paths are TOML strings, spaces and all");
+  assert.ok(fresh.includes('mcp_servers.tapp.env={TAPP_HOME="/Users/o/.tapp"}'), "the server shares TAPP_HOME");
+  assert.deepEqual(fresh.slice(-2), ["--", 'Check the "sign-in"'], "the prompt is the last argument, untouched, after the end of options — it may start with a dash");
+  const again = codexArguments({ prompt: "And checkout?", resume: "thread-9", mcpServer: server });
+  assert.deepEqual(again.slice(0, 4), ["exec", "resume", "--json", "--skip-git-repo-check"]);
+  assert.equal(again.includes("-C"), false, "a resumed thread keeps its own working directory");
+  assert.deepEqual(again.slice(-3), ["--", "thread-9", "And checkout?"]);
+  assert.ok(again.includes('mcp_servers.tapp.command="/usr/local/bin/node"'), "the overrides ride along on resume too");
+});
+
+test("Codex's events become the same lines a person sees from Claude Code", () => {
+  // Shapes from a real `codex exec --json` run on 2026-11-28, plus the tool-call items.
+  assert.deepEqual(codexLines({ type: "thread.started", thread_id: "01a2" }), [{ phase: "agent", text: "Codex is on it." }]);
+  assert.deepEqual(codexLines({ type: "turn.started" }), []);
+  assert.deepEqual(codexLines({ type: "item.completed", item: { id: "i2", type: "agent_message", text: "  Looking at the sign-in page.  " } }), [{ phase: "agent", text: "Looking at the sign-in page." }]);
+  assert.deepEqual(codexLines({ type: "item.started", item: { id: "i3", type: "mcp_tool_call", server: "tapp", tool: "tapp__tapp_look", arguments: { url: "http://localhost:3000/login" } } }), [{ phase: "agent-tool", text: "tapp_look — url: http://localhost:3000/login" }]);
+  assert.deepEqual(codexLines({ type: "item.completed", item: { id: "i3", type: "mcp_tool_call", tool: "tapp_look", status: "completed" } }), [], "a tool that answered is not news");
+  assert.deepEqual(codexLines({ type: "item.completed", item: { id: "i4", type: "mcp_tool_call", tool: "tapp_look", status: "failed", error: { message: "No booted simulator" } } }), [{ phase: "agent-warning", text: "Tool error: No booted simulator" }]);
+  assert.deepEqual(codexLines({ type: "item.started", item: { id: "i5", type: "command_execution", command: "ls src" } }), [{ phase: "agent-tool", text: "$ ls src" }]);
+  assert.deepEqual(codexLines({ type: "item.completed", item: { id: "i0", type: "error", message: "Codex is ignoring 2 unrecognized configuration settings." } }), [], "its owner's config complaints are not the person's business");
+  assert.deepEqual(codexLines({ type: "item.completed", item: { id: "i6", type: "error", message: "Rate limited" } }), [{ phase: "agent-warning", text: "Rate limited" }]);
+  assert.deepEqual(codexLines({ type: "item.completed", item: { id: "i7", type: "reasoning", text: "thinking…" } }), [], "thinking is not shown");
+  assert.deepEqual(codexLines({ type: "turn.completed", usage: { input_tokens: 10 } }), []);
+  assert.deepEqual(codexLines({ type: "turn.failed", error: { message: "context too long" } }), [{ phase: "agent-warning", text: "Codex could not finish: context too long" }]);
+  assert.deepEqual(codexLines({ type: "error", message: "stream disconnected" }), [{ phase: "agent-warning", text: "stream disconnected" }]);
+  assert.deepEqual(codexLines(null), []);
+});
+
+test("a Codex turn resolves on turn.completed with the thread id and the last message, and fails with Codex's reason", async () => {
+  const ok = machine({ codex: true, codexRun: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t1" }));\nconsole.log(JSON.stringify({ type: "turn.started" }));\nconsole.log(JSON.stringify({ type: "item.completed", item: { id: "a", type: "agent_message", text: "first" } }));\nconsole.log(JSON.stringify({ type: "item.completed", item: { id: "b", type: "agent_message", text: "done" } }));\nconsole.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, output_tokens: 2 } }));` });
+  const events = [];
+  const good = await runCodex({ binary: path.join(ok.bin, "codex"), args: ["exec", "x"], cwd: ok.home, onEvent: (e) => events.push(e.type) }).done;
+  assert.deepEqual(good, { sessionId: "t1", text: "done", turns: 1, costUsd: 0, isError: false, stopped: false });
+  assert.deepEqual(events, ["thread.started", "turn.started", "item.completed", "item.completed", "turn.completed"]);
+
+  const failed = machine({ codex: true, codexRun: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t2" }));\nconsole.log(JSON.stringify({ type: "turn.failed", error: { message: "usage limit reached" } }));` });
+  const bad = await runCodex({ binary: path.join(failed.bin, "codex"), args: ["exec", "x"], cwd: failed.home }).done;
+  assert.equal(bad.isError, true);
+  assert.equal(bad.text, "usage limit reached");
+
+  const out = machine({ codex: true, codexRun: `console.error("Not logged in. Run codex login.");\nprocess.exit(1);` });
+  await assert.rejects(runCodex({ binary: path.join(out.bin, "codex"), args: ["exec", "x"], cwd: out.home }).done, /Codex ended \(exit 1\) without finishing the turn: Not logged in\. Run codex login\./);
+});
+
+test("with hands, the agent keeps its own tools under Claude Code's auto mode and Codex writes inside the project (ADR-0012 §3a)", () => {
+  const claude = claudeArguments({ prompt: "Set this machine up", hands: true, mcpConfig: "{}" });
+  assert.deepEqual(claude.slice(0, 2), ["-p", "Set this machine up"]);
+  assert.equal(claude[claude.indexOf("--permission-mode") + 1], "auto", "Claude Code's own judgement decides; nothing waits on a prompt");
+  assert.equal(claude.includes("--disallowedTools"), false, "the shell and edits are back");
+  assert.equal(claude[claude.indexOf("--allowedTools") + 1], AGENT_ALLOWED_TOOLS, "tapp's tools stay pre-approved");
+  const noHands = claudeArguments({ prompt: "x", hands: false });
+  assert.equal(noHands[noHands.indexOf("--permission-mode") + 1], "default");
+  assert.ok(noHands.includes("--disallowedTools"), "off is today's behaviour, by name");
+
+  const codex = codexArguments({ prompt: "x", hands: true, cwd: "/proj" });
+  assert.ok(codex.includes('sandbox_mode="workspace-write"'), "it may write inside the project");
+  assert.ok(codex.includes('approval_policy="on-request"'), "outside it, a request nobody answers is a refusal");
+  assert.equal(codex.includes('sandbox_mode="read-only"'), false);
+  const codexResumed = codexArguments({ prompt: "y", resume: "t1", hands: true });
+  assert.ok(codexResumed.includes('sandbox_mode="workspace-write"'), "and the same on a resumed thread");
 });

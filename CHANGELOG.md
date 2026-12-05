@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.35.15
+
+**Codex drives the chat.** Signed in with ChatGPT, Codex now drives tapp from the Studio chat
+the way Claude Code does: `codex exec --json` with tapp's tools attached, a read-only sandbox and
+no approvals to wait on, each thread resumed by its id, each engine keeping its own threads.
+Choose it under *Your agent*; the Studio's brief opens the first turn. Codex cannot be stripped
+of its shell the way Claude Code can, so its boundary is the sandbox: it may look, it may not
+write.
+
+**The agent may use this machine.** The point of driving the coding agent you already signed in
+to is that it runs on your own computer, like it would in your terminal — so now it can. A switch
+on the setup card, *Let the agent use this machine*, on by default on your own machine: Claude
+Code keeps its shell and edits under its own auto permission mode, Codex writes inside the project
+and runs commands there, and the chat says what was run. Ask it to install what a target needs,
+start the app, fix the build. Off, it only reads the project and drives tapp's tools, as before.
+A hosted Studio spawns nothing either way.
+
+**Sign in with ChatGPT, for tapp's own checks.** A few things tapp does itself ask a model —
+drafting a journey from a goal, the optional note on each finding after a run. A local Studio
+now offers *Sign in with ChatGPT* so those run on your plan at no further cost, the way OpenAI
+allows an open-source app on your own machine to: sign in once in your browser, revoke it any
+time in ChatGPT's settings; the sign-in stays on this machine under `TAPP_HOME` at 0600 and
+goes to api.openai.com and nowhere else. The protocol is implemented directly (OpenAI's DevKit
+is noncommercially licensed and cannot ship inside an MIT package). A ChatGPT sign-in outranks an
+`ANTHROPIC_API_KEY` that happens to be in the shell and counts as the remote-AI opt-in; a hosted
+Studio never offers it. There is no *Sign in with Claude* and there will not be one — Anthropic's
+terms do not allow a third-party app to use a Claude plan — and the setup card says so, beside
+the one thing that is true: a Claude Max plan includes $100–200 a month of API credit for a key
+from a linked Console organisation.
+
 ## 0.35.14
 
 **The brand page carries the audit.** A brand's website row now shows the newest read-only audit

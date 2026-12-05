@@ -407,3 +407,41 @@ test("upload resolves a relative file path against the Flow file's own directory
     } finally { process.chdir(originalCwd); }
   } finally { await browser.close(); }
 });
+
+// TM-1299: a text check on a filled box reads what the box holds. In 0.35.7 a client Flow
+// chose a suggested address and the box plainly showed it, but assert_text read innerText
+// (always "" for an <input>) and failed.
+const FILLED_PAGE = `<!doctype html><body>
+  <label for="email">Email</label><input id="email" type="email">
+  <label for="note">Note</label><textarea id="note"></textarea>
+  <label for="town">Town</label><select id="town"><option value="">Pick one</option><option value="lynn">Lynn, MA</option></select>
+  <ul><li><button id="pick" onclick="email.value='drew.practice@gmail.com'">Did you mean drew.practice@gmail.com?</button></li></ul>
+</body>`;
+
+test("assert_text reads what a text box, text area and dropdown hold after typing or choosing", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext()).newPage();
+    await page.setContent(FILLED_PAGE, { waitUntil: "domcontentloaded" });
+    const step = (s) => executeWebFlowStep({ page, step: s });
+    assert.equal((await step({ type: { field: "Email", value: "drew.practice@gmai.com" } })).status, "pass");
+    assert.equal((await step({ tap: "Did you mean drew.practice@gmail.com?" })).status, "pass");
+    const holds = await step({ assert_text: { of: "email", contains: "drew.practice@gmail.com" } });
+    assert.equal(holds.status, "pass", holds.detail);
+    await page.fill("#note", "Prefers mornings");
+    assert.equal((await step({ assert_text: { of: "Note", contains: "mornings" } })).status, "pass");
+    await page.selectOption("#town", "lynn");
+    assert.equal((await step({ assert_text: { of: "Town", contains: "Lynn, MA" } })).status, "pass");
+    const wrong = await step({ assert_text: { of: "email", contains: "gmai.com", timeoutMs: 300 } });
+    assert.equal(wrong.status, "fail", "the old misspelling is gone from the box");
+  } finally { await browser.close(); }
+});
+
+test("assert_text still reads innerText when an element cannot be scripted", async () => {
+  const page = new FakePage();
+  page.current = "dashboard";
+  const out = await executeWebFlowStep({ page, step: { assert_text: { of: "Settings", contains: "Settings" } } });
+  assert.equal(out.status, "pass");
+});

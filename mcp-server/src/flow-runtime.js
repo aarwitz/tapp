@@ -56,7 +56,7 @@ export const FLOW_ACTIONS = Object.freeze([
   { action: "assert_screen", target: "the detected SCREEN TITLE (navigation bar / heading), not arbitrary text", passes: "the current screen's title equals the target" },
   { action: "assert_exists", target: "label / text", passes: "an element with that text or id is present" },
   { action: "assert_absent", target: "label / text", passes: "no element with that text or id is present" },
-  { action: "assert_text", target: "{of, contains}", passes: "the element's text contains the substring" },
+  { action: "assert_text", target: "{of, contains}", passes: "the element's text contains the substring (a text box: what it currently holds)" },
   { action: "assert_ai", target: "a natural-language expectation", passes: "the vision judge agrees (needs ANTHROPIC_API_KEY; advisory)" },
 ]);
 const FLOW_ACTION_NAMES = new Set(FLOW_ACTIONS.map((a) => a.action));

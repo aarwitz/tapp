@@ -755,13 +755,43 @@ function renderSetup() {
     : "";
   const apiKey = setup.apiKey?.set
     ? `<div class="button-row"><span>API key on file ${esc(setup.apiKey.hint)} — bills per use.</span><button class="quiet" type="button" data-apikey-forget>Forget</button></div>`
-    : `<form id="setup-apikey" autocomplete="off"><input name="key" type="password" placeholder="Or paste an Anthropic API key (sk-ant-…) — bills per use" aria-label="Anthropic API key" autocomplete="off" required><button class="quiet" type="submit">Save key</button></form>`;
-  const agent = `<li class="setup-step"><i>${mark(agentOk, !!claude && claude.state !== "missing")}</i><div><h3>Your agent</h3><p>tapp signs you in to nothing and holds no token: it drives the coding agent you already signed in to, on your own plan.</p><ul>${engineRows}</ul>${codexSignIn}${apiKey}</div></li>`;
+    : `<form id="setup-apikey" autocomplete="off"><input name="key" type="password" placeholder="Or paste an Anthropic API key (sk-ant-…) — bills per use" aria-label="Anthropic API key" autocomplete="off" required><button class="quiet" type="submit">Save key</button></form><small class="muted">A Claude Max plan includes $100–200 a month of API credit: link a Console organisation under claude.ai → Settings → Billing and paste a key from it.</small>`;
+  // tapp's own calls — drafting a journey, the optional notes on findings — on the person's
+  // ChatGPT plan, the way OpenAI allows an open-source app on their machine to (ADR-0012 §6).
+  // Anthropic allows no such thing, and the card says so instead of hiding the asymmetry.
+  const chatgpt = setup.chatgpt || {};
+  const brain = chatgpt.signedIn
+    ? `<div class="button-row"><span class="journey-status passing">signed in</span><span>ChatGPT plan${chatgpt.email ? ` · ${esc(chatgpt.email)}` : ""}${chatgpt.model ? ` · ${esc(chatgpt.model)}` : ""}</span><button class="quiet" type="button" data-chatgpt-signout>Sign out</button></div>`
+    : chatgpt.pending
+      ? `<div class="button-row"><span>Finish in the tab that opened — or <a href="${esc(chatgpt.pending.url)}" target="_blank" rel="noreferrer">open it again</a>. Waiting for you…</span><button class="quiet" type="button" data-chatgpt-cancel>Cancel</button></div>`
+      : `<div class="button-row"><button class="quiet" type="button" data-chatgpt-signin>Sign in with ChatGPT</button><small>Opens ChatGPT in a new tab. The sign-in stays on this machine and goes to api.openai.com and nowhere else; revoke it any time in ChatGPT's settings.</small></div>`;
+  const own = `<details class="own-checks"><summary>Optional: tapp's own checks on your ChatGPT plan</summary><p class="muted">Apart from the agent, a few things tapp does itself ask a model — drafting a journey from a goal, a note on each finding after a run. Signed in with ChatGPT, those run on your plan too. (Anthropic allows no Claude equivalent; a Claude Max plan's monthly API credit is the stand-in, through a key.)</p>${brain}</details>`;
+
+  // Whether the agent may use this machine (ADR-0012 §3a): on, it runs commands, installs what a
+  // target needs and edits the project, the way it would in a terminal; off, it only reads the
+  // project and drives tapp's tools. The owner's switch, remembered on this machine.
+  const hands = setup.hands !== false;
+  const handsRow = `<label class="hands-row"><input type="checkbox" data-agent-hands ${hands ? "checked" : ""}> <span><strong>Let the agent use this machine</strong><small>${hands ? "On: it can run commands, install what a target needs, start the app and edit the project — like it would in your terminal, on your plan. Each turn says what it ran." : "Off: it only reads the project and drives tapp's tools. Nothing on this machine is run or changed."}</small></span></label>`;
+  const agent = `<li class="setup-step"><i>${mark(agentOk, !!claude && claude.state !== "missing")}</i><div><h3>Your agent</h3><p>tapp signs you in to nothing and holds no token: it drives the coding agent you already signed in to — Claude Code or Codex — in the background on this computer, on your own plan.</p><ul>${engineRows}</ul>${handsRow}${codexSignIn}${apiKey}${own}</div></li>`;
+
 
   const targets = `<li class="setup-step"><i>${mark(readyTargets.length > 1, readyTargets.length === 1)}</i><div><h3>What you'll test</h3><p>What this machine has for each kind of app, and the one thing to install when something is missing.</p><ul>${(setup.targets || []).map((t) => `<li><span>${mark(t.ready)}</span><span><strong>${esc(t.label)}</strong>${t.items.map((i) => `<small>${i.ok ? "✓" : "○"} ${esc(i.text)}${i.fix ? ` — ${esc(i.fix)}` : ""}</small>`).join("")}</span></li>`).join("")}</ul></div></li>`;
 
   const account = `<li class="setup-step"><i>${mark(!!setup.link)}</i><div><h3>Your account <small>optional</small></h3><p>${setup.link ? `Journeys run here report to <strong>${esc(setup.link.email || setup.link.origin)}</strong>. <button class="quiet" type="button" data-unlink-studio>Disconnect</button>` : "Link this machine to your account on app.runtapp.com and journeys run here show up there with how they went. Nothing else leaves this machine."}</p>${setup.link ? "" : linkFormMarkup()}</div></li>`;
   steps.innerHTML = runtime + agent + targets + account;
+}
+
+// While a ChatGPT sign-in is open in another tab, look every few seconds for it to finish.
+function watchChatGPTSignIn() {
+  if (state.chatgptPoll) return;
+  state.chatgptPoll = setInterval(async () => {
+    await refreshSetup();
+    const chatgpt = state.setup?.chatgpt;
+    if (!chatgpt?.pending || chatgpt?.signedIn) {
+      clearInterval(state.chatgptPoll); state.chatgptPoll = null;
+      if (chatgpt?.signedIn) toast("Signed in with ChatGPT — tapp's own checks run on your plan.");
+    }
+  }, 3000);
 }
 
 async function refreshSetup() {
@@ -1790,6 +1820,13 @@ document.addEventListener("click", (event) => {
   if (event.target.closest("#chat-prompt-stop")) {
     api("/api/operations/agent-stop", { method:"POST", body:"{}" }).then((r) => toast(r.stopped ? "Stopping the agent after this step." : "Nothing was running.")).catch((error) => toast(error.message, true));
   }
+  const handsBox = event.target.closest("[data-agent-hands]");
+  if (handsBox) {
+    const hands = handsBox.checked;
+    api("/api/engines", { method:"POST", body: JSON.stringify({ hands }) })
+      .then(async () => { toast(hands ? "The agent may use this machine." : "The agent only reads the project now."); await refreshSetup(); })
+      .catch((error) => { handsBox.checked = !hands; toast(error.message, true); });
+  }
   const engineButton = event.target.closest("[data-engine-select]");
   if (engineButton) {
     api("/api/engines", { method:"POST", body: JSON.stringify({ engine: engineButton.dataset.engineSelect }) })
@@ -1817,6 +1854,18 @@ document.addEventListener("click", (event) => {
   }
   if (event.target.closest("[data-codex-cancel]")) {
     api("/api/engines/codex/sign-in", { method:"DELETE" }).then(refreshSetup).catch((error) => toast(error.message, true));
+  }
+  if (event.target.closest("[data-chatgpt-signin]")) {
+    // The tab must open from the click itself, or the browser blocks it as a pop-up.
+    const tab = window.open("", "_blank");
+    api("/api/engines/chatgpt/sign-in", { method:"POST", body:"{}" }).then(async (data) => {
+      if (tab) tab.location = data.url; else window.open(data.url, "_blank");
+      await refreshSetup();
+      watchChatGPTSignIn();
+    }).catch((error) => { if (tab) tab.close(); toast(error.message, true); });
+  }
+  if (event.target.closest("[data-chatgpt-cancel]") || event.target.closest("[data-chatgpt-signout]")) {
+    api("/api/engines/chatgpt/sign-in", { method:"DELETE" }).then(refreshSetup).catch((error) => toast(error.message, true));
   }
   const planButton = event.target.closest("[data-plan-account]");
   if (planButton) {

@@ -4,9 +4,11 @@
 // terms (2026-02-19) forbid using a Claude Free/Pro/Max OAuth token in any product but Claude
 // Code and claude.ai — the Agent SDK included — so the only honest way to put a person's Claude
 // plan behind the Studio chat is the one Gideon uses: find the `claude` they already signed in
-// to, and drive it. Codex and Gemini are found the same way. This module knows which of those are
-// on this machine, whether each is signed in with a plan (or an API key, which bills per use),
-// and how to run one with tapp's tools attached and nothing else — no shell, no file edits.
+// to, and drive it. Codex is found and driven the same way (`codex exec --json`, signed in with
+// ChatGPT); Gemini is found. This module knows which of those are on this machine, whether each
+// is signed in with a plan (or an API key, which bills per use), and how to run one with tapp's
+// tools attached and nothing else — no shell for Claude Code, a read-only sandbox for Codex, no
+// file edits for either.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +18,7 @@ import { spawn, spawnSync } from "node:child_process";
 export const ENGINES = Object.freeze([
   { id: "claude", label: "Claude Code", binary: "claude", plan: "Claude", drives: true,
     install: "Install Claude Code from claude.com/code, then run `claude` in a terminal and sign in with your Claude account." },
-  { id: "codex", label: "Codex", binary: "codex", plan: "ChatGPT", drives: false,
+  { id: "codex", label: "Codex", binary: "codex", plan: "ChatGPT", drives: true,
     install: "Install Codex (npm i -g @openai/codex), then run `codex login` and sign in with your ChatGPT account." },
   { id: "gemini", label: "Gemini CLI", binary: "gemini", plan: "Google", drives: false,
     install: "Install Gemini CLI (npm i -g @google/gemini-cli), then run `gemini` and sign in with Google." },
@@ -110,10 +112,45 @@ export function detectEngines(options = {}) {
 }
 
 /** The MCP server the agent gets: this very package, on this machine, sharing TAPP_HOME. */
-export function tappMcpConfig({ packageRoot, env = process.env, node = process.execPath }) {
+export function tappMcpServer({ packageRoot, env = process.env, node = process.execPath }) {
   const serverEnv = {};
   if (env.TAPP_HOME) serverEnv.TAPP_HOME = env.TAPP_HOME;
-  return JSON.stringify({ mcpServers: { tapp: { command: node, args: [path.join(packageRoot, "bin", "tapp.js"), "mcp"], ...(Object.keys(serverEnv).length ? { env: serverEnv } : {}) } } });
+  return { command: node, args: [path.join(packageRoot, "bin", "tapp.js"), "mcp"], env: serverEnv };
+}
+
+/** The same server as Claude Code's `--mcp-config` JSON. */
+export function tappMcpConfig(options) {
+  const server = tappMcpServer(options);
+  return JSON.stringify({ mcpServers: { tapp: { command: server.command, args: server.args, ...(Object.keys(server.env).length ? { env: server.env } : {}) } } });
+}
+
+// A TOML basic string, for Codex's `-c key=value` overrides (the value is parsed as TOML).
+const toml = (value) => `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+/**
+ * How Codex is run for one chat turn: `codex exec --json`, its events as JSON lines, tapp's MCP
+ * server attached by configuration override (nothing is written to ~/.codex), the sandbox
+ * read-only and approvals off, so a command that would change this machine is refused rather
+ * than asked about. A thread continues with `codex exec resume <id>`, which takes the same
+ * overrides but no working directory — the thread remembers its own.
+ */
+export function codexArguments({ prompt, resume = "", mcpServer, cwd = "", model = "", hands = false }) {
+  // With hands (ADR-0012 §3a): write inside the project and run commands there; a command that
+  // would reach outside asks, and in a run with nobody to ask that is a refusal, not a prompt.
+  const overrides = hands
+    ? ["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="on-request"']
+    : ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"'];
+  if (mcpServer) {
+    overrides.push("-c", `mcp_servers.tapp.command=${toml(mcpServer.command)}`, "-c", `mcp_servers.tapp.args=[${mcpServer.args.map(toml).join(",")}]`);
+    const env = Object.entries(mcpServer.env || {});
+    if (env.length) overrides.push("-c", `mcp_servers.tapp.env={${env.map(([k, v]) => `${k}=${toml(v)}`).join(",")}}`);
+  }
+  if (model) overrides.push("-m", model);
+  // `--` ends the options: the first turn's prompt opens with the brief, whose first line is
+  // `---`, and a bare prompt may start with a dash too — either reads as a flag otherwise
+  // (found live on 2026-11-28: "Usage: codex exec [OPTIONS] [PROMPT]", exit 2).
+  if (resume) return ["exec", "resume", "--json", "--skip-git-repo-check", ...overrides, "--", resume, String(prompt)];
+  return ["exec", "--json", "--skip-git-repo-check", ...(cwd ? ["-C", cwd] : []), ...overrides, "--", String(prompt)];
 }
 
 /**
@@ -121,9 +158,14 @@ export function tappMcpConfig({ packageRoot, env = process.env, node = process.e
  * with tapp's tools and the project to read — and the tools that would touch this machine ruled
  * out by name, not only left unlisted. A thread continues with `--resume`.
  */
-export function claudeArguments({ prompt, resume = "", mcpConfig, systemPromptFile = "", model = "" }) {
-  const args = ["-p", String(prompt), "--output-format", "stream-json", "--verbose", "--permission-mode", "default",
-    "--allowedTools", AGENT_ALLOWED_TOOLS, "--disallowedTools", AGENT_DISALLOWED_TOOLS];
+export function claudeArguments({ prompt, resume = "", mcpConfig, systemPromptFile = "", model = "", hands = false }) {
+  // With hands (ADR-0012 §3a) the agent keeps Claude Code's own tools — shell, edits — under
+  // Claude Code's `auto` permission mode, where its own judgement decides and nothing waits on a
+  // prompt nobody can answer. tapp's tools stay pre-approved either way.
+  const args = hands
+    ? ["-p", String(prompt), "--output-format", "stream-json", "--verbose", "--permission-mode", "auto", "--allowedTools", AGENT_ALLOWED_TOOLS]
+    : ["-p", String(prompt), "--output-format", "stream-json", "--verbose", "--permission-mode", "default",
+      "--allowedTools", AGENT_ALLOWED_TOOLS, "--disallowedTools", AGENT_DISALLOWED_TOOLS];
   if (mcpConfig) args.push("--mcp-config", mcpConfig);
   if (systemPromptFile) args.push("--append-system-prompt-file", systemPromptFile);
   if (model) args.push("--model", model);
@@ -157,6 +199,10 @@ export function agentLines(event) {
       if (block?.type === "text" && String(block.text || "").trim()) lines.push({ phase: "agent", text: String(block.text).trim().slice(0, 1200) });
       if (block?.type === "tool_use") {
         const name = String(block.name || "tool").replace(TOOL_PREFIX, "");
+        // With hands (§3a) the agent runs commands and edits files; the chat shows which, the way
+        // a terminal would, so "it ran something" is never the whole story.
+        if (name === "Bash" && block.input?.command) { lines.push({ phase: "agent-tool", text: `$ ${String(block.input.command).slice(0, 200)}` }); continue; }
+        if (["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(name) && block.input?.file_path) { lines.push({ phase: "agent-tool", text: `${name === "Write" ? "wrote" : "edited"} ${String(block.input.file_path).slice(0, 200)}` }); continue; }
         const summary = summarizeInput(block.input);
         lines.push({ phase: "agent-tool", text: `${name}${summary ? ` — ${summary}` : ""}` });
       }
@@ -176,37 +222,107 @@ export function agentLines(event) {
   return [];
 }
 
+const CODEX_TOOL_PREFIX = /^(mcp__)?tapp__/;
+
+/**
+ * One Codex event (`codex exec --json`) → the chat lines a person should see, in the same
+ * phases Claude Code's take. Shapes from a real run on 2026-11-28: `thread.started`,
+ * `turn.started`, `item.completed` with an item of type `agent_message`, `reasoning`,
+ * `command_execution`, `mcp_tool_call` or `error`, then `turn.completed` with usage; a turn
+ * that could not finish is `turn.failed`, and `error` is an event of its own.
+ */
+export function codexLines(event) {
+  if (!event || typeof event !== "object") return [];
+  if (event.type === "thread.started") return [{ phase: "agent", text: "Codex is on it." }];
+  if (event.type === "turn.failed") return [{ phase: "agent-warning", text: `Codex could not finish: ${String(event.error?.message || "unknown error").slice(0, 300)}` }];
+  if (event.type === "error") return [{ phase: "agent-warning", text: String(event.message || "Codex reported an error.").slice(0, 300) }];
+  if (event.type !== "item.completed" && event.type !== "item.started") return [];
+  const item = event.item;
+  if (!item || typeof item !== "object") return [];
+  if (item.type === "agent_message" && event.type === "item.completed") {
+    const text = String(item.text || "").trim();
+    return text ? [{ phase: "agent", text: text.slice(0, 1200) }] : [];
+  }
+  if (item.type === "mcp_tool_call") {
+    if (event.type === "item.completed") {
+      const failed = item.status === "failed" || item.error;
+      return failed ? [{ phase: "agent-warning", text: `Tool error: ${String(item.error?.message || item.error || item.result?.error || "the tool failed").slice(0, 300)}` }] : [];
+    }
+    const name = String(item.tool || item.name || "tool").replace(CODEX_TOOL_PREFIX, "");
+    const summary = summarizeInput(item.arguments || item.input);
+    return [{ phase: "agent-tool", text: `${name}${summary ? ` — ${summary}` : ""}` }];
+  }
+  if (item.type === "command_execution" && event.type === "item.started") return [{ phase: "agent-tool", text: `$ ${String(item.command || "").slice(0, 200)}` }];
+  if (item.type === "error") {
+    // Codex repeats its configuration complaints as error items; they are its owner's business.
+    const text = String(item.message || "").trim();
+    return text && !/unrecognized configuration/i.test(text) ? [{ phase: "agent-warning", text: text.slice(0, 300) }] : [];
+  }
+  return [];
+}
+
+// Spawn a CLI that prints JSON lines; every parsed line reaches `onLine`, the rest is kept as
+// the reason when the run ends without saying why.
+function spawnJsonLines({ binary, args, cwd, env, label, onLine }) {
+  const child = spawn(binary, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  const tails = { stderr: "", stdout: "" };
+  child.stderr.on("data", (chunk) => { tails.stderr = (tails.stderr + chunk).slice(-2000); });
+  readline.createInterface({ input: child.stdout }).on("line", (line) => {
+    if (!line.trim()) return;
+    let event;
+    try { event = JSON.parse(line); } catch { tails.stdout = (tails.stdout + line).slice(-2000); return; }
+    onLine(event);
+  });
+  const ended = new Promise((resolve, reject) => {
+    child.on("error", (error) => reject(new Error(`Could not start ${label}: ${error.message}`)));
+    // The stream can still be draining when the process closes; let it finish.
+    child.on("close", (code, signal) => setImmediate(() => resolve({ code, signal })));
+  });
+  const reason = () => (tails.stderr || tails.stdout).trim().split("\n").filter(Boolean).slice(-3).join(" · ");
+  return { child, ended, reason, stop: () => { try { child.kill("SIGINT"); } catch { /* already gone */ } } };
+}
+
 /**
  * Run Claude Code for one turn. Resolves with the result event's facts once the process ends;
  * rejects when it ends with no result. `stop()` ends the turn the way Ctrl-C would.
  */
 export function runClaude({ binary, args, cwd, env = process.env, onEvent = () => {} }) {
-  const child = spawn(binary, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   let result = null;
-  let stderrTail = "";
-  let stdoutTail = "";
-  child.stderr.on("data", (chunk) => { stderrTail = (stderrTail + chunk).slice(-2000); });
-  const lines = readline.createInterface({ input: child.stdout });
-  lines.on("line", (line) => {
-    if (!line.trim()) return;
-    let event;
-    try { event = JSON.parse(line); } catch { stdoutTail = (stdoutTail + line).slice(-2000); return; }
+  const run = spawnJsonLines({ binary, args, cwd, env, label: "Claude Code", onLine: (event) => {
     if (event?.type === "result") result = event;
     try { onEvent(event); } catch { /* a listener's problem is not the run's */ }
+  } });
+  const done = run.ended.then(({ code, signal }) => {
+    if (result) return { sessionId: String(result.session_id || ""), text: String(result.result || ""), turns: Number(result.num_turns) || 0, costUsd: Number(result.total_cost_usd) || 0, isError: result.is_error === true, stopped: signal === "SIGINT" };
+    const reason = run.reason();
+    throw new Error(signal ? `Claude Code was stopped (${signal})` : `Claude Code ended (exit ${code}) without a result${reason ? `: ${reason}` : ""}`);
   });
-  const done = new Promise((resolve, reject) => {
-    child.on("error", (error) => reject(new Error(`Could not start Claude Code: ${error.message}`)));
-    child.on("close", (code, signal) => {
-      // The stream can still be draining when the process closes; let it finish.
-      setImmediate(() => {
-        if (result) {
-          resolve({ sessionId: String(result.session_id || ""), text: String(result.result || ""), turns: Number(result.num_turns) || 0, costUsd: Number(result.total_cost_usd) || 0, isError: result.is_error === true, stopped: signal === "SIGINT" });
-          return;
-        }
-        const reason = (stderrTail || stdoutTail).trim().split("\n").filter(Boolean).slice(-3).join(" · ");
-        reject(new Error(signal ? `Claude Code was stopped (${signal})` : `Claude Code ended (exit ${code}) without a result${reason ? `: ${reason}` : ""}`));
-      });
-    });
+  return { child: run.child, done, stop: run.stop };
+}
+
+/**
+ * Run Codex for one turn, the same contract as `runClaude`: the thread id is the session, the
+ * last agent message is the text, and a turn that never reached `turn.completed` is an error
+ * with the reason Codex gave. Codex reports token usage, not a price, so the cost is 0.
+ */
+export function runCodex({ binary, args, cwd, env = process.env, onEvent = () => {} }) {
+  let threadId = "";
+  let text = "";
+  let completed = false;
+  let failure = "";
+  const run = spawnJsonLines({ binary, args, cwd, env, label: "Codex", onLine: (event) => {
+    if (event?.type === "thread.started") threadId = String(event.thread_id || "");
+    else if (event?.type === "item.completed" && event.item?.type === "agent_message") text = String(event.item.text || "");
+    else if (event?.type === "turn.completed") completed = true;
+    else if (event?.type === "turn.failed") failure = String(event.error?.message || "the turn failed");
+    else if (event?.type === "error") failure = String(event.message || "Codex reported an error");
+    try { onEvent(event); } catch { /* a listener's problem is not the run's */ }
+  } });
+  const done = run.ended.then(({ code, signal }) => {
+    if (completed) return { sessionId: threadId, text, turns: 1, costUsd: 0, isError: false, stopped: signal === "SIGINT" };
+    if (threadId && failure) return { sessionId: threadId, text: failure, turns: 1, costUsd: 0, isError: true, stopped: signal === "SIGINT" };
+    const reason = failure || run.reason();
+    throw new Error(signal ? `Codex was stopped (${signal})` : `Codex ended (exit ${code}) without finishing the turn${reason ? `: ${reason}` : ""}`);
   });
-  return { child, done, stop: () => { try { child.kill("SIGINT"); } catch { /* already gone */ } } };
+  return { child: run.child, done, stop: run.stop };
 }

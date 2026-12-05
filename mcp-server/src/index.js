@@ -31,6 +31,7 @@ const workspaceRoot = (() => {
 const scriptsDir = path.join(repoRoot, "scripts");
 import { writeCaptureProvenance, readCaptureProvenance, captureBelongsToProject, provenanceLabel } from "./capture-provenance.js";
 import { chooseSignInSubmit, findSignInSubmit } from "./sign-in.js";
+import { ChatGPTPlan } from "./chatgpt-plan.js";
 // TAPP_HOME (set by the `tapp` CLI when installed) redirects writable output to a user directory.
 // Unset (a source checkout), evidence still goes to ~/.tapp/captures (TM-651): never into the
 // repository, where the evidence clearing-out never looks.
@@ -1594,7 +1595,16 @@ export async function captureScreenshotImage(maxWidth) {
 // explicitly-invoked AI tools (tapp_session (action draft_flow), assert_ai) carry their own consent.
 export function remoteAiOptedIn(env = process.env) {
   if ((env.TAPP_SUBSCRIPTION_TOKEN || "").trim()) return true;
+  // Signing in with ChatGPT in the Studio is the same explicit choice: the person asked for
+  // their plan to power tapp's own calls (ADR-0012 §6).
+  if (chatgptPlan(env).status().signedIn) return true;
   return ["1", "true", "yes"].includes(String(env.TAPP_ENABLE_REMOTE_AI || "").trim().toLowerCase());
+}
+
+// The person's ChatGPT sign-in lives beside the machine's other agent state, under TAPP_HOME.
+export function chatgptPlan(env = process.env) {
+  const home = (env.TAPP_HOME || "").trim() || path.join(os.homedir(), ".tapp");
+  return new ChatGPTPlan({ root: path.join(home, "agent") });
 }
 
 // Robust "is p inside root" — a plain startsWith(root) accepts sibling dirs that share a
@@ -1611,6 +1621,10 @@ function resolveModelBackend() {
     const url = base.endsWith("/v1/messages") ? base : base + "/v1/messages";
     return { url, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" } };
   }
+  // A ChatGPT sign-in made in the Studio outranks a key that happens to be in the shell: the
+  // person chose their plan on purpose, and a key bills per use.
+  const plan = chatgptPlan();
+  if (plan.status().signedIn) return { kind: "chatgpt", plan, url: plan.endpoints.api, headers: {} };
   const key = (process.env.ANTHROPIC_API_KEY || "").trim();
   if (key) {
     return { url: "https://api.anthropic.com/v1/messages", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" } };
@@ -1619,6 +1633,10 @@ function resolveModelBackend() {
 }
 
 async function callModel(backend, { system, userText, model, maxTokens = 1500 }) {
+  if (backend?.kind === "chatgpt") {
+    try { return await backend.plan.respond({ system, userText, model: model || process.env.TAPP_CHATGPT_MODEL || "" }); }
+    catch (error) { return { error: `ChatGPT plan: ${error.message}` }; }
+  }
   const body = JSON.stringify({ model: model || process.env.TAPP_FLOW_MODEL || "claude-sonnet-4-6", max_tokens: maxTokens, system, messages: [{ role: "user", content: userText }] });
   const res = await fetch(backend.url, { method: "POST", headers: backend.headers, body });
   if (!res.ok) return { error: `model HTTP ${res.status}: ${(await res.text()).slice(0, 300)}` };
@@ -4285,7 +4303,7 @@ async function handleTool(name, args = {}) {
     if (!isNonEmptyString(args.goal)) return errorResult("goal is required");
     if (!isNonEmptyString(args.appBundleId)) return errorResult("appBundleId is required");
     const backend = resolveModelBackend();
-    if (!backend) return errorResult("AI-generate needs a model backend — set TAPP_SUBSCRIPTION_TOKEN or ANTHROPIC_API_KEY.");
+    if (!backend) return errorResult("AI-generate needs a model backend — sign in with ChatGPT in the Studio (tapp app), or set TAPP_SUBSCRIPTION_TOKEN or ANTHROPIC_API_KEY.");
     const bundleId = args.appBundleId.trim();
 
     // 1) Grounding: reuse a capture's markers, else explore the app to build a screen/control map.

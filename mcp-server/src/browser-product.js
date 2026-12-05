@@ -24,7 +24,8 @@ import { accessConfig, createAccessVerifier } from "./access-jwt.js";
 import { oauthProviders, oauthAuthorizeUrl, oauthEmailFromCode, isOauthProvider } from "./oauth.js";
 import { journeyFromCapture, JourneyStore, slugify } from "./journeys.js";
 import { AlertStore, alertForChange, alertMessage, brandAlertMessage, deliverAlert } from "./alerts.js";
-import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, tappMcpConfig } from "./engines.js";
+import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, tappMcpConfig, tappMcpServer, codexArguments, codexLines, runCodex } from "./engines.js";
+import { ChatGPTPlan } from "./chatgpt-plan.js";
 import { mapBrand, fetchPublicPage, BrandStore, dueBrands } from "./surfaces.js";
 import { publicGet } from "./public-network.js";
 import { platformStates, selfHostAnswer, PLATFORM_TARGETS, hostToolchain } from "./platforms.js";
@@ -471,6 +472,14 @@ function writeJsonFile(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
 }
+// Whether the agent may use this machine — run commands, install what is missing, edit the
+// project — or only read it and drive tapp's tools (ADR-0012 §3a). The owner's choice, kept
+// beside the engine choice; on by default on the person's own machine, which is the point of
+// driving the agent there at all. Never on a hosted Studio, which spawns nothing.
+function agentHands() {
+  const saved = readJsonFile(path.join(agentRoot(), "hands.json"), null);
+  return saved && typeof saved.hands === "boolean" ? saved.hands : true;
+}
 function selectedEngineId(engines) {
   const chosen = String(readJsonFile(path.join(agentRoot(), "engine.json"), {}).engine || "");
   if (chosen && engines.some((e) => e.id === chosen)) return chosen;
@@ -478,12 +487,14 @@ function selectedEngineId(engines) {
 }
 // What the agent is told beyond its own defaults: the tapp skill (how to use the tools), and
 // that it is in the Studio for the owner of this machine, with no shell.
-function agentSystemPromptFile() {
+function agentSystemPromptFile(hands = agentHands()) {
   const file = path.join(agentRoot(), "system.md");
   const skill = (() => { try { return fs.readFileSync(path.join(packageRoot, "skills", "tapp", "SKILL.md"), "utf8"); } catch { return ""; } })();
   const studio = [
     "# You are in the tapp Studio",
-    "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. You have no shell and cannot edit files; tapp's tools are how you act, and reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone.",
+    hands
+      ? "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. This is their own computer and they have let you use it: you may run commands, install what a target needs, start the app, and edit the project — say what you ran and what it changed. tapp's tools are how you drive the app under test; reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone."
+      : "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. You have no shell and cannot edit files; tapp's tools are how you act, and reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone.",
   ].join("\n\n");
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, `${skill}\n\n${studio}\n`, { mode: 0o600 });
@@ -767,7 +778,7 @@ function serveLoginPage(response, { failed = false, next = "" } = {}) {
   response.end(html);
 }
 
-export async function startBrowserProduct({ projectDir, port = 0, launch = false, workspaceRoot, githubProvider, publicOrigin = "", trustedProxyToken = "", directLogin = null, publicEgressOnly = null, publicAccess = false, accessVerifier = undefined, oauthExchange = null, doctor = null, apiKeyVerifier = null, connectOrigin = "", surfaceFetch = null } = {}) {
+export async function startBrowserProduct({ projectDir, port = 0, launch = false, workspaceRoot, githubProvider, publicOrigin = "", trustedProxyToken = "", directLogin = null, publicEgressOnly = null, publicAccess = false, accessVerifier = undefined, oauthExchange = null, doctor = null, apiKeyVerifier = null, connectOrigin = "", surfaceFetch = null, chatgptEndpoints = null, chatgptFetch = null } = {}) {
   const hosted = !!trustedProxyToken || !!directLogin || !!publicAccess;
   // publicOrigin accepts a comma-separated allowlist; the first entry is canonical.
   const publicOrigins = String(publicOrigin || "").split(",").map((value) => value.trim().replace(/\/$/, "")).filter(Boolean);
@@ -850,6 +861,8 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
     return report;
   };
   let deviceAuth = null; // { child, url, code, startedAt }
+  // The person's ChatGPT sign-in for tapp's own calls (ADR-0012 §6); local only, never hosted.
+  const chatgpt = hosted ? null : new ChatGPTPlan({ root: agentRoot(), ...(chatgptEndpoints ? { endpoints: chatgptEndpoints } : {}), ...(chatgptFetch ? { fetch: chatgptFetch } : {}) });
   // A key pasted in an earlier run of this Studio serves tapp's own model features again after a
   // restart; a key already in the environment is the operator's and is left alone.
   if (!hosted && !process.env.ANTHROPIC_API_KEY && readApiKey()) process.env.ANTHROPIC_API_KEY = readApiKey();
@@ -1397,8 +1410,9 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const engines = withApiKey(detectEngines());
         json(response, 200, {
           runtime: { version: report?.version || "", node: report?.node?.version || process.versions.node, python: report?.python3?.ok ? (report.python3.version || "python3") : "", pyyaml: report?.pyyaml?.ok ?? null, disk: report?.disk || null, home: report?.home || "" },
-          engines, selected: selectedEngineId(engines), apiKey: apiKeySummary(),
+          engines, selected: selectedEngineId(engines), hands: agentHands(), apiKey: apiKeySummary(),
           deviceAuth: deviceAuth ? { engine: "codex", url: deviceAuth.url, code: deviceAuth.code, startedAt: deviceAuth.startedAt } : null,
+          chatgpt: chatgpt.status(),
           targets: setupTargets(report), platforms: platformStates({ hosted: false }),
           link: studioLinkSummary(),
         });
@@ -1419,6 +1433,21 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           process.env.ANTHROPIC_API_KEY = key;
           logUsage("apikey.set", {});
           json(response, 200, { ok: true, apiKey: apiKeySummary() });
+          return;
+        }
+      }
+      // Sign in with ChatGPT for tapp's own calls: the address to open, then the sign-in finishes
+      // on the loopback listener the plan started; the setup card polls until it has. DELETE
+      // cancels a waiting sign-in or signs out.
+      if (!hosted && authenticated && url.pathname === "/api/engines/chatgpt/sign-in") {
+        guardMutation(request);
+        if (request.method === "DELETE") { chatgpt.signOut(); logUsage("chatgpt.signout", {}); json(response, 200, { ok: true, chatgpt: chatgpt.status() }); return; }
+        if (request.method === "POST") {
+          if (chatgpt.status().signedIn) { json(response, 200, { ok: true, alreadySignedIn: true, chatgpt: chatgpt.status() }); return; }
+          let started;
+          try { started = await chatgpt.startSignIn(); } catch (error) { json(response, 502, { error: `Could not start the ChatGPT sign-in: ${error.message}` }); return; }
+          logUsage("chatgpt.signin.started", {});
+          json(response, 200, { ok: true, url: started.url, chatgpt: chatgpt.status() });
           return;
         }
       }
@@ -1454,14 +1483,20 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       // tapp from the chat (ADR-0012). Operator only, local only.
       if (!hosted && authenticated && url.pathname === "/api/engines") {
         const engines = withApiKey(detectEngines());
-        if (request.method === "GET") { json(response, 200, { engines, selected: selectedEngineId(engines) }); return; }
+        if (request.method === "GET") { json(response, 200, { engines, selected: selectedEngineId(engines), hands: agentHands() }); return; }
         if (request.method === "POST") {
           guardMutation(request);
           const body = await readJsonBody(request);
+          if (typeof body.hands === "boolean") {
+            writeJsonFile(path.join(agentRoot(), "hands.json"), { hands: body.hands });
+            logUsage("agent.hands", { hands: body.hands });
+            json(response, 200, { ok: true, engines, selected: selectedEngineId(engines), hands: body.hands });
+            return;
+          }
           const engine = String(body.engine || "");
           if (!ENGINES.some((e) => e.id === engine)) { json(response, 400, { error: "Not an engine tapp knows" }); return; }
           writeJsonFile(path.join(agentRoot(), "engine.json"), { engine });
-          json(response, 200, { ok: true, engines, selected: selectedEngineId(engines) });
+          json(response, 200, { ok: true, engines, selected: selectedEngineId(engines), hands: agentHands() });
           return;
         }
       }
@@ -2049,31 +2084,43 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const engine = engines.find((e) => e.id === selectedEngineId(engines));
         if (!engine) throw Object.assign(new Error("No coding agent is signed in on this machine. Install Claude Code and sign in with your Claude account, then try again."), { statusCode: 400 });
         if (!engine.usable) throw Object.assign(new Error(`${engine.label}: ${engine.detail} ${engine.fix}`.trim()), { statusCode: 400 });
-        if (!engine.drives) throw Object.assign(new Error(`${engine.label} is found and signed in, but driving tapp from the chat runs on Claude Code for now. Choose Claude Code under “Your agent”.`), { statusCode: 400 });
+        if (!engine.drives) throw Object.assign(new Error(`${engine.label} is found and signed in, but driving tapp from the chat runs on Claude Code and Codex for now. Choose one of those under “Your agent”.`), { statusCode: 400 });
         const threadsFile = path.join(agentRoot(), "threads.json");
         const threads = readJsonFile(threadsFile, {});
-        const resume = String(threads[thread] || "");
+        // A thread belongs to the engine that started it: Claude Code's session ids and Codex's
+        // thread ids are not the same namespace, so switching engines starts afresh. The bare
+        // key is Claude Code's from before Codex drove.
+        const threadKey = engine.id === "claude" ? thread : `${engine.id}:${thread}`;
+        const hands = agentHands();
+        const resume = String(threads[threadKey] || "");
         const root = registry.currentRoot();
         const cwd = root || agentRoot();
         fs.mkdirSync(cwd, { recursive: true });
-        const args = claudeArguments({ prompt, resume, mcpConfig: tappMcpConfig({ packageRoot }), systemPromptFile: agentSystemPromptFile() });
+        const systemPromptFile = agentSystemPromptFile(hands);
+        // Codex takes no system-prompt file: the Studio's brief opens the first turn of a thread.
+        const codexPrompt = resume ? prompt : `${fs.readFileSync(systemPromptFile, "utf8")}\n\n---\n\n${prompt}`;
+        const args = engine.id === "codex"
+          ? codexArguments({ prompt: codexPrompt, resume, mcpServer: tappMcpServer({ packageRoot }), cwd, hands })
+          : claudeArguments({ prompt, resume, mcpConfig: tappMcpConfig({ packageRoot }), systemPromptFile, hands });
         const job = startJob(operation, async (progress) => {
           progress({ phase: "agent", text: resume ? "Continuing the thread." : "Starting a new thread." });
           // A plan is never overridden: the key goes into Claude Code's environment only when the
-          // key is what this engine is running on.
+          // key is what this engine is running on. Codex never sees it.
           const childEnv = { ...process.env };
-          if (engine.billing === "api-key" && readApiKey()) childEnv.ANTHROPIC_API_KEY = readApiKey(); else delete childEnv.ANTHROPIC_API_KEY;
-          const run = runClaude({ binary: engine.binary, args, cwd, env: childEnv, onEvent: (event) => { for (const line of agentLines(event)) progress(line); } });
+          if (engine.id === "claude" && engine.billing === "api-key" && readApiKey()) childEnv.ANTHROPIC_API_KEY = readApiKey(); else delete childEnv.ANTHROPIC_API_KEY;
+          const run = engine.id === "codex"
+            ? runCodex({ binary: engine.binary, args, cwd, env: childEnv, onEvent: (event) => { for (const line of codexLines(event)) progress(line); } })
+            : runClaude({ binary: engine.binary, args, cwd, env: childEnv, onEvent: (event) => { for (const line of agentLines(event)) progress(line); } });
           job.agent = run;
           let outcome;
           try { outcome = await run.done; }
           catch (error) {
             // A thread that no longer exists on disk must not wedge the chat: start a fresh one.
-            if (resume && /No conversation found|session/i.test(error.message)) { delete threads[thread]; writeJsonFile(threadsFile, threads); }
+            if (resume && /No conversation found|session|thread/i.test(error.message)) { delete threads[threadKey]; writeJsonFile(threadsFile, threads); }
             throw error;
           }
-          if (outcome.sessionId) { threads[thread] = outcome.sessionId; writeJsonFile(threadsFile, threads); }
-          logUsage("agent.turn", { engine: engine.id, billing: engine.billing, turns: outcome.turns, stopped: outcome.stopped, isError: outcome.isError });
+          if (outcome.sessionId) { threads[threadKey] = outcome.sessionId; writeJsonFile(threadsFile, threads); }
+          logUsage("agent.turn", { engine: engine.id, billing: engine.billing, hands, turns: outcome.turns, stopped: outcome.stopped, isError: outcome.isError });
           return { kind: "agent", engine: engine.id, thread, ...outcome };
         }, null, { lane: OPERATOR_LANE });
         json(response, 202, { job: publicJob(job, { hosted }) });

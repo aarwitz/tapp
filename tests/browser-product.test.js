@@ -990,7 +990,7 @@ test("“Continue with Google” signs in on our own page, and a callback cannot
   }
 });
 
-test("the chat drives the person's own Claude Code, on their plan, with tapp's tools and no shell (ADR-0012)", async () => {
+test("the chat drives the person's own Claude Code or Codex, on their plan, with tapp's tools and — by the owner's switch — this machine (ADR-0012)", async () => {
   // A machine with a stub `claude`: `auth status` answers like the real one, and a prompt run
   // prints the event stream — echoing its own arguments, so the test can see what it was given.
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-agent-home-"));
@@ -1003,6 +1003,17 @@ const resumed = a.includes("--resume") ? a[a.indexOf("--resume") + 1] : "";
 console.log(JSON.stringify({ type: "system", subtype: "init", session_id: resumed || "sess-1" }));
 console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "ARGS " + JSON.stringify(a) }, { type: "tool_use", name: "mcp__tapp__tapp_look", input: { url: "http://127.0.0.1:1/" } }] } }));
 console.log(JSON.stringify({ type: "result", subtype: "success", session_id: resumed || "sess-1", result: resumed ? "Still fine." : "All good.", num_turns: 2, total_cost_usd: 0.01, is_error: false }));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}
+const a = process.argv.slice(2);
+if (a[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }
+const resumed = a[1] === "resume" ? a[a.length - 2] : "";
+console.log(JSON.stringify({ type: "thread.started", thread_id: resumed || "thread-1" }));
+console.log(JSON.stringify({ type: "turn.started" }));
+console.log(JSON.stringify({ type: "item.started", item: { id: "i1", type: "mcp_tool_call", server: "tapp", tool: "tapp__tapp_look", arguments: { url: "http://127.0.0.1:1/" } } }));
+// The brief that opens a thread is long; the chat shows 1200 characters of a message, so echo its ends.
+console.log(JSON.stringify({ type: "item.completed", item: { id: "i2", type: "agent_message", text: "CODEX " + JSON.stringify(a.map((x) => x.length > 400 ? x.slice(0, 80) + "…" + x.slice(-120) : x)) } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }));
 `, { mode: 0o755 });
   const previous = { home: process.env.TAPP_HOME, path: process.env.PATH };
   process.env.TAPP_HOME = home;
@@ -1021,9 +1032,12 @@ console.log(JSON.stringify({ type: "result", subtype: "success", session_id: res
     const claude = engines.engines.find((e) => e.id === "claude");
     assert.equal(claude.state, "ok");
     assert.equal(claude.detail, "Claude Max plan · o@example.test");
-    // Codex and Gemini are reported from the real machine (a well-known install dir, not only
-    // PATH), so their state here depends on the machine; only the shape is asserted.
-    assert.ok(["ok", "warning", "missing"].includes(engines.engines.find((e) => e.id === "codex").state));
+    const codex = engines.engines.find((e) => e.id === "codex");
+    assert.equal(codex.state, "ok");
+    assert.equal(codex.drives, true, "Codex drives the chat too (ADR-0012 §7)");
+    // Gemini is reported from the real machine (a well-known install dir, not only PATH), so its
+    // state here depends on the machine; only the shape is asserted.
+    assert.ok(["ok", "warning", "missing"].includes(engines.engines.find((e) => e.id === "gemini").state));
 
     const wait = async (id) => { for (;;) { const job = await (await call(`/api/jobs/${id}`)).json(); if (job.status !== "running") return job; await new Promise((r) => setTimeout(r, 50)); } };
     const started = await call("/api/operations/agent", { method: "POST", body: JSON.stringify({ prompt: "Check the sign-in", thread: "studio" }) });
@@ -1035,7 +1049,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", session_id: res
     assert.ok(texts.some((t) => t === "tapp_look — url: http://127.0.0.1:1/"), "the tool it reached for, in tapp's words");
     const args = JSON.parse(texts.find((t) => t.startsWith("ARGS ")).slice(5));
     assert.deepEqual(args.slice(0, 2), ["-p", "Check the sign-in"]);
-    assert.equal(args[args.indexOf("--disallowedTools") + 1].includes("Bash"), true, "no shell");
+    assert.equal(args.includes("--disallowedTools"), false, "the owner's own machine: the agent keeps its shell unless they switch it off (checked below)");
     assert.equal(args[args.indexOf("--allowedTools") + 1].startsWith("mcp__tapp"), true, "tapp's tools");
     assert.match(args[args.indexOf("--mcp-config") + 1], /bin\/tapp\.js/, "the MCP server is this package");
     assert.match(fs.readFileSync(args[args.indexOf("--append-system-prompt-file") + 1], "utf8"), /# Tapp[\s\S]*You are in the tapp Studio/, "the skill plus the Studio's own note");
@@ -1050,12 +1064,54 @@ console.log(JSON.stringify({ type: "result", subtype: "success", session_id: res
     assert.equal(argsAgain[argsAgain.indexOf("--resume") + 1], "sess-1");
     assert.equal(again.result.text, "Still fine.");
 
-    // Nothing running: stop is a no-op, said plainly. An engine that cannot drive is refused with the reason.
+    // Nothing running: stop is a no-op, said plainly.
     assert.deepEqual(await (await call("/api/operations/agent-stop", { method: "POST", body: "{}" })).json(), { ok: true, stopped: false });
+
+    // Codex drives the same chat: its own thread, tapp's server attached by override, the
+    // Studio's brief opening the first turn, the read-only sandbox — and the same lines shown.
     assert.equal((await call("/api/engines", { method: "POST", body: JSON.stringify({ engine: "codex" }) })).status, 200);
+    const codexJob = await wait((await (await call("/api/operations/agent", { method: "POST", body: JSON.stringify({ prompt: "Check the sign-in" }) })).json()).job.id);
+    assert.equal(codexJob.status, "completed", JSON.stringify(codexJob.error));
+    const codexTexts = codexJob.progress.map((p) => p.text);
+    assert.ok(codexTexts.includes("Codex is on it."));
+    assert.ok(codexTexts.some((t) => t === "tapp_look — url: http://127.0.0.1:1/"), "the tool it reached for, in tapp's words");
+    const codexArgs = JSON.parse(codexTexts.find((t) => t.startsWith("CODEX ")).slice(6));
+    assert.deepEqual(codexArgs.slice(0, 3), ["exec", "--json", "--skip-git-repo-check"]);
+    assert.ok(codexArgs.includes('sandbox_mode="workspace-write"') && codexArgs.includes('approval_policy="on-request"'), "hands on by default: writes inside the project, nothing outside (checked below)");
+    assert.ok(codexArgs.some((a) => /^mcp_servers\.tapp\.args=\[.*bin\/tapp\.js.*"mcp"\]$/.test(a)), "the MCP server is this package");
+    assert.match(codexArgs.at(-1), /…[\s\S]*---\n\nCheck the sign-in$/, "the brief (long enough for the stub to elide it), then the ask");
+    assert.match(fs.readFileSync(path.join(home, "agent", "system.md"), "utf8"), /You are in the tapp Studio/, "the brief is the skill plus the Studio's own note");
+    assert.equal(codexJob.result.engine, "codex");
+    assert.equal(codexJob.result.sessionId, "thread-1");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, "agent", "threads.json"), "utf8")), { studio: "sess-1", "codex:studio": "thread-1" }, "each engine keeps its own thread");
+    const codexAgain = await wait((await (await call("/api/operations/agent", { method: "POST", body: JSON.stringify({ prompt: "And the checkout?" }) })).json()).job.id);
+    const resumedArgs = JSON.parse(codexAgain.progress.map((p) => p.text).find((t) => t.startsWith("CODEX ")).slice(6));
+    assert.deepEqual(resumedArgs.slice(0, 2), ["exec", "resume"]);
+    assert.deepEqual(resumedArgs.slice(-2), ["thread-1", "And the checkout?"], "a resumed turn is the ask alone");
+
+    // The owner's switch (ADR-0012 §3a): on by default on their own machine — the agent keeps its
+    // tools under auto mode and the brief says so; off, today's no-shell run and the old brief.
+    assert.equal((await (await call("/api/engines")).json()).hands, true, "on by default on the person's own machine");
+    assert.equal(codexArgs.includes('sandbox_mode="workspace-write"'), true, "Codex wrote inside the project");
+    assert.equal(args[args.indexOf("--permission-mode") + 1], "auto", "Claude Code in auto mode, with its own tools");
+    assert.equal(args.includes("--disallowedTools"), false);
+    assert.match(fs.readFileSync(path.join(home, "agent", "system.md"), "utf8"), /they have let you use it/);
+    assert.equal((await call("/api/engines", { method: "POST", body: JSON.stringify({ hands: false }) })).status, 200);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, "agent", "hands.json"), "utf8")), { hands: false });
+    assert.equal((await (await call("/api/setup")).json()).hands, false, "the card shows the choice");
+    await call("/api/engines", { method: "POST", body: JSON.stringify({ engine: "claude" }) });
+    const offJob = await wait((await (await call("/api/operations/agent", { method: "POST", body: JSON.stringify({ prompt: "Look again", thread: "second" }) })).json()).job.id);
+    const offArgs = JSON.parse(offJob.progress.map((p) => p.text).find((t) => t.startsWith("ARGS ")).slice(5));
+    assert.equal(offArgs[offArgs.indexOf("--permission-mode") + 1], "default");
+    assert.ok(offArgs[offArgs.indexOf("--disallowedTools") + 1].includes("Bash"), "no shell again");
+    assert.match(fs.readFileSync(path.join(home, "agent", "system.md"), "utf8"), /You have no shell/);
+    await call("/api/engines", { method: "POST", body: JSON.stringify({ hands: true }) });
+
+    // An engine that cannot drive is refused with the reason.
+    assert.equal((await call("/api/engines", { method: "POST", body: JSON.stringify({ engine: "gemini" }) })).status, 200);
     const refused = await call("/api/operations/agent", { method: "POST", body: JSON.stringify({ prompt: "x" }) });
     assert.equal(refused.status, 400);
-    assert.match((await refused.json()).error, /Codex/, "the reason names the engine: not installed, not signed in, or not driving yet");
+    assert.match((await refused.json()).error, /Gemini/, "the reason names the engine: not installed, not signed in, or not driving yet");
     assert.equal((await call("/api/engines", { method: "POST", body: JSON.stringify({ engine: "toaster" }) })).status, 400);
     await call("/api/engines", { method: "POST", body: JSON.stringify({ engine: "claude" }) });
     assert.equal((await call("/api/operations/agent", { method: "POST", body: JSON.stringify({ prompt: "" }) })).status, 400, "an empty ask is refused");

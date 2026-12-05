@@ -195,11 +195,19 @@ else); an existing account signs in from that card.
 setup card above the prompt — *This machine* — with four steps, from one answer
 (`GET /api/setup`): the **runtime** (tapp and Node versions, python3 and PyYAML for Flow replay,
 disk); **your agent** (every engine found, how it is signed in, Use to choose which drives the
-chat; a *Sign in with ChatGPT* button that runs `codex login --device-auth` and shows the link and
-one-time code until Codex reports a plan, `POST/DELETE /api/engines/codex/sign-in`; and a field for
+chat — Claude Code or Codex, each with its own threads; the owner's switch *Let the agent use this machine*, on by default — Claude Code with its own tools under `--permission-mode auto`, Codex in `workspace-write` with on-request approvals — and off, today's read-and-drive-only run (`POST /api/engines {hands}`, `TAPP_HOME/agent/hands.json`, ADR-0012 §3a); a *Sign in with ChatGPT* button for Codex
+that runs `codex login --device-auth` and shows the link and one-time code until Codex reports a
+plan, `POST/DELETE /api/engines/codex/sign-in`; and a field for
 an Anthropic API key as the fallback brain, checked against Anthropic's models endpoint, kept 0600
 under `TAPP_HOME/agent/`, shown by its last four characters, handed to Claude Code only when no
-plan is signed in, `POST/DELETE /api/engines/api-key`); **what you'll test** (per target, what
+plan is signed in, `POST/DELETE /api/engines/api-key`, with a note that a Claude Max plan
+includes $100–200 a month of API credit for a key from a linked Console organisation; and, folded
+under it, **tapp's own checks** — *Sign in with ChatGPT* so that tapp's own model calls, a drafted
+journey or the note on a finding, run on the person's ChatGPT plan: `POST /api/engines/chatgpt/sign-in`
+returns the address to open, the sign-in lands on a loopback listener, `GET /api/setup` reports
+`chatgpt.pending` until it has and `chatgpt.signedIn` after, `DELETE` cancels or signs out;
+`mcp-server/src/chatgpt-plan.js`, ADR-0012 §6 — and the card says plainly that Anthropic allows
+no Claude equivalent); **what you'll test** (per target, what
 `tapp doctor --json` found and the exact fix — "Install Xcode from the App Store and open it
 once", "System Settings → Privacy & Security → Accessibility", "Install Android Studio…"); and
 **your account** (the link, optional). It collapses to one line once an agent drives and more

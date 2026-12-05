@@ -100,6 +100,31 @@ async function locateFileInput(page, target) {
   return null;
 }
 
+// TM-1299: what a reader sees in an element. A text box's innerText is always empty (its
+// contents are its value, not child text), so `assert_text {of: email, contains: …}` failed on
+// a box the screenshot plainly showed filled. Text boxes and text areas read their current
+// value, a dropdown its chosen option; everything else (and a page without evaluate) keeps
+// reading innerText.
+export async function elementText(el) {
+  try {
+    const held = await el.evaluate((node) => {
+      const tag = node.tagName;
+      if (tag === "TEXTAREA") return node.value;
+      if (tag === "INPUT") {
+        const type = (node.getAttribute("type") || "text").toLowerCase();
+        return ["checkbox", "radio", "file", "hidden"].includes(type) ? null : node.value;
+      }
+      if (tag === "SELECT") {
+        const chosen = node.selectedOptions && node.selectedOptions[0];
+        return chosen ? [chosen.textContent.trim(), node.value].filter(Boolean).join(" ") : node.value;
+      }
+      return null;
+    });
+    if (typeof held === "string") return held;
+  } catch { /* not an element we can script (fakes, a detached frame): read its text */ }
+  return String(await el.innerText());
+}
+
 export async function locateWebElement(page, target) {
   const top = await firstVisible(targetCandidates(page, target));
   if (top) return top;
@@ -420,7 +445,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
       let matched = false;
       while (Date.now() < deadline && !matched) {
         const el = await locateWebElement(page, of);
-        matched = !!el && (await el.innerText()).toLowerCase().includes(needle.toLowerCase());
+        matched = !!el && (await elementText(el)).toLowerCase().includes(needle.toLowerCase());
         if (!matched) await page.waitForTimeout(150);
       }
       if (!matched) throw new Error(`‘${of}’ did not contain ‘${needle}’`);
