@@ -27,6 +27,11 @@ import { existingProjectArtifactPath, isProjectArtifactDirectory } from "../mcp-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(__dirname, "..");
 
+// How many same-origin pages a read-only audit reads when the caller does not say. One page
+// of a multi-page site is a homepage audit wearing a site audit's name; ten covers an
+// ordinary marketing site without turning a quick check into a crawl.
+const DEFAULT_AUDIT_PAGES = 10;
+
 // After a run has written its own evidence, remove evidence that is past the retention window
 // (TM-630). Doing it in teardown needs no new command, and a tidy-up problem must never turn a
 // good run bad — hence the swallow.
@@ -236,6 +241,9 @@ function resolveCommand(command, rest) {
       if (looksLikeCapture(subject) || has("--frames") || has("--at")) return { command: "frames", rest };
       if (has("--sim")) return { command: "shot", rest: without("--sim") };
       if (has("--tree")) return { command: "tree", rest: without("--tree") };
+      // "What does it say" — the third thing to ask about one screen, beside the picture and
+      // the controls. Web only: on a device the a11y tree already carries its labels.
+      if (has("--text")) return { command: "pagetext", rest: without("--text") };
       return { command: "open", rest };
     }
     case "run":
@@ -449,8 +457,9 @@ function safeCommandUsage(verb) {
     explore: "tapp explore [target] [--platform ios|android|web] [--actions N] [--timeout SEC] [--email VALUE] [--password VALUE] [--baseline FILE] [--json FILE]\n  Web: --interactive stops at a sign-in and asks on this terminal (--remember keeps it, encrypted, for next time); --actor NAME starts from that actor's saved session\n  --read-only <url>...: never clicks (dead controls, broken links/assets, failed requests, JS exceptions, mixed content, overflow) [--pages N] [--urls FILE] [--json [FILE]]\n  --goal \"SCREEN OR CONTROL\": source-locate a screen/control and take the shortest observed route [--project-dir REPO] [--target NAME|PATH] [--map FILE] [--out FILE]\n  Web: [--watch] opens Tapp's controlled browser and shows its actions; [--device \"iPhone 13\"] [--viewport 390x844] render at a device profile or explicit size\n  iOS: [--device \"iPhone 16\"|UDID] chooses the simulator (required when more than one is booted; TAPP_UDID is the default)\n  iOS launch configuration: [--launch-arg VALUE ...] [--launch-env '{\"KEY\":\"VALUE\"}']\n  Android: [--app-id ID] [--apk FILE] [--serial ID] [--keep-data]",
     focus: "tapp explore --goal \"SCREEN OR CONTROL\" [target] [--platform ios|android|web] [--project-dir REPO] [--target NAME|PATH] [--map FILE] [--out FILE]",
     init: "tapp init [repo] [--explore] [--refresh] [--platform PLATFORM] [--target NAME] [--url URL] [--watch] [--dry-run]",
-    open: "tapp look [target] [--platform ios|android|web] [--out FILE] [--tap TEXT] [--wait-for TEXT]\n  --tree: accessibility tree of the current screen (--json for every element)\n  <capture>|latest: the screens of a finished run — [--at N|\"screen\"] one frame, [--frames] contact sheets for scanning, [--json] the index\n  --sim: screenshot the booted simulator only (never builds or installs)\n  iOS: [--device \"iPhone 16\"|UDID] chooses the simulator (required when more than one is booted)\n  Web: [--device \"iPhone 13\"] [--viewport 390x844] [--full-page]",
-    tree: "tapp look --tree [target] [--platform ios|android|web] [--json] [--tap TEXT] [--wait-for TEXT]\n  iOS: inspects an installed app; never builds or installs.\n  Web: [--device \"iPhone 13\"] [--viewport 390x844]",
+    open: "tapp look [target] [--platform ios|android|web] [--out FILE] [--tap TEXT] [--wait-for TEXT]\n  --tree: accessibility tree of the current screen — what you can ACT ON (--json for every element)\n  --text: what a web page SAYS — its visible text, and its headings with --json\n  --scroll: scroll a page that loads as you scroll until it stops growing, before reading it\n  <capture>|latest: the screens of a finished run — [--at N|\"screen\"] one frame, [--frames] contact sheets for scanning, [--json] the index\n  --sim: screenshot the booted simulator only (never builds or installs)\n  iOS: [--device \"iPhone 16\"|UDID] chooses the simulator (required when more than one is booted)\n  Web: [--device \"iPhone 13\"] [--viewport 390x844] [--full-page]",
+    tree: "tapp look --tree [target] [--platform ios|android|web] [--json] [--tap TEXT] [--wait-for TEXT]\n  The things you can ACT ON (links, buttons, fields). For what the page SAYS, use --text.\n  iOS: inspects an installed app; never builds or installs.\n  Web: [--device \"iPhone 13\"] [--viewport 390x844]",
+    pagetext: "tapp look --text <url> [--json] [--tap TEXT] [--wait-for TEXT] [--device NAME] [--viewport WxH]\n  What the page SAYS: its visible text and its headings, read from the rendered page (so JavaScript-rendered pages work).\n  The companion to --tree, which lists what you can act on. Web only.",
     shot: "tapp look --sim [--out FILE]",
     apps: "tapp apps",
     build: "tapp build [repo] [--scheme NAME] [--configuration NAME]",
@@ -467,8 +476,9 @@ function safeCommandUsage(verb) {
     app: "tapp app [repo] [--no-open] [--port PORT] [--connect [https://app.runtapp.com]]\n  --connect: drive this machine from the hosted Studio in your browser; everything still runs here",
     report: "tapp report [captureId|latest]\n  --journeys: list the journeys you own and how each one's last check went (exit 1 if any is failing)\n    Add --studio https://app.runtapp.com (or $TAPP_STUDIO) with a token from the Studio's “Your coding agent” card ($TAPP_TOKEN) to ask your hosted Studio.",
     feedback: "tapp feedback \"short title\" [--body TEXT|--body-file FILE] [--type bug|idea|question] [--capture ID|latest|none] [--as human] [--submit] [--json]\n  Drafts a public GitHub issue on aarwitz/tapp about tapp itself; --submit files it with the authenticated gh CLI.\n  Exit codes: 0 drafted or filed · 1 gh submission failed · 2 usage error",
-    audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  Also says, apart from defects, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see).\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages). Writes a capture with screenshots, evidence and report.html.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
-    doctor: "tapp doctor [--json] [--install]\n  --install prebuilds the iOS exploration harness (~2 min; otherwise it builds on first use)\n  Exit codes: 0 environment healthy · 1 blocked (fix ❌ items)",
+    audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  Also says, apart from defects, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see).\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages); default 10, pass --pages 1 for the start page alone. Writes a capture with screenshots, evidence and report.html.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
+    session: "tapp session <start URL|tap TEXT|type TEXT --into FIELD|wait TEXT|back|swipe up|down|left|right|login|tree|screenshot|end> [--json]\n  The tap → inspect loop: the browser opens once on `start` and stays up, so the signed-in state, an open modal and the app's own route survive between commands.\n  `start [--headed]` opens it · one action per command · `end` closes it. Web today; iOS and Android sessions are `tapp_session` over MCP.\n  Exit codes: 0 the step did what it said · 1 it did not (not found, timed out)",
+    doctor: "tapp doctor [--json] [--fix] [--install]\n  --fix installs what this machine is missing and tapp can install itself — the browser build the web needs, a coding agent, Android tools (adb) — into tapp's own folder, with no administrator and no PATH changes. Apple's own steps (Xcode, Accessibility) are named, not performed.\n  --install prebuilds the iOS exploration harness (~2 min; otherwise it builds on first use)\n  Exit codes: 0 environment healthy · 1 blocked (fix ❌ items)",
     install: "tapp doctor --install",
     mcp: "tapp mcp",
   };
@@ -486,8 +496,8 @@ if (["--help", "-h"].includes(command)) {
 }
 const knownCommands = new Set([
   "help", "version", "--version", "-v",
-  // The twelve public verbs (ADR-0007).
-  "explore", "look", "run", "validate", "init", "plan", "ci", "app", "report", "doctor", "mcp", "feedback",
+  // The thirteen public verbs (ADR-0007; `session` added 2026-12-06 for parity with tapp_session).
+  "explore", "look", "run", "validate", "init", "plan", "ci", "app", "report", "doctor", "mcp", "feedback", "session",
   // Hidden aliases: still resolve, print their new form once.
   "qa", "focus", "audit", "open", "tree", "shot", "screenshot", "flow", "task", "contract", "scenario",
   "pr", "map", "workflows", "actor", "baseline", "install", "studio", "build", "apps",
@@ -1247,6 +1257,94 @@ switch (command) {
     break;
   }
 
+  // `tapp session …` — the tap → inspect loop from a terminal. The browser outlives each
+  // command (cli-session.js); what a step does to the page is shared with `tapp_session`
+  // (web-session.js), so the two surfaces cannot drift apart again.
+  case "session": {
+    const { flags, positionals } = parseVerbArgs(rest);
+    const action = (positionals[0] || "").toLowerCase();
+    const value = positionals.slice(1).join(" ");
+    const { SESSION_ACTIONS, startSession, actInSession, endSession, readSession, sessionAlive } =
+      await import(path.join(packageRoot, "mcp-server", "src", "cli-session.js"));
+    const engine = await engineImport();
+    if (!action) {
+      const running = readSession(tappHome);
+      if (running && sessionAlive(running)) console.log(`A session is open on ${running.url}${running.screenTitle ? ` — ${running.screenTitle}` : ""}. Act on it, or \`tapp session end\`.`);
+      else console.log(`No session is open. Start one: tapp session start <url>\n\n${USAGE.session}`);
+      break;
+    }
+    if (!SESSION_ACTIONS.includes(action)) {
+      console.error(`❌ \`${action}\` is not a session action. One of: ${SESSION_ACTIONS.join(", ")}`);
+      process.exit(2);
+    }
+    const show = (result) => {
+      if (flags.json) { console.log(JSON.stringify(result, null, 2)); return; }
+      if (result.screenTitle || result.elements) console.log(engine.formatScreen(result.screenTitle, result.elements || result.controls || []));
+      if (result.detail) console.error(`   ${result.detail}`);
+    };
+    try {
+      if (action === "start") {
+        const snapshot = await startSession({ home: tappHome, url: value, headed: flags.headed === true });
+        if (!flags.json) console.log(`🧭 Session open on ${snapshot.url} (browser pid ${snapshot.pid}) — act on it, then \`tapp session end\`.`);
+        show(snapshot);
+        break;
+      }
+      if (action === "end") {
+        const ended = await endSession({ home: tappHome });
+        console.log(ended.ended ? "🧭 Session closed." : "No session was open.");
+        break;
+      }
+      const cmd = { action };
+      if (action === "tap" || action === "wait") { cmd.id = value; cmd.text = value; }
+      if (action === "type") { cmd.text = value; cmd.id = typeof flags.into === "string" ? flags.into : ""; }
+      if (action === "swipe") cmd.direction = value || "up";
+      if (action === "login") { cmd.email = typeof flags.email === "string" ? flags.email : ""; cmd.password = typeof flags.password === "string" ? flags.password : ""; }
+      const result = await actInSession({ home: tappHome, cmd });
+      show(result);
+      if (result.status !== "ok") { console.error(`❌ ${action}: ${result.status}${result.detail ? ` — ${result.detail}` : ""}`); process.exit(1); }
+    } catch (error) {
+      console.error(`❌ ${error.message || String(error)}`);
+      process.exit(2);
+    }
+    break;
+  }
+
+  // `tapp look --text <url>` — the page's own words. The same read the flow runner's assert_text
+  // and the read-only audit already take, offered where an agent asks for it.
+  case "pagetext": {
+    const { flags, positionals } = parseVerbArgs(rest);
+    const url = positionals[0] || "";
+    if (!/^https?:\/\//i.test(url)) {
+      console.error("❌ `tapp look --text` needs an http(s) URL (it reads a rendered web page)");
+      process.exit(2);
+    }
+    try {
+      const { inspectWebPage } = await import(path.join(packageRoot, "mcp-server", "src", "web-explorer.js"));
+      const snap = await inspectWebPage({
+        url,
+        timeoutMs: Number(flags.timeout) * 1000 || 15_000,
+        screenshot: false,
+        text: true,
+        scroll: flags.scroll === true,
+        tapText: typeof flags.tap === "string" ? flags.tap : "",
+        waitForText: typeof flags["wait-for"] === "string" ? flags["wait-for"] : "",
+        device: typeof flags.device === "string" ? flags.device : "",
+        viewport: typeof flags.viewport === "string" ? flags.viewport : "",
+      });
+      if (flags.json) console.log(JSON.stringify({ platform: "web", url: snap.url, screenTitle: snap.screenTitle, settled: snap.settled, ...(snap.scrolled ? { scrolled: snap.scrolled } : {}), text: snap.text, textTruncated: snap.textTruncated, headings: snap.headings }, null, 2));
+      else {
+        console.log(snap.text || "(the page showed no text)");
+        if (snap.textTruncated) console.error(`\n⚠️ Text was cut at ${snap.text.length} characters.`);
+      }
+      if (snap.scrolled && !snap.scrolled.complete) console.error(`⚠️ The page was still loading more after ${snap.scrolled.passes} scrolls — this is not the whole page.`);
+      if (!snap.settled) console.error("⚠️ Page still showed a loading or changing state when the bounded wait ended.");
+    } catch (error) {
+      console.error(`❌ ${error.message || String(error)}`);
+      process.exit(1);
+    }
+    break;
+  }
+
   case "tree": {
     const { flags, positionals } = parseVerbArgs(rest);
     const engine = await engineImport();
@@ -1263,13 +1361,15 @@ switch (command) {
           url,
           timeoutMs: Number(flags.timeout) * 1000 || 15_000,
           screenshot: false,
+          scroll: flags.scroll === true,
           tapText: typeof flags.tap === "string" ? flags.tap : "",
           waitForText: typeof flags["wait-for"] === "string" ? flags["wait-for"] : "",
           device: typeof flags.device === "string" ? flags.device : "",
           viewport: typeof flags.viewport === "string" ? flags.viewport : "",
         });
-        if (flags.json) console.log(JSON.stringify({ platform: "web", url: snap.url, screenTitle: snap.screenTitle, settled: snap.settled, elements: snap.elements }, null, 2));
+        if (flags.json) console.log(JSON.stringify({ platform: "web", url: snap.url, screenTitle: snap.screenTitle, settled: snap.settled, ...(snap.scrolled ? { scrolled: snap.scrolled } : {}), elements: snap.elements }, null, 2));
         else console.log(engine.formatScreen(snap.screenTitle, snap.elements));
+        if (snap.scrolled && !snap.scrolled.complete) console.error(`⚠️ The page was still loading more after ${snap.scrolled.passes} scrolls — this is not the whole page.`);
         if (!snap.settled) console.error("⚠️ Page still showed a loading or changing state when the bounded wait ended.");
       } catch (error) {
         console.error(`❌ ${error.message || String(error)}`);
@@ -1995,9 +2095,13 @@ switch (command) {
     try {
       const { auditWebSite } = await import(path.join(packageRoot, "mcp-server", "src", "web-explorer.js"));
       const { auditCaptureId } = await import(path.join(packageRoot, "mcp-server", "src", "web-audit.js"));
+      const { splitObservations } = await import(path.join(packageRoot, "mcp-server", "src", "page-observations.js"));
       const capturesDir = flags["no-capture"] === true ? "" : path.join(tappHome, "captures");
       const common = {
-        pages: Math.max(1, Number(flags.pages) || 1),
+        // A site audit that reads one page of an eight-page site and says nothing about the
+        // other seven describes the homepage, not the site. Crawl by default; --pages still
+        // sets it, including back down to 1.
+        pages: Math.max(1, Number(flags.pages) || DEFAULT_AUDIT_PAGES),
         delayMs: flags.delay !== undefined ? Math.max(0, Number(flags.delay) || 0) : undefined,
         linkCheckLimit: flags.links !== undefined ? Math.max(0, Number(flags.links) || 0) : undefined,
         device: typeof flags.device === "string" ? flags.device : "",
@@ -2023,13 +2127,22 @@ switch (command) {
           for (const finding of findings) console.log(`   ${finding.severity === "high" || finding.severity === "critical" ? "🔴" : finding.severity === "medium" ? "🟠" : "🟡"} [${finding.type}] ${finding.title}`);
           // Not defects, and not in the exit code: what a person would notice, and what an
           // assistant acting for a customer meets. Two more counts the defect count never absorbs.
-          if (site.observationCount) console.log(`   👀 ${site.observationCount} thing(s) a person would notice — listed in report.html`);
+          // Unfinished copy and a sentence cut in half are worth a line each; thirty contrast
+          // ratios are worth a number. Splitting them keeps the first kind readable.
+          const { notable, lint } = splitObservations(site.observations || []);
+          if (notable.length) {
+            console.log(`   👀 ${notable.length} thing(s) a person would notice`);
+            for (const o of notable) console.log(`      👀 [${o.type}] ${o.title}`);
+          }
+          if (lint.length) console.log(`   📏 ${lint.length} presentation detail(s) measured against a threshold (contrast, tap-target size, text size) — listed in report.html`);
           const forAssistants = site.forAssistants || [];
           if (forAssistants.length) {
             console.log(`   🤖 For assistants (not defects): ${forAssistants.length} thing(s) an assistant acting for a customer meets`);
             for (const item of forAssistants) console.log(`      🤖 [${item.type}] ${item.title}`);
           }
           if (site.robotsBlocked?.length) console.log(`   robots.txt kept ${site.robotsBlocked.length} page(s) out of the crawl`);
+          // Never let the page count go unsaid: an audit that stopped early described part of a site.
+          if (site.pagesQueued) console.log(`   📄 ${site.pagesQueued} more same-origin page(s) were found and not audited — pass --pages ${site.pagesAudited + site.pagesQueued} to include them`);
           if (site.capture) console.log(`   📁 ${site.capture.path}\n   📄 ${site.capture.report}`);
         }
       }
@@ -2195,16 +2308,50 @@ switch (command) {
         report.platforms.web = { available: true, chromium: executable };
         sayOk("Web", `Playwright + Chromium${executable ? ` (${executable})` : ""}`);
       } else {
-        report.platforms.web = { available: false, reason: "Chromium browser missing (run: npx playwright install chromium)", detail: launchError };
-        say("  ⬜ Web — Playwright installed; Chromium browser missing (run: npx playwright install chromium)");
+        report.platforms.web = { available: false, reason: "Chromium browser missing for tapp's own Playwright (run: npx -y @aarwitz/tapp@latest doctor --fix)", detail: launchError };
+        say("  ⬜ Web — Playwright installed; the browser build it needs is missing. Run: npx -y @aarwitz/tapp@latest doctor --fix");
         say(`     ${launchError}`);
       }
     } catch {
       report.platforms.web = { available: false, reason: "Playwright not installed" };
-      say("  ⬜ Web — install Playwright in the app workspace: npm install -D playwright && npx playwright install chromium");
+      say("  ⬜ Web — run: npx -y @aarwitz/tapp@latest doctor --fix (installs Playwright and the browser build tapp needs)");
     }
 
     report.healthy = healthy;
+
+    // `--install`: do the missing work rather than printing a command for it (ADR-0015). The
+    // same steps the Studio's "Set this machine up" runs, for a machine with no browser on it —
+    // which is how an agent on a headless box meets tapp.
+    if (doctorFlags.fix === true) {
+      const { setupPlan, automaticSteps, runSetupStep, SETUP_STEPS } = await import(path.join(packageRoot, "mcp-server", "src", "machine-setup.js"));
+      const engines = (await import(path.join(packageRoot, "mcp-server", "src", "engines.js"))).detectEngines();
+      const plan = setupPlan({ report, engines });
+      const todo = automaticSteps(plan);
+      const installed = [];
+      if (!todo.length) say("\nNothing to install: this machine already has what tapp can install for it.");
+      else {
+        say(`\nInstalling ${todo.length} thing(s) into ${tappHome}/tools — no administrator, nothing outside that folder.`);
+        for (const id of todo) {
+          const step = SETUP_STEPS.find((candidate) => candidate.id === id);
+          try {
+            await runSetupStep(id, { home: tappHome, packageRoot, onProgress: (text) => say(`  ${step.label}: ${text}`) });
+            installed.push(id);
+            sayOk(step.label, "installed");
+          } catch (error) {
+            healthy = false;
+            sayBad(step.label, error.message || String(error));
+          }
+        }
+      }
+      // What only a person may finish, named once, with no pretence that tapp could do it.
+      for (const step of plan.filter((candidate) => !candidate.automatic && candidate.state === "needs-you")) {
+        say(`  ⬜ ${step.label} — ${step.why}`);
+      }
+      report.fixed = installed;
+      report.healthy = healthy;
+      if (!jsonMode && installed.length) say("\nRe-run `npx -y @aarwitz/tapp@latest doctor` to see this machine as it is now.");
+    }
+
     if (jsonMode) {
       console.log(JSON.stringify(report, null, 2));
     } else {

@@ -1174,6 +1174,19 @@ if (a[0] === "login" && a[1] === "--device-auth") {
     }
     const claude = setup.engines.find((e) => e.id === "claude");
     assert.equal(claude.usable, false, "signed out, no key: nothing drives the chat yet");
+    // What tapp can put on this machine itself, and what only the person can finish (ADR-0015).
+    assert.ok(setup.plan.length, "the card is given a plan, not a list of sentences");
+    const byId = Object.fromEntries(setup.plan.map((step) => [step.id, step]));
+    assert.equal(byId.chromium.automatic, true);
+    assert.equal(byId.android.state, "ready", "adb is missing on this fixture and tapp can fetch it");
+    if (process.platform === "darwin") {
+      assert.equal(byId.xcode.automatic, false, "Apple will not let a program press Get");
+      assert.equal(byId.accessibility.state, "needs-you");
+    } else {
+      assert.equal(byId.xcode, undefined, "no Apple steps on a machine Apple does not run");
+    }
+    // A step tapp does not know, and a hosted Studio, are both refused.
+    assert.equal((await call("/api/operations/setup", { method: "POST", body: JSON.stringify({ step: "nonsense" }) })).status, 400);
     assert.equal(setup.apiKey.set, false);
     assert.equal(setup.deviceAuth, null);
     assert.equal(setup.link, null);

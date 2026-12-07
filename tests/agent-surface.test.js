@@ -30,9 +30,11 @@ test("the canonical Tapp skill is concise, discoverable, and honest", () => {
   assert.match(skill, /fresh repository needs one grounding exploration/i);
   assert.match(skill, /`tapp_session` start → act → end/);
   assert.match(skill, /npx -y @aarwitz\/tapp@latest doctor/);
-  // 120 lines: the decision table and the navigation rules are the skill; raised from 100 on
-  // 2026-10-08 when the audit-vs-explore routing left no room for the next rule.
-  assert.ok(skill.split("\n").length < 120, "SKILL.md stays compact enough for agent context");
+  // 122 lines: the decision table and the navigation rules are the skill; raised from 100 on
+  // 2026-10-08 when the audit-vs-explore routing left no room for the next rule, and by two on
+  // 2026-12-06 for `look --text` and `tapp session` — an agent will not guess that the tree
+  // omits prose on purpose, nor that a session keeps page state the one-shot cannot.
+  assert.ok(skill.split("\n").length < 122, "SKILL.md stays compact enough for agent context");
   assert.match(read("skills/tapp/references/commands.md"), /npx -y @aarwitz\/tapp@latest init \. --explore/);
   for (const relative of ["skills/tapp/SKILL.md", "skills/tapp/references/commands.md", "README.md", "AGENTS.md"]) {
     assert.doesNotMatch(read(relative), /npx -y @aarwitz\/tapp(?!@)/, `${relative} does not let npx reuse a stale global Tapp`);
@@ -172,4 +174,47 @@ test("the shipped skill tells agents to honour a project's pinned tapp version",
   const firstLatest = skill.indexOf("@aarwitz/tapp@latest");
   assert.ok(pinAt !== -1 && pinAt < firstLatest,
     "the pinned-version guidance must come before the first @latest example");
+});
+
+// Two surfaces, one product. They drifted quietly — the CLI grew `look --text` while MCP's
+// `tapp_look` still takes no URL, and MCP had `tapp_session` while the CLI had no session at
+// all — so each gap only showed when somebody hit it. Every MCP tool must have a CLI route and
+// every public CLI verb must have an MCP tool, or be listed here with the reason. Adding one
+// without the other fails this test rather than a user (2026-12-06).
+test("the CLI and the MCP server can do the same things, or say why not", () => {
+  const cli = read("bin/tapp.js");
+  const mcp = read("mcp-server/src/index.js");
+
+  const tools = [...mcp.matchAll(/^    name: "(tapp_[a-z_]+)"/gm)].map((match) => match[1]);
+  const verbs = cli.match(/\/\/ The thirteen public verbs[^\n]*\n\s*(.+)/)[1]
+    .match(/"([a-z]+)"/g).map((quoted) => quoted.replaceAll('"', ""));
+  const aliases = new Set([...cli.matchAll(/"([a-z-]+)"/g)].map((match) => match[1]));
+
+  // Each MCP tool and the CLI route that does the same job.
+  const sameJob = {
+    tapp_explore: "explore", tapp_look: "look", tapp_run: "run", tapp_validate: "validate",
+    tapp_init: "init", tapp_plan: "plan", tapp_map: "map", tapp_ci: "ci", tapp_report: "report",
+    tapp_session: "session", tapp_build: "build", tapp_doctor: "doctor", tapp_feedback: "feedback",
+  };
+  // A CLI verb with no MCP tool, and why there is none.
+  const cliOnly = {
+    app: "the Studio is a server with a UI; an MCP tool cannot host one",
+    mcp: "it starts the MCP server itself, so a tool for it would be circular",
+  };
+
+  for (const tool of tools) {
+    const route = sameJob[tool];
+    assert.ok(route, `${tool} has no CLI route — add one, or list it here with the reason`);
+    assert.ok(verbs.includes(route) || aliases.has(route), `${tool} maps to \`tapp ${route}\`, which the CLI does not accept`);
+  }
+  for (const verb of verbs) {
+    const covered = Object.values(sameJob).includes(verb) || cliOnly[verb];
+    assert.ok(covered, `\`tapp ${verb}\` has no MCP tool — add one, or list it in cliOnly with the reason`);
+  }
+  // The table itself must stay honest: no route named here that the CLI dropped.
+  for (const [tool, route] of Object.entries(sameJob)) {
+    assert.ok(tools.includes(tool), `${tool} is in the parity table but is no longer an MCP tool`);
+    assert.ok(verbs.includes(route) || aliases.has(route), `\`${route}\` is in the parity table but the CLI no longer accepts it`);
+  }
+  assert.ok(verbs.includes("session"), "the CLI has a session verb (the gap that started this)");
 });

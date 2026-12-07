@@ -351,8 +351,8 @@ export async function loadPlaywright() {
   }
   throw new Error(
     "Web exploration needs Playwright (not bundled, to keep Tapp installs small). " +
-      "One-time setup, either works: `npm i playwright` in your project, or `npm i -g playwright` — " +
-      "then `npx playwright install chromium`."
+      "One-time setup: npx -y @aarwitz/tapp@latest doctor --fix — which installs the build tapp's own " +
+      "Playwright needs. (Installing a global Playwright yourself can pin a different browser build.)"
   );
 }
 
@@ -571,6 +571,20 @@ export function approvedBrowserEndpoint(environment = process.env) {
   return raw;
 }
 
+// Playwright pins a browser build to its own version, so a Playwright installed some other way
+// — a global one, or Python's — downloads a build tapp's bundled Playwright will not accept, and
+// Playwright's own advice ("run `npx playwright install`") installs the wrong one again. Say what
+// actually fixes it. Reported from a first run on a Jetson, 2026-12-06.
+export const MISSING_BROWSER = /Executable doesn't exist|Please run the following command to download new browsers|browserType\.launch.*ENOENT/i;
+export function missingBrowserMessage(message = "") {
+  const build = String(message).match(/(chromium[a-z_-]*-\d+)/i)?.[1] || "";
+  return [
+    `Chromium is not installed for tapp's own Playwright${build ? ` (it wants ${build})` : ""}.`,
+    "Fix it with: npx -y @aarwitz/tapp@latest doctor --fix — or press “Set this machine up” in the Studio.",
+    "A Playwright installed another way (globally, or Python's) pins a different build, so `npx playwright install` can install the wrong one.",
+  ].join(" ");
+}
+
 export async function launchWebBrowser(chromium, options, environment = process.env) {
   const endpoint = approvedBrowserEndpoint(environment);
   if (endpoint) return await chromium.connectOverCDP(endpoint);
@@ -582,6 +596,12 @@ export async function launchWebBrowser(chromium, options, environment = process.
   try {
     return await chromium.launch({ ...options, logger });
   } catch (error) {
+    // The build-mismatch case has one right answer, and it is not Playwright's generic one.
+    if (MISSING_BROWSER.test(String(error?.message || error))) {
+      const wrapped = new Error(missingBrowserMessage(String(error?.message || error)));
+      wrapped.cause = error;
+      throw wrapped;
+    }
     const reasons = browserStartupReason(lines);
     if (reasons.length) {
       const first = String(error?.message || error).split("\n")[0];
@@ -748,7 +768,41 @@ async function screenshotWithoutWebWatchUi(page, options, watch) {
 // Focused one-screen inspection for the agent-facing `tapp open <url>` and `tapp tree <url>`
 // commands. This deliberately does no exploration or judgment; it opens exactly one page,
 // captures the visible semantic controls, and optionally takes one screenshot.
-export async function inspectWebPage({ url, timeoutMs = NAV_TIMEOUT_MS, screenshot = true, tapText = "", waitForText = "", device = "", viewport = "", fullPage = false }) {
+export const PAGE_TEXT_LIMIT = 12_000;
+
+/**
+ * Scroll a page that loads as you go until it stops growing, so a snapshot sees more than the
+ * first screen. The page's own scrolling container is used, not the window: an app that scrolls
+ * an inner div (Notion, most dashboards) ignores window scrolling entirely.
+ *
+ * Bounded twice over — a number of passes and a deadline — because an infinite feed never stops
+ * growing. It says which bound ended it, so a caller never claims to have seen the whole page.
+ */
+export async function scrollUntilSettled(page, { maxScrolls = 25, timeoutMs = 20_000, settleMs = 350 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let passes = 0;
+  let lastHeight = -1;
+  while (passes < maxScrolls && Date.now() < deadline) {
+    const height = await page.evaluate(() => {
+      // The tallest thing that actually scrolls — the window, or an inner container.
+      const scrollers = [document.scrollingElement, ...document.querySelectorAll("div, main, section, [role=main]")]
+        .filter((element) => element && element.scrollHeight > element.clientHeight + 40);
+      const target = scrollers.sort((left, right) => right.scrollHeight - left.scrollHeight)[0];
+      if (!target) return 0;
+      target.scrollTop = target.scrollHeight;
+      return target.scrollHeight;
+    }).catch(() => 0);
+    passes += 1;
+    if (!height || height === lastHeight) return { passes, complete: true, stoppedBy: "settled" };
+    lastHeight = height;
+    await page.waitForTimeout(settleMs);
+    await page.waitForLoadState("networkidle", { timeout: 1500 }).catch(() => {});
+  }
+  // Still growing when the bound was reached: say so rather than imply the page ended.
+  return { passes, complete: false, stoppedBy: passes >= maxScrolls ? "max-scrolls" : "timeout" };
+}
+
+export async function inspectWebPage({ url, timeoutMs = NAV_TIMEOUT_MS, screenshot = true, tapText = "", waitForText = "", device = "", viewport = "", fullPage = false, text = false, scroll = false }) {
   let target;
   try { target = new URL(url); }
   catch { throw new Error("Web inspection needs a valid http(s) URL"); }
@@ -787,6 +841,9 @@ export async function inspectWebPage({ url, timeoutMs = NAV_TIMEOUT_MS, screensh
       }
       stability = await waitForWebStability(page, { timeoutMs: Math.min(5_000, boundedTimeout) });
     }
+    // A page that loads as you scroll shows one screen's worth until something scrolls it
+    // (reported 2026-12-06). Do that first, so the controls and the text below see all of it.
+    const scrolled = scroll ? await scrollUntilSettled(page) : null;
     const observed = await page.evaluate(() => {
       const visible = (element) => element.offsetParent !== null;
       // A control's name is what a screen reader would read: ALL descendant text, shadow roots
@@ -843,10 +900,18 @@ export async function inspectWebPage({ url, timeoutMs = NAV_TIMEOUT_MS, screensh
       };
     });
     const image = screenshot ? await page.screenshot({ type: "png", fullPage: !!fullPage }) : null;
+    // What the page SAYS, when that is what was asked for. `elements` stays what it has always
+    // been — the things you can act on — because flows, the UI map and the Studio read it that
+    // way; prose would change its meaning. This is the same `body.innerText` the flow runner's
+    // assert_text and the read-only audit already take, offered at the altitude an agent asks:
+    // "see it" (screenshot), "what can I act on" (--tree), "what does it say" (--text).
+    const pageText = text ? await readPageText(page) : null;
     return {
       url: page.url(),
       screenTitle: webScreenTitle(observed, target.pathname || target.href),
       elements: observed.controls,
+      ...(pageText ? { text: pageText.text, textTruncated: pageText.truncated, headings: pageText.headings } : {}),
+      ...(scrolled ? { scrolled } : {}),
       image,
       settled: stability.settled,
       busy: stability.busy,
@@ -854,6 +919,28 @@ export async function inspectWebPage({ url, timeoutMs = NAV_TIMEOUT_MS, screensh
   } finally {
     await browser.close().catch(() => {});
   }
+}
+
+/**
+ * The visible text of a page, plus its headings with their levels so an agent can see the shape
+ * of what it is reading. Hidden nodes are excluded by `innerText`, which is the point: this is
+ * what a person sees, not what the DOM holds.
+ */
+export async function readPageText(page, { limit = PAGE_TEXT_LIMIT } = {}) {
+  const read = await page.evaluate(() => {
+    const shown = (el) => {
+      if (!el.getClientRects().length) return false;
+      const style = getComputedStyle(el);
+      return style.visibility !== "hidden" && style.display !== "none";
+    };
+    const headings = Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, h6"))
+      .filter(shown)
+      .map((el) => ({ level: Number(el.tagName.slice(1)), text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim() }))
+      .filter((heading) => heading.text)
+      .slice(0, 200);
+    return { text: (document.body?.innerText || "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim(), headings };
+  }).catch(() => ({ text: "", headings: [] }));
+  return { text: read.text.slice(0, limit), truncated: read.text.length > limit, headings: read.headings };
 }
 
 export function normalizeWebSeedRoutes(url, routes, limit = 5) {

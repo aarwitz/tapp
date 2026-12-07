@@ -275,3 +275,18 @@ export const OBSERVATION_SCOPE = [
   "images with no alt text, pages with no headline, weak tab titles",
   "pages that take more than four seconds to load",
 ];
+
+// Presentation lint is measured, not judged: a contrast ratio or a tap-target size is a
+// number against a threshold, and a page of ordinary design yields dozens. The rest of the
+// observations name something a person decided wrongly — copy left unfinished, a sentence
+// cut in half, a field nobody labelled. Both belong in the report; only one belongs in a
+// summary someone reads in five seconds, so they are counted apart rather than ranked.
+const PRESENTATION_LINT = new Set(["low_contrast", "tiny_tap_target", "tiny_text"]);
+
+/** Split observations into the ones worth acting on and the presentation lint behind them. */
+export function splitObservations(observations = []) {
+  const notable = [];
+  const lint = [];
+  for (const o of observations) (PRESENTATION_LINT.has(o?.type) ? lint : notable).push(o);
+  return { notable, lint };
+}

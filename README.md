@@ -185,7 +185,9 @@ iOS Flow evidence includes `flow-final.png` on passing and failing replays, plus
 `flow-failure-N.png` at a failed step, alongside the log, JSON report, and XCTest result bundle.
 
 Web: `npx -y @aarwitz/tapp@latest explore http://localhost:3000` *(one-time setup:
-`npm i -g playwright && npx playwright install chromium`)*. Add `--watch` to open Tapp's controlled,
+`npx -y @aarwitz/tapp@latest doctor --fix`, which installs the browser build Tapp's own
+Playwright needs — installing a global Playwright yourself can pin a different build, and then
+the first run fails with "Executable doesn't exist")*. Add `--watch` to open Tapp's controlled,
 isolated Chromium window and follow its clicks with an on-page pointer/action label. Tapp hides that
 watch UI from saved evidence screenshots and does not automate your personal/default browser profile.
 

@@ -10,7 +10,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function executable(name, env = process.env) {
   const suffix = process.platform === "win32" ? ".exe" : "";
+  const tappHome = String(env.TAPP_HOME || "").trim() || (env.HOME && path.join(env.HOME, ".tapp")) || (env.USERPROFILE && path.join(env.USERPROFILE, ".tapp"));
   const homes = [
+    // Google's platform-tools, where tapp puts them when it installs adb for you.
+    tappHome && path.join(tappHome, "tools", "android"),
     env.ANDROID_SDK_ROOT,
     env.ANDROID_HOME,
     env.HOME && path.join(env.HOME, "Library", "Android", "sdk"),

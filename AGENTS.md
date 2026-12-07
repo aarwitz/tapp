@@ -155,6 +155,14 @@ advisory). Report the finding counts and coverage; do not invent a scalar or a s
   (e.g. `["--uitesting"]` if the app has a test bypass), and/or `appLaunchEnv` (e.g. a staging
   backend URL). If the result shows `inputFieldsEncountered` and you have no credentials, **ask
   the user** for them rather than re-running blind.
+- `tapp session start <url>` opens a browser that stays up between commands — `tapp session tap "Checkout"`, `type "3" --into qty`,
+  `wait`, `tree`, then `end`. Use it when one look is not enough and the page must keep its state (a signed-in session, an open
+  modal, an SPA route); `tapp look` is the one-shot. Over MCP the same thing is `tapp_session`.
+- A page that loads as you scroll shows only its first screen until something scrolls it: add `--scroll` to `--tree` or `--text`
+  (`scroll:true` on `tapp_look`). It drives the page's own scrolling container and tells you when it stopped before the page did.
+- `tapp look <url> --text` answers "what does this page say" — the visible text of the rendered page, so a JavaScript-rendered page
+  works where `curl` gives nothing; `--json` adds its headings. Its companion `tapp look <url> --tree` lists what you can ACT ON
+  (links, buttons, fields) and deliberately carries no prose: ask `--text` for words, `--tree` for controls, neither for a screenshot.
 - `tapp explore --read-only <url>` / `tapp_explore {readOnly:true}` is the read-only pass: it renders the page and reads it but never
   clicks, types, submits, or hovers, so it is the one analysis safe to point at production or at a
   site you do not own. It finds controls that were never alive (dead in-page anchors,

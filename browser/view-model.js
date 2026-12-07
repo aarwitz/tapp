@@ -72,6 +72,12 @@ export function narrate(entry = {}, { platform = "" } = {}) {
   if (entry.phase === "agent-done") return { kind: "agent", icon: "✅", text };
   // Mapping a brand's surfaces (ADR-0013): each line is one surface and what was seen of it.
   if (entry.phase === "brand") return { kind: "step", icon: "🧭", text };
+  // Setting the machine up (ADR-0015): what tapp is installing, what is now ready, and the few
+  // things only the person can finish.
+  if (entry.phase === "setup") return { kind: "step", icon: "📦", text };
+  if (entry.phase === "setup-done") return { kind: "step", icon: "✅", text };
+  if (entry.phase === "setup-waiting") return { kind: "ask", icon: "👉", text };
+  if (entry.phase === "setup-warning") return { kind: "warning", icon: "⚠️", text };
   const progress = text.match(/^(\d+)\/(\d+) actions(?: · (\d+) (?:states?|pages?|screens?)[^·]*)?/i);
   if (progress) return { kind: "progress", icon: "⏳", text, current: Number(progress[1]), total: Number(progress[2]), states: progress[3] ? Number(progress[3]) : null };
   for (const [pattern, icon] of RULES) {
@@ -121,6 +127,19 @@ export function summarize(name, result = {}, { access = "" } = {}) {
     const pill = `${counts.ok || 0} of ${total} seen${counts.warning ? ` · ${counts.warning} missing` : ""}`;
     const text = `${result?.name || "This brand"}: ${(result?.surfaces || []).length} surface${(result?.surfaces || []).length === 1 ? "" : "s"} found from the website.${unseen ? ` ${unseen} could not be checked — each row says why; tapp never signs in to a social account.` : ""}`;
     return { tone: counts.warning ? "caution" : "neutral", pill, text };
+  }
+  // Setting this machine up: what tapp installed, what it could not, and what is waiting on the
+  // person. Never "ready" when something still needs them.
+  if (name === "setup") {
+    const steps = result?.steps || [];
+    const done = steps.filter((step) => step.done).length;
+    const waiting = steps.filter((step) => step.waiting);
+    const failed = steps.filter((step) => step.error);
+    const pill = failed.length ? `${done} installed · ${failed.length} failed` : waiting.length ? `${done} installed · ${waiting.length} needs you` : `✓ ${done} installed`;
+    const text = [done ? `${done} thing${done === 1 ? "" : "s"} installed on this machine.` : "Nothing new to install.",
+      waiting.length ? waiting.map((step) => step.waiting).join(" ") : "",
+      failed.length ? `Could not finish: ${failed.map((step) => step.error).join("; ")}` : ""].filter(Boolean).join(" ");
+    return { tone: failed.length ? "caution" : waiting.length ? "caution" : "ready", pill, text };
   }
   // A chat turn with the agent: what it said last, and how many turns it took. Never a verdict.
   if (name === "agent") {

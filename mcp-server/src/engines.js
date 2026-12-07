@@ -33,12 +33,21 @@ export const AGENT_DISALLOWED_TOOLS = "Bash,Edit,Write,MultiEdit,NotebookEdit,We
  * A GUI-launched process often has a lean PATH, and these CLIs install into a handful of
  * well-known places; look there too, so "not installed" is only said when it is true.
  */
-export function findBinary(name, { env = process.env, home = os.homedir() } = {}) {
-  const dirs = [...String(env.PATH || "").split(path.delimiter), path.join(home, ".local", "bin"), path.join(home, ".npm-global", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+export function findBinary(name, { env = process.env, home = os.homedir(), platform = process.platform } = {}) {
+  // What tapp installed for the person (machine-setup.js) comes first: it is the copy tapp put
+  // there on purpose, and on a machine with no PATH to speak of it is the only one.
+  const tappHome = String(env.TAPP_HOME || "").trim() || path.join(home, ".tapp");
+  const dirs = [path.join(tappHome, "tools", "node_modules", ".bin"),
+    ...String(env.PATH || "").split(path.delimiter),
+    path.join(home, ".local", "bin"), path.join(home, ".npm-global", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+  // Windows puts an `.exe`, `.cmd` or `.ps1` beside a name that is bare everywhere else.
+  const names = platform === "win32" ? [`${name}.cmd`, `${name}.exe`, `${name}.bat`, name] : [name];
   for (const dir of dirs) {
     if (!dir) continue;
-    const file = path.join(dir, name);
-    try { if (fs.statSync(file).isFile()) return file; } catch { /* not here */ }
+    for (const candidate of names) {
+      const file = path.join(dir, candidate);
+      try { if (fs.statSync(file).isFile()) return file; } catch { /* not here */ }
+    }
   }
   return "";
 }

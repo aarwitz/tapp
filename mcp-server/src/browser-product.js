@@ -26,6 +26,7 @@ import { journeyFromCapture, JourneyStore, slugify } from "./journeys.js";
 import { AlertStore, alertForChange, alertMessage, brandAlertMessage, deliverAlert } from "./alerts.js";
 import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, tappMcpConfig, tappMcpServer, codexArguments, codexLines, runCodex } from "./engines.js";
 import { ChatGPTPlan } from "./chatgpt-plan.js";
+import { setupPlan, automaticSteps, runSetupStep, SETUP_STEPS } from "./machine-setup.js";
 import { mapBrand, fetchPublicPage, BrandStore, dueBrands } from "./surfaces.js";
 import { publicGet } from "./public-network.js";
 import { platformStates, selfHostAnswer, PLATFORM_TARGETS, hostToolchain } from "./platforms.js";
@@ -1414,6 +1415,9 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           deviceAuth: deviceAuth ? { engine: "codex", url: deviceAuth.url, code: deviceAuth.code, startedAt: deviceAuth.startedAt } : null,
           chatgpt: chatgpt.status(),
           targets: setupTargets(report), platforms: platformStates({ hosted: false }),
+          // What tapp can put on this machine itself, and what only the person can finish
+          // (ADR-0015). The card turns each into a button rather than a sentence.
+          plan: setupPlan({ report, engines, platform: process.platform }),
           link: studioLinkSummary(),
         });
         return;
@@ -2122,6 +2126,39 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           if (outcome.sessionId) { threads[threadKey] = outcome.sessionId; writeJsonFile(threadsFile, threads); }
           logUsage("agent.turn", { engine: engine.id, billing: engine.billing, hands, turns: outcome.turns, stopped: outcome.stopped, isError: outcome.isError });
           return { kind: "agent", engine: engine.id, thread, ...outcome };
+        }, null, { lane: OPERATOR_LANE });
+        json(response, 202, { job: publicJob(job, { hosted }) });
+        return;
+      }
+      // Setting this machine up by doing it (ADR-0015): one step by id, or `all` for every step
+      // that needs nobody's permission. An operation, so the card shows each line as it happens.
+      // A hosted Studio installs nothing, on anyone's machine.
+      if (operation === "setup") {
+        if (hosted) throw Object.assign(new Error("A hosted Studio installs nothing. Run tapp on your own machine to set it up."), { statusCode: 404 });
+        const report = await doctorReport();
+        const plan = setupPlan({ report, engines: withApiKey(detectEngines()), platform: process.platform });
+        const asked = String(body.step || "all");
+        const ids = asked === "all" ? automaticSteps(plan) : [asked];
+        if (!ids.length) { json(response, 200, { kind: "setup", steps: [], nothingToDo: true }); return; }
+        if (ids.some((id) => !plan.some((step) => step.id === id))) throw Object.assign(new Error("That is not something tapp sets up on this machine"), { statusCode: 400 });
+        const job = startJob(operation, async (progress) => {
+          const steps = [];
+          for (const id of ids) {
+            const step = SETUP_STEPS.find((candidate) => candidate.id === id);
+            try {
+              const outcome = await runSetupStep(id, { home: homeRoot(), packageRoot, env: process.env,
+                onProgress: (text) => progress({ phase: "setup", text: `${step.label}: ${text}` }) });
+              steps.push({ id, label: step.label, ...outcome });
+              progress({ phase: outcome.waiting ? "setup-waiting" : "setup-done", text: outcome.waiting || `${step.label} is ready.` });
+            } catch (error) {
+              // One step that cannot be done must not stop the others: say which, and carry on.
+              steps.push({ id, label: step.label, error: error.message });
+              progress({ phase: "setup-warning", text: `${step.label}: ${error.message}` });
+            }
+          }
+          doctorCache = { at: 0, report: null }; // the machine is not what it was a minute ago
+          logUsage("setup.install", { steps: steps.map((step) => step.id).join(","), failed: steps.filter((step) => step.error).length });
+          return { kind: "setup", steps };
         }, null, { lane: OPERATOR_LANE });
         json(response, 202, { job: publicJob(job, { hosted }) });
         return;

@@ -225,7 +225,11 @@ test("tapp doctor does not call web ready when Playwright exists but Chromium is
     env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: browsers, TAPP_HOME: home },
   });
   assert.equal(run.status, 0, run.stderr || run.stdout);
-  assert.match(run.stdout, /Playwright installed; Chromium browser missing/);
+  assert.match(run.stdout, /Playwright installed; the browser build it needs is missing/);
+  // Never `npx playwright install` — a Playwright installed another way pins a different build,
+  // which is exactly how a first run broke on a Jetson (2026-12-06).
+  assert.match(run.stdout, /doctor --fix/);
+  assert.doesNotMatch(run.stdout, /npx playwright install/);
   assert.doesNotMatch(run.stdout, /✅ Web/);
 });
 

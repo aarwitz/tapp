@@ -20,7 +20,7 @@ test("public package surfaces describe one Tapp product", () => {
   assert.match(readme, /^# Tapp$/m);
   assert.match(readme, /Tapp lets coding agents verify UI changes on real iOS, Android, and web surfaces/);
   assert.match(readme, /Only the repository-connected gate[\s\S]*`pass`, `fail`, or `inconclusive`/);
-  assert.match(landing, /Point tapp at anything\./);
+  assert.match(landing, /Point tapp at your app\./);
 
   for (const relative of [
     "README.md",
@@ -52,9 +52,8 @@ test("public onboarding leads with the skill and keeps one-line CLI fallback", (
   for (const source of [readme, landing, help]) {
     assert.match(source, /npx -y skills add aarwitz\/tapp --skill tapp/);
   }
-  for (const source of [readme, landing]) {
-    assert.match(source, /npx -y @aarwitz\/tapp@latest init \. --explore/);
-  }
+  assert.match(readme, /npx -y @aarwitz\/tapp@latest init \. --explore/);
+  assert.match(landing, /npx -y @aarwitz\/tapp@latest app\b/);
   assert.doesNotMatch(landing, /npx -y @aarwitz\/tapp(?!@)/);
   assert.doesNotMatch(landing, /@aarwitz\/tapp app \.|#quickstart/);
   assert.match(readme, /Inspecting, focused evidence, autonomous exploration, deterministic replay, and gating[\s\S]*need no MCP server/);

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { auditScope, parseRobots, robotsAllows, auditCaptureId, dedupeSiteIssues } from "../mcp-server/src/web-audit.js";
+import { splitObservations } from "../mcp-server/src/page-observations.js";
 
 const browserTest = { skip: process.env.TAPP_SKIP_REAL_BROWSER_TESTS === "1", timeout: 90_000 };
 
@@ -171,4 +172,178 @@ test("crawl: follows same-origin links breadth-first, honours robots.txt, one ca
     server.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+// Reported from a first tapp use on a Jetson, 2026-12-06: `look --tree --json` on a
+// JavaScript-rendered page returned six controls and not one word of the page, so the agent
+// could not read or check anything it said. The tree is right to carry only what you can act
+// on — flows, the UI map and the Studio all read it that way — so the words are their own
+// question: `look --text`.
+test("a page's words are their own question, and the tree stays the things you can act on", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const http = await import("node:http");
+  // Drawn by JavaScript, the way the reported page was: `curl` would see none of this.
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(`<!doctype html><title>Harnesses</title><body><div id="app"></div><script>
+      document.getElementById("app").innerHTML =
+        '<h1>A bunch of robot harnesses</h1>' +
+        '<p>This is a summary of 29 LLM harnesses for robot manipulation.</p>' +
+        '<h2>Robot-use agents</h2><p>The model acts on the robot at runtime.</p>' +
+        '<p hidden>A paragraph nobody can see.</p>' +
+        '<a href="/more">Read more</a><button>Add alt text</button>';
+    </script></body>`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}/`;
+  try {
+    const { inspectWebPage } = await import("../mcp-server/src/web-explorer.js");
+
+    // --tree: unchanged. Only what can be acted on, and none of the prose.
+    const tree = await inspectWebPage({ url: base, screenshot: false });
+    assert.deepEqual(tree.elements.map((element) => element.label), ["Read more", "Add alt text"]);
+    assert.equal(tree.text, undefined, "the tree does not grow a text field");
+
+    // --text: what the page says, with its headings and their levels.
+    const read = await inspectWebPage({ url: base, screenshot: false, text: true });
+    assert.match(read.text, /A bunch of robot harnesses/);
+    assert.match(read.text, /summary of 29 LLM harnesses/);
+    assert.match(read.text, /The model acts on the robot at runtime\./, "text drawn by JavaScript, which is the whole point");
+    assert.doesNotMatch(read.text, /nobody can see/, "innerText is what a person sees, not what the DOM holds");
+    assert.deepEqual(read.headings, [{ level: 1, text: "A bunch of robot harnesses" }, { level: 2, text: "Robot-use agents" }]);
+    assert.equal(read.textTruncated, false);
+    assert.deepEqual(read.elements.map((element) => element.label), ["Read more", "Add alt text"], "and asking for text changes nothing about the controls");
+
+    // Long pages are cut, and say so rather than pretending to be whole.
+    const { readPageText } = await import("../mcp-server/src/web-explorer.js");
+    const page = { evaluate: async () => ({ text: "x".repeat(50), headings: [] }) };
+    const short = await readPageText(page, { limit: 10 });
+    assert.equal(short.text.length, 10);
+    assert.equal(short.truncated, true);
+  } finally { server.close(); }
+});
+
+test("a browser build that is not the one tapp's Playwright pins says what actually fixes it", async () => {
+  const { MISSING_BROWSER, missingBrowserMessage } = await import("../mcp-server/src/web-explorer.js");
+  // Playwright's own words when another Playwright installed a different build (Jetson, 2026-12-06).
+  const real = "browserType.launch: Executable doesn't exist at /root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-linux/headless_shell\nPlease run the following command to download new browsers:\n    npx playwright install";
+  assert.ok(MISSING_BROWSER.test(real));
+  const said = missingBrowserMessage(real);
+  assert.match(said, /chromium_headless_shell-1248/, "it names the build that is actually wanted");
+  assert.match(said, /doctor --fix/, "and the one command that installs that build");
+  assert.match(said, /can install the wrong one/, "and warns off the advice that caused this");
+  assert.ok(!MISSING_BROWSER.test("net::ERR_CONNECTION_REFUSED at http://localhost:3000"), "an unrelated failure is left alone");
+});
+
+// A page that loads as you scroll showed only its first screen: the agent that reported this
+// saw six controls on a page with eighty (2026-12-06). `--scroll` drives the page's own
+// scrolling container, and says so when it stopped before the page did.
+test("a page that loads as you scroll is read whole, or says it was not", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const http = await import("node:http");
+  // Twenty more buttons appear each time the inner container is scrolled to its end — the
+  // window never scrolls at all, which is what breaks a naive window-scroll.
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(`<!doctype html><title>Feed</title><body style="margin:0;overflow:hidden">
+      <div id="scroller" style="height:300px;overflow-y:scroll">
+        <div id="items"></div>
+      </div>
+      <script>
+        let batch = 0;
+        const items = document.getElementById("items"), scroller = document.getElementById("scroller");
+        function add() {
+          if (batch >= 3) return;                      // settles after three batches
+          batch += 1;
+          for (let i = 0; i < 20; i += 1) {
+            const b = document.createElement("button");
+            b.textContent = "Item " + (batch * 100 + i);
+            b.style.display = "block"; b.style.height = "30px";
+            items.appendChild(b);
+          }
+        }
+        add();
+        scroller.addEventListener("scroll", () => {
+          if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 5) add();
+        });
+      </script></body>`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  try {
+    const { inspectWebPage } = await import("../mcp-server/src/web-explorer.js");
+    const first = await inspectWebPage({ url, screenshot: false });
+    assert.equal(first.scrolled, undefined, "no scrolling unless it was asked for");
+    const firstCount = first.elements.length;
+
+    const whole = await inspectWebPage({ url, screenshot: false, scroll: true });
+    assert.ok(whole.elements.length > firstCount, `scrolling found more than the first screen (${firstCount} → ${whole.elements.length})`);
+    assert.equal(whole.scrolled.complete, true, "and it stopped because the page stopped growing");
+    assert.equal(whole.scrolled.stoppedBy, "settled");
+
+    // An endless page must never be reported as read whole.
+    const { scrollUntilSettled } = await import("../mcp-server/src/web-explorer.js");
+    let taller = 0;
+    const endless = { evaluate: async () => (taller += 1000), waitForTimeout: async () => {}, waitForLoadState: async () => {} };
+    const bounded = await scrollUntilSettled(endless, { maxScrolls: 3, settleMs: 0 });
+    assert.deepEqual(bounded, { passes: 3, complete: false, stoppedBy: "max-scrolls" });
+  } finally { server.close(); }
+});
+
+// MCP had no web target at all: `tapp_look` took a bundle id or a capture, so an agent on
+// Cursor or Copilot could not look at one page the way the CLI can (2026-12-06).
+test("the MCP look tool answers for a web page the same three ways the CLI does", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const http = await import("node:http");
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end('<!doctype html><title>Acme</title><body><h1>Acme Shop</h1><p>We sell good mugs.</p><button>Buy now</button></body>');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  try {
+    const { routePublicTool } = await import("../mcp-server/src/index.js");
+
+    const said = await routePublicTool("tapp_look", { url, text: true });
+    assert.match(said.content[0].text, /We sell good mugs/);
+    assert.match(said.structuredContent.text, /We sell good mugs/);
+    assert.deepEqual(said.structuredContent.headings, [{ level: 1, text: "Acme Shop" }]);
+    assert.equal(said.structuredContent.elements, undefined, "asking what it says does not also list controls");
+
+    const acted = await routePublicTool("tapp_look", { url, tree: true });
+    assert.ok(acted.structuredContent.elements.some((element) => element.label === "Buy now"));
+    assert.equal(acted.structuredContent.text, undefined, "and the tree carries no prose, here either");
+
+    const seen = await routePublicTool("tapp_look", { url });
+    assert.equal(seen.content.at(-1).type, "image", "a plain look is still the picture");
+
+    const refused = await routePublicTool("tapp_look", { url: "not-a-url" });
+    assert.match(refused.content[0].text, /valid http\(s\) URL|Web inspection/i);
+  } finally { server.close(); }
+});
+
+// A site audit's summary is read in five seconds. Thirty contrast ratios and one line of
+// unfinished copy are not peers, and before TM-1416 they were printed as one undifferentiated
+// count — which is how an eight-page audit of a real site read as "36 things" and said nothing.
+test("presentation lint is counted apart from the observations a person would act on", () => {
+  const observations = [
+    { type: "low_contrast", title: "Hard to read: “Solutions” is 3.8:1" },
+    { type: "tiny_tap_target", title: "On a phone, “npm” is 28×21px" },
+    { type: "tiny_text", title: "Very small text (11px)" },
+    { type: "placeholder_copy", title: "Unfinished copy on the page: “Coming soon”" },
+    { type: "clipped_text", title: "On a phone, text is cut off" },
+  ];
+  const { notable, lint } = splitObservations(observations);
+  assert.deepEqual(notable.map((o) => o.type), ["placeholder_copy", "clipped_text"]);
+  assert.deepEqual(lint.map((o) => o.type), ["low_contrast", "tiny_tap_target", "tiny_text"]);
+  assert.equal(notable.length + lint.length, observations.length, "every observation lands on one side");
+});
+
+test("splitObservations survives the shapes a caller can actually hand it", () => {
+  assert.deepEqual(splitObservations(), { notable: [], lint: [] });
+  assert.deepEqual(splitObservations([]), { notable: [], lint: [] });
+  // An entry with no type is not lint, and must not be dropped on the floor.
+  const { notable, lint } = splitObservations([null, { title: "no type" }]);
+  assert.equal(notable.length, 2);
+  assert.equal(lint.length, 0);
 });

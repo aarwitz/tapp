@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>tapp — UI verification for coding agents</title>
-<meta name="description" content="Verify UI changes on real web, iOS, Android, and macOS apps — a public website in the cloud, everything else on your own machine — then turn reviewed proof into deterministic CI checks.">
+<meta name="description" content="Point tapp at your app. It goes inside and tells you when something stops working — on web, iOS, Android, and macOS.">
 <link rel="canonical" href="https://runtapp.com/">
 <meta property="og:title" content="tapp — UI verification for coding agents">
-<meta property="og:description" content="Verify UI changes on real web, iOS, Android, and macOS apps — a public website in the cloud, everything else on your own machine — then turn reviewed proof into deterministic CI checks.">
+<meta property="og:description" content="Point tapp at your app. It goes inside and tells you when something stops working — on web, iOS, Android, and macOS.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://runtapp.com/">
 <meta property="og:image" content="https://runtapp.com/assets/tapp-social.png">
@@ -16,7 +16,7 @@
 <meta property="og:image:alt" content="tapp — let your coding agent prove the UI it changed">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="tapp — UI verification for coding agents">
-<meta name="twitter:description" content="Verify real web, iOS, Android, and macOS UI changes — a public website in the cloud, the rest on your own machine — then enforce reviewed proof in CI.">
+<meta name="twitter:description" content="Point tapp at your app. It goes inside and tells you when something stops working.">
 <meta name="twitter:image" content="https://runtapp.com/assets/tapp-social.png">
 <meta name="theme-color" content="#2f6fed">
 <link rel="icon" href="/assets/tapp-mark.svg" type="image/svg+xml">
@@ -40,465 +40,305 @@
 <style>
   :root {
     --bg: #ffffff;
-    --bg-alt: #f6f7f9;
     --fg: #14161a;
-    --fg-dim: #55596a;
-    --border: #e3e5ea;
+    --fg-dim: #5b6070;
+    --border: #e4e6eb;
     --accent: #2f6fed;
     --accent-fg: #ffffff;
     --code-bg: #14161a;
     --code-fg: #e9edf5;
-    --green: #1a7f37;
-    --amber: #9a6700;
-    --red: #cf222e;
+    --shadow: 0 24px 70px -28px rgba(16, 22, 42, 0.42);
+  }
+  :root:not([data-theme="light"]) {
+    color-scheme: light dark;
   }
   @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-theme="light"]) {
       --bg: #0b0d12;
-      --bg-alt: #12151c;
-      --fg: #e9edf5;
+      --fg: #edf0f6;
       --fg-dim: #9aa1b2;
-      --border: #232733;
-      --accent: #6f9bff;
+      --border: #23272f;
+      --accent: #5b8dff;
       --accent-fg: #0b0d12;
-      --code-bg: #0a0c10;
-      --code-fg: #d9e0f0;
-      --green: #4ac26b;
-      --amber: #e3b341;
-      --red: #ff7b72;
+      --code-bg: #12151c;
+      --code-fg: #e9edf5;
+      --shadow: 0 24px 70px -30px rgba(0, 0, 0, 0.8);
     }
   }
-  :root[data-theme="light"] {
-    --bg: #ffffff; --bg-alt: #f6f7f9; --fg: #14161a; --fg-dim: #55596a; --border: #e3e5ea;
-    --accent: #2f6fed; --accent-fg: #ffffff; --code-bg: #14161a; --code-fg: #e9edf5;
-    --green: #1a7f37; --amber: #9a6700; --red: #cf222e;
-  }
   :root[data-theme="dark"] {
-    --bg: #0b0d12; --bg-alt: #12151c; --fg: #e9edf5; --fg-dim: #9aa1b2; --border: #232733;
-    --accent: #6f9bff; --accent-fg: #0b0d12; --code-bg: #0a0c10; --code-fg: #d9e0f0;
-    --green: #4ac26b; --amber: #e3b341; --red: #ff7b72;
+    --bg: #0b0d12;
+    --fg: #edf0f6;
+    --fg-dim: #9aa1b2;
+    --border: #23272f;
+    --accent: #5b8dff;
+    --accent-fg: #0b0d12;
+    --code-bg: #12151c;
+    --code-fg: #e9edf5;
+    --shadow: 0 24px 70px -30px rgba(0, 0, 0, 0.8);
   }
+
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; }
+
   body {
+    margin: 0;
     background: var(--bg);
     color: var(--fg);
-    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font: 16px/1.5 ui-sans-serif, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 0 1.5rem; }
-  code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
-  header.nav {
-    border-bottom: 1px solid var(--border);
-    position: sticky; top: 0; background: color-mix(in srgb, var(--bg) 88%, transparent);
-    backdrop-filter: blur(8px); z-index: 10;
+  a { color: inherit; }
+
+  /* The whole page is one screen: a header, a centre that takes the slack, a footer. On a short
+     window the film shrinks rather than pushing anything below the fold. */
+  .page {
+    min-height: 100svh;
+    display: flex;
+    flex-direction: column;
+    padding: 0 clamp(16px, 5vw, 48px);
   }
-  header.nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 3.5rem; }
-  .brand { display: inline-flex; align-items: center; gap: 0.55rem; font-family: ui-rounded, -apple-system, BlinkMacSystemFont, sans-serif; font-weight: 800; font-size: 1.15rem; letter-spacing: -0.02em; color: var(--fg); text-decoration: none; }
-  .brand img { width: 1.65rem; height: 1.65rem; border-radius: 0.42rem; }
+
+  header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-block: clamp(16px, 2.6vh, 26px);
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0;
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    text-decoration: none;
+  }
+  .brand img { width: 20px; height: 20px; display: block; margin-right: 9px; }
   .brand span { color: var(--accent); }
-  nav.links { display: flex; gap: 1.5rem; font-size: 0.92rem; }
-  nav.links a { color: var(--fg-dim); text-decoration: none; }
-  nav.links a:hover { color: var(--fg); }
-  @media (max-width: 640px) {
-    nav.links { gap: 1rem; font-size: 0.85rem; }
-    nav.links a:nth-child(-n+2) { display: none; }
+  nav { display: flex; gap: clamp(14px, 2.5vw, 26px); font-size: 14px; }
+  nav a { color: var(--fg-dim); text-decoration: none; }
+  nav a:hover { color: var(--fg); }
+
+  main {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: clamp(14px, 2.2vh, 26px);
+    padding-block: clamp(8px, 1.4vh, 18px);
+    text-align: center;
   }
 
-  .hero { padding: 3.5rem 0 3rem; text-align: center; }
-  .hero h1 { font-size: clamp(2.1rem, 7vw, 3.4rem); line-height: 1.05; letter-spacing: -0.03em; margin: 0 0 1.6rem; }
-  .hero p.sub { font-size: 1.15rem; color: var(--fg-dim); max-width: 640px; margin: 0 auto 2.2rem; }
+  h1 {
+    margin: 0;
+    font-size: clamp(2rem, 5vw, 3.25rem);
+    line-height: 1.04;
+    letter-spacing: -0.035em;
+    font-weight: 640;
+  }
+  .sub {
+    margin: 12px auto 0;
+    max-width: 30ch;
+    font-size: clamp(1.02rem, 1.7vw, 1.2rem);
+    line-height: 1.45;
+    color: var(--fg-dim);
+    text-wrap: balance;
+  }
 
-  /* The hero input mirrors the Studio's own prompt: one field that takes a URL, a GitHub repo,
-     a folder, a bundle id, an .app or an .apk, and answers with the command that runs it. */
-  .prompt { display: flex; gap: 0.5rem; max-width: 460px; margin: 0 auto 0.9rem; }
+  .start { width: min(520px, 100%); }
+
+  .prompt {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 6px 6px 18px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .prompt:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
   .prompt input {
-    flex: 1; min-width: 0; font: inherit; font-size: 1rem; padding: 0.8rem 1rem;
-    color: var(--fg); background: var(--bg-alt); border: 1px solid var(--border); border-radius: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: none;
+    color: var(--fg);
+    font: inherit;
+    font-size: 16px;
+    padding: 12px 0;
   }
-  .prompt input::placeholder { color: var(--fg-dim); opacity: 1; transition: opacity 0.25s; }
+  .prompt input::placeholder { color: var(--fg-dim); opacity: 1; transition: opacity 0.2s ease; }
   .prompt input.swapping::placeholder { opacity: 0; }
   .prompt button {
-    flex: none; width: 3rem; font-size: 1.1rem; cursor: pointer; border-radius: 10px;
-    border: 1px solid transparent; background: var(--accent); color: var(--accent-fg);
+    flex: none;
+    width: 42px;
+    height: 42px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 17px;
+    line-height: 1;
+    cursor: pointer;
   }
-  .prompt button:hover { filter: brightness(1.06); }
-  .cta-row { display: flex; gap: 0.8rem; justify-content: center; flex-wrap: wrap; margin-bottom: 1.2rem; }
-  .btn {
-    display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.7rem 1.3rem; border-radius: 8px;
-    font-weight: 600; font-size: 0.95rem; text-decoration: none; border: 1px solid transparent; cursor: pointer;
-  }
-  .btn.primary { background: var(--accent); color: var(--accent-fg); }
-  .btn.primary:hover { filter: brightness(1.06); }
-  .btn.ghost { background: transparent; color: var(--fg); border-color: var(--border); }
-  .btn.ghost:hover { background: var(--bg-alt); }
-  a:focus-visible, button:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 3px; }
+  .prompt button:hover { filter: brightness(1.08); }
 
-  .copybox {
-    display: flex; align-items: center; justify-content: space-between; gap: 0.8rem;
-    background: var(--code-bg); color: var(--code-fg); max-width: 460px; text-align: left;
-    padding: 0.75rem 1.1rem; border-radius: 8px; font-size: 0.86rem; margin: 0 auto;
+  .command {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 12px;
+    font-size: 13.5px;
+    color: var(--fg-dim);
   }
-  .copybox button {
-    background: transparent; border: 1px solid color-mix(in srgb, var(--code-fg) 30%, transparent);
-    color: var(--code-fg); border-radius: 6px; padding: 0.25rem 0.6rem; font-size: 0.78rem; cursor: pointer;
+  .command code {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 13px;
+    color: var(--fg);
   }
-  .copybox button:hover { background: color-mix(in srgb, var(--code-fg) 12%, transparent); }
-  .copybox #install-command { overflow-wrap: anywhere; }
-  .copy-note { color: var(--fg-dim); font-size: 0.82rem; min-height: 1.3rem; margin: 0.6rem auto 0; max-width: 460px; }
+  .command button {
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: none;
+    color: var(--fg-dim);
+    font: inherit;
+    font-size: 12px;
+    padding: 3px 9px;
+    cursor: pointer;
+  }
+  .command button:hover { color: var(--fg); border-color: var(--fg-dim); }
 
-  .hero-demo { max-width: 960px; margin: 2.8rem auto 0; text-align: left; }
-  .hero-demo .film-frame {
-    box-shadow: 0 30px 80px color-mix(in srgb, var(--fg) 20%, transparent),
-      0 0 60px color-mix(in srgb, var(--accent) 12%, transparent);
+  /* The product's audience is coding agents, so the agent path belongs on the front door —
+     quietly, under the command a person would run. */
+  .agent {
+    margin: 9px 0 0;
+    font-size: 12.5px;
+    color: var(--fg-dim);
   }
-  video.embedded-film { display: block; width: 100%; aspect-ratio: 16 / 9; background: #090b11; }
+  .agent code {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+
+  .film {
+    height: clamp(150px, 36vh, 430px);
+    aspect-ratio: 1440 / 900;
+    max-width: 100%;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #090b11;
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+  .film video { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+  .where {
+    font-size: 13.5px;
+    color: var(--fg-dim);
+    max-width: 52ch;
+    margin: 0 auto;
+  }
+
+  footer {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 20px;
+    padding-block: clamp(14px, 2.4vh, 22px);
+    border-top: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--fg-dim);
+  }
+  footer a { color: inherit; text-decoration: none; }
+  footer a:hover { color: var(--fg); text-decoration: underline; }
+
+  .sr-only {
+    position: absolute;
+    width: 1px; height: 1px;
+    padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0);
+    white-space: nowrap; border: 0;
+  }
+
+  /* Short desktop windows (a half-height window, a projector): give the film the slack. */
+  @media (min-width: 641px) and (max-height: 700px) {
+    h1 { font-size: clamp(1.8rem, 3.6vw, 2.3rem); }
+    .film { height: clamp(140px, 26vh, 430px); }
+  }
+
   @media (max-width: 640px) {
-    .hero { padding: 2.2rem 0 2.4rem; }
-    .hero-demo { margin-top: 1.8rem; }
+    main { justify-content: flex-start; }
+    .film { height: auto; width: 100%; }
+    nav a[data-secondary] { display: none; }
   }
-
-  .featured-film { padding: 0 0 4rem; border-top: 0; scroll-margin-top: 4.5rem; }
-  .featured-film figure, .proof-film { margin: 0; }
-  .proof-film { margin-top: 1.6rem; }
-  .film-frame {
-    padding: 0.45rem; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent); border-radius: 18px;
-    background: #090b11; box-shadow: 0 28px 75px color-mix(in srgb, var(--fg) 18%, transparent);
-  }
-  .film-frame video { display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 12px; background: #090b11; }
-  .film-caption { display: flex; justify-content: space-between; gap: 1.5rem; margin: 0.9rem 0.35rem 0; color: var(--fg-dim); font-size: 0.84rem; }
-  .film-caption strong { color: var(--fg); }
-  @media (max-width: 640px) {
-    .featured-film { padding-bottom: 3.2rem; }
-    .film-frame { padding: 0.28rem; border-radius: 12px; }
-    .film-frame video { border-radius: 8px; }
-    .film-caption { display: block; }
-    .film-caption span { display: block; margin-top: 0.2rem; }
-  }
-
-  section { padding: 3.2rem 0; border-top: 1px solid var(--border); }
-  section.flush { border-top: none; padding-top: 0; }
-  h2 { font-size: 1.6rem; letter-spacing: -0.02em; margin: 0 0 0.5rem; }
-  h2 + p.lead { color: var(--fg-dim); max-width: 620px; margin: 0 0 2rem; }
-
-  .convo {
-    background: var(--code-bg); color: var(--code-fg); border-radius: 10px; padding: 1.4rem 1.6rem;
-    font-size: 0.92rem; max-width: 720px; margin: 0 auto; text-align: left; overflow-x: auto;
-  }
-  .convo .l { white-space: pre; }
-  .convo .you { color: #8ec9ff; }
-  .convo .agent { color: #b8f0c8; }
-
-  .proof-grid { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 2rem; align-items: center; }
-  .proof-terminal { background: var(--code-bg); color: var(--code-fg); border-radius: 12px; padding: 1.4rem 1.5rem; box-shadow: 0 20px 55px color-mix(in srgb, var(--fg) 13%, transparent); overflow-x: auto; }
-  .proof-terminal pre { margin: 0; font-size: 0.88rem; line-height: 1.8; white-space: pre-wrap; }
-  .proof-terminal .dim { color: #9ba6ba; }
-  .proof-terminal .ok { color: #76d494; }
-  .proof-terminal .shot { color: #8ec9ff; }
-  .proof-device { justify-self: center; margin: 0; text-align: center; }
-  .proof-device img, .proof-device video { display: block; width: min(100%, 270px); max-height: 590px; object-fit: contain; margin: 0 auto; border: 9px solid #11141b; border-radius: 34px; background: #11141b; box-shadow: 0 24px 60px color-mix(in srgb, var(--fg) 18%, transparent); }
-  .proof-device figcaption, .evidence-card figcaption { color: var(--fg-dim); font-size: 0.8rem; margin-top: 0.75rem; }
-  .evidence-grid { display: grid; grid-template-columns: 0.72fr 1.28fr; gap: 1.2rem; margin-top: 2.2rem; }
-  .evidence-card { margin: 0; border: 1px solid var(--border); background: var(--bg-alt); border-radius: 12px; padding: 1rem; }
-  .evidence-card img { width: 100%; display: block; border: 1px solid var(--border); border-radius: 8px; background: white; }
-  .evidence-card video { width: 100%; max-height: 470px; display: block; object-fit: contain; border-radius: 8px; background: #11141b; }
-  .evidence-card h3 { margin: 0 0 0.35rem; font-size: 1rem; }
-  .evidence-card p { color: var(--fg-dim); font-size: 0.88rem; margin: 0 0 0.9rem; }
-  @media (max-width: 760px) {
-    .proof-grid, .evidence-grid { grid-template-columns: 1fr; }
-    .proof-device { order: -1; }
-    .proof-device img, .proof-device video { width: min(72vw, 280px); }
-  }
-
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
-  .card {
-    border: 1px solid var(--border); border-radius: 10px; padding: 1.2rem 1.3rem; background: var(--bg-alt);
-  }
-  .card .icon { font-size: 1.3rem; }
-  .card h3 { font-size: 0.98rem; margin: 0.5rem 0 0.35rem; }
-  .card p { font-size: 0.88rem; color: var(--fg-dim); margin: 0; }
-  .card code { font-size: 0.82rem; }
-
-  .verdicts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; max-width: 800px; margin: 0 auto; }
-  .verdict { border: 1px solid var(--border); border-radius: 10px; padding: 1.1rem 1.2rem; text-align: left; }
-  .verdict .badge { font-weight: 700; font-size: 0.9rem; }
-  .verdict.ready .badge { color: var(--green); }
-  .verdict.caution .badge { color: var(--amber); }
-  .verdict.blocked .badge { color: var(--red); }
-  .verdict p { font-size: 0.86rem; color: var(--fg-dim); margin: 0.4rem 0 0; }
-
-  .gate-panel {
-    border: 1px solid var(--border); border-radius: 12px; padding: 1.8rem; background: var(--bg-alt);
-    display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 2rem; align-items: center;
-  }
-  @media (max-width: 720px) { .gate-panel { grid-template-columns: 1fr; } }
-  .gate-panel ul { margin: 0; padding-left: 1.1rem; color: var(--fg-dim); font-size: 0.92rem; }
-  .gate-panel li { margin-bottom: 0.45rem; }
-  .mini-comment {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 1rem 1.1rem;
-    font-size: 0.84rem;
-  }
-  .mini-comment .title { font-weight: 700; color: var(--green); margin-bottom: 0.4rem; }
-  .mini-comment .row { display: flex; justify-content: space-between; color: var(--fg-dim); border-top: 1px solid var(--border); padding: 0.3rem 0; }
-
-
-  footer { border-top: 1px solid var(--border); padding: 2.5rem 0; color: var(--fg-dim); font-size: 0.85rem; }
-  footer .wrap { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 1rem; }
-  footer a { color: var(--fg-dim); }
-
-  .tag { display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
-    color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); padding: 0.2rem 0.55rem; border-radius: 999px; margin-bottom: 0.8rem; }
-.hero-sub { max-width: 46rem; margin: 0.4rem auto 1.1rem; text-align: center; font-size: 1.08rem; line-height: 1.55; opacity: .85; }
-.story-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.1rem; margin-top: 1.6rem; }
-.story-grid figure { margin: 0; }
-.story-grid img { width: 100%; height: auto; border-radius: 12px; border: 1px solid rgba(255,255,255,.12); display: block; }
-.story-grid figcaption { font-size: .92rem; line-height: 1.45; margin-top: .55rem; opacity: .85; }
-.story-grid figcaption b { display: block; opacity: 1; margin-bottom: .1rem; }
-@media (max-width: 760px) { .story-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 
-<header class="nav">
-  <div class="wrap">
+<div class="page">
+
+  <header>
     <a class="brand" href="/" aria-label="tapp home"><img src="/assets/tapp-mark.svg" alt="">tapp<span>.</span></a>
-    <nav class="links">
-      <a href="#film">Film</a>
-      <a href="#proof">Proof</a>
-      <a href="#platforms">Platforms</a>
+    <nav>
+      <a href="https://github.com/aarwitz/tapp/blob/main/README.md" data-secondary>Docs</a>
       <a href="https://github.com/aarwitz/tapp">GitHub</a>
       <a href="https://www.npmjs.com/package/@aarwitz/tapp">npm</a>
     </nav>
-  </div>
-</header>
+  </header>
 
-<div class="hero wrap">
-  <h1>Point tapp at anything.</h1>
-  <p class="hero-sub">It goes inside — asks you for a test account the first time, remembers it — and keeps the journeys that matter working.</p>
-  <form class="prompt" id="prompt-form" autocomplete="off" novalidate>
-    <input id="prompt-input" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
-           placeholder="runtapp.com"
-           aria-label="A public website to audit">
-    <button type="submit" aria-label="Open this target in the tapp Studio">→</button>
-  </form>
-  <p class="copy-note">A business name or a website finds the brand's surfaces — the site, its apps in the stores, its channels and handles — and checks each one read-only — the website for what is broken, what a person would notice, and what a shopping or browsing assistant meets there. A public website runs in the cloud, no account. Everything else — your repositories, iOS and Android builds, macOS apps, staging and localhost — runs on your own machine, and nothing leaves it:</p>
-  <div class="copybox mono">
-    <span id="install-command">npx -y @aarwitz/tapp@latest app</span>
-    <button id="copy-install" type="button" aria-describedby="copy-status">copy</button>
-  </div>
-  <p class="copy-note">For your coding agent: <code>npx -y skills add aarwitz/tapp --skill tapp</code> · or run the package directly: <code>npx -y @aarwitz/tapp@latest init . --explore</code></p>
-  <p class="copy-note" id="copy-status" role="status" aria-live="polite"></p>
-  <div class="hero-demo" id="film">
-    <div class="film-frame">
+  <main>
+    <div>
+      <h1>Point tapp at your app.</h1>
+      <p class="sub">It goes inside, and tells you when something stops working.</p>
+    </div>
+
+    <div class="start">
+      <form class="prompt" id="prompt-form" autocomplete="off" novalidate>
+        <input id="prompt-input" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
+               placeholder="runtapp.com"
+               aria-label="A public website to audit">
+        <button type="submit" aria-label="Open this target in the tapp Studio">→</button>
+      </form>
+      <div class="command">
+        <code id="install-command">npx -y @aarwitz/tapp@latest app</code>
+        <button id="copy-install" type="button" aria-describedby="copy-status">copy</button>
+      </div>
+      <p class="agent">or give it to your coding agent: <code>npx -y skills add aarwitz/tapp --skill tapp</code></p>
+      <p class="sr-only" id="copy-status" role="status" aria-live="polite"></p>
+    </div>
+
+    <div class="film">
       <video class="embedded-film" autoplay muted loop playsinline preload="metadata"
-             poster="/assets/tapp-film-poster.jpg" aria-label="The tapp film: the desktop app, coding agents, and the CLI verifying a real app">
-        <source src="/assets/tapp-film.mp4" type="video/mp4">
+             poster="/assets/tapp-studio-film-poster.jpg"
+             aria-label="The tapp Studio on a real app: it stops at the sign-in and asks, goes inside, keeps the path as a journey, and replays it">
+        <source src="/assets/tapp-studio-film.mp4" type="video/mp4">
       </video>
     </div>
-  </div>
-</div>
 
-<section id="inside">
-  <div class="wrap">
-    <span class="tag">Behind the sign-in</span>
-    <h2>A run becomes a journey you own.</h2>
-    <p class="lead">
-      Real applications live behind a login, so a crawl never meets them. tapp stops at the sign-in
-      and <strong>asks you</strong> in the chat. What you type is kept encrypted, used only to sign
-      in, and never shown again — the next run starts inside. When a run gets somewhere, tapp offers
-      to <strong>keep it as a journey</strong>: it replays exactly that path every day, and shows you
-      here the moment it stops working.
-    </p>
-    <div class="story-grid">
-      <figure><img src="/assets/studio-ask.jpg" alt="The tapp Studio stopped at a sign-in page, asking in the chat for an email and password, with a checkbox to remember them for this site" loading="lazy"><figcaption><b>1 · It asks.</b> A sign-in it has no account for pauses the run and asks — once.</figcaption></figure>
-      <figure><img src="/assets/studio-keep.jpg" alt="The tapp Studio inside the application after signing in, offering to keep the run as a journey named after where it went" loading="lazy"><figcaption><b>2 · It goes inside, then offers to keep the path.</b> Sign in → Dashboard → Orders → Settings, 13 steps, one click.</figcaption></figure>
-      <figure><img src="/assets/studio-journeys.jpg" alt="The Journeys panel listing kept journeys with a passing status and the time of the last check, next to the test accounts tapp holds" loading="lazy"><figcaption><b>3 · It keeps it checking.</b> Every journey, with how its last daily check went. Forget a test account any time.</figcaption></figure>
-    </div>
-    <div class="cta-row" style="margin-top:1.6rem">
-      <a class="btn primary" href="https://app.runtapp.com/">Open the Studio</a>
-      <a class="btn ghost" href="https://github.com/aarwitz/tapp/blob/main/docs/BROWSER-PRODUCT.md#accounts-on-a-public-studio">How test accounts are kept</a>
-    </div>
-  </div>
-</section>
+    <p class="where">Web, iOS, Android, and macOS. A public website runs in the cloud; everything else runs on your own machine.</p>
+  </main>
 
-<section class="flush" id="proof">
-  <div class="wrap">
-    <span class="tag">Real evidence</span>
-    <h2>Watch it work on a real app.</h2>
-    <p class="lead">Unedited: the Studio is pointed at an app with a sign-in. It stops at the login and asks; given a test account once, it goes inside, offers to keep the path as a journey, and replays it — passing — with a recording and a report for every run.</p>
-    <figure class="proof-film">
-      <div class="film-frame">
-        <video class="embedded-film" autoplay muted loop playsinline preload="metadata" poster="/assets/tapp-studio-film-poster.jpg" aria-describedby="film-caption">
-          <source src="/assets/tapp-studio-film.mp4" type="video/mp4">
-          Your browser does not support embedded video. <a href="/assets/tapp-studio-film.mp4">Download the tapp Studio film.</a>
-        </video>
-      </div>
-      <figcaption class="film-caption" id="film-caption">
-        <strong id="film-title">The Studio on a real run: ask, go inside, keep, replay.</strong>
-        <span>Prefer to read? <a href="/evidence/webdemo/report.html">Open a full sample evidence report →</a></span>
-      </figcaption>
-    </figure>
-  </div>
-</section>
-
-<section id="platforms">
-  <div class="wrap">
-    <span class="tag">Platforms</span>
-    <h2>Works with the apps you actually ship.</h2>
-    <p class="lead">
-      iOS, Android, web, and macOS — tapp drives the real thing, not a mock. Same commands,
-      same evidence, same CI check on every platform. A public website runs in
-      the cloud at app.runtapp.com; every other platform — and anything private, like staging
-      or localhost — runs on your own machine with the same Studio, and nothing is uploaded.
-    </p>
-    <div class="grid">
-      <div class="card">
-        <div class="icon">🍎</div>
-        <h3>iOS simulator</h3>
-        <p>Runs your app on the iOS Simulator using Apple's own UI-testing hooks. Nothing gets
-        added to your app — no SDK, no Appium.</p>
-      </div>
-      <div class="card">
-        <div class="icon">🤖</div>
-        <h3>Android emulator or device</h3>
-        <p>Drives your app on an emulator or a plugged-in device through ADB. Point it at an APK,
-        or let it build your Gradle project.</p>
-      </div>
-      <div class="card">
-        <div class="icon">🌐</div>
-        <h3>Web</h3>
-        <p>Explores your web app in a real Chromium browser and catches broken links, failed
-        requests, missing assets, and JavaScript errors.</p>
-      </div>
-      <div class="card">
-        <div class="icon">💻</div>
-        <h3>macOS desktop</h3>
-        <p>Drives a Mac app through Apple's Accessibility API on your own Mac — one permission,
-        no Xcode, nothing added to the app. Destructive controls are refused and menus are
-        inventoried, not pressed.</p>
-      </div>
-    </div>
-    <p class="lead" style="margin-top:1.4rem">
-      Give it to your agent as a skill, run it from the terminal, add it over MCP to get
-      screenshots inside the chat, or run the same check in GitHub Actions — on macOS, Linux,
-      or Windows.
-    </p>
-  </div>
-</section>
-
-<section id="workflow">
-  <div class="wrap">
-    <span class="tag">The toolkit</span>
-    <h2>What your agent can ask for.</h2>
-    <p class="lead">Every one runs on your machine, on the real app, and hands back evidence. No API key.</p>
-    <div class="grid">
-      <div class="card">
-        <div class="icon">🔭</div>
-        <h3><code>tapp_explore</code></h3>
-        <p>Explore the app on its own and report what it found, what it covered, and what it
-        couldn't reach. An observation, not a verdict.</p>
-      </div>
-      <div class="card">
-        <div class="icon">👁</div>
-        <h3><code>tapp_look</code></h3>
-        <p>One screen: a summary and a screenshot, with the accessibility tree on request.</p>
-      </div>
-      <div class="card">
-        <div class="icon">🕹</div>
-        <h3><code>tapp_session</code></h3>
-        <p>Drive the app step by step — tap, type, swipe, go back, wait — and see each screen.</p>
-      </div>
-      <div class="card">
-        <div class="icon">🔁</div>
-        <h3><code>tapp_run</code></h3>
-        <p>Replay a committed Flow, Task, contract, or Scenario. Deterministic, keyless.</p>
-      </div>
-      <div class="card">
-        <div class="icon">🗺</div>
-        <h3><code>tapp_map</code></h3>
-        <p>The UI map a run built: which screens exist and how it got to each one.</p>
-      </div>
-      <div class="card">
-        <div class="icon">⚖️</div>
-        <h3><code>tapp_ci</code></h3>
-        <p>The merge gate. The only thing here that returns pass, fail, or inconclusive.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <span class="tag">Observe, then judge</span>
-    <h2>Exploring finds problems. The gate decides.</h2>
-    <p class="lead">
-      Exploration behaves like a curious user: it taps everything and reports crashes, dead buttons,
-      failed sign-ins, screens stuck loading, and dead ends — and on web, broken links, failed
-      requests, and JavaScript errors. It <strong>reports</strong>; it doesn't decide. The
-      <strong>gate</strong> decides, and it's deterministic: the same evidence and the same rules
-      always give the same answer. If a run was too shallow to tell, the answer is
-      <code>inconclusive</code> — never a pass.
-    </p>
-    <div class="verdicts">
-      <div class="verdict ready">
-        <div class="badge">🟢 pass</div>
-        <p>The checks that matter ran and passed.</p>
-      </div>
-      <div class="verdict blocked">
-        <div class="badge">🔴 fail</div>
-        <p>Something broke, or a journey that used to work no longer does.</p>
-      </div>
-      <div class="verdict caution">
-        <div class="badge">🟡 inconclusive</div>
-        <p>tapp couldn't gather enough evidence to say — so it doesn't.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="gate">
-  <div class="wrap">
-    <span class="tag">On every pull request</span>
-    <h2>Turn the journeys you care about into merge checks.</h2>
-    <p class="lead">
-      A journey you kept in the Studio is a file your coding agent can commit — <code>.tapp/flows/</code>
-      — and tapp runs every committed journey on the real app for every PR. Each PR gets one answer,
-      with evidence: <strong>did this change break something that used to work?</strong>
-    </p>
-    <div class="gate-panel">
-      <ul>
-        <li>Builds and launches your iOS, Android, or web app</li>
-        <li>Replays the journeys you've marked as important</li>
-        <li>Blocks the merge on crashes, failed journeys, and new serious findings</li>
-        <li>Attaches screenshots and a replay so you can see exactly what happened</li>
-        <li>Or let your coding agent ask, with a token you create: <code>tapp report --journeys</code></li>
-      </ul>
-      <div class="mini-comment">
-        <div class="title">🟢 PASS</div>
-        <div class="row"><span>Screens explored</span><span>4</span></div>
-        <div class="row"><span>Findings</span><span>0</span></div>
-        <div class="row"><span>Contracts</span><span>3 / 3</span></div>
-        <div class="row"><span>Gate</span><span>PASS</span></div>
-      </div>
-    </div>
-    <div class="cta-row" style="margin-top:1.8rem">
-      <a class="btn primary" href="https://github.com/aarwitz/tapp#npm-cli-quickstart">Run the npm package</a>
-      <a class="btn ghost" href="https://github.com/aarwitz/tapp/blob/main/README.md#ci-gate">Read the docs</a>
-    </div>
-  </div>
-</section>
-
-
-<footer>
-  <div class="wrap">
+  <footer>
     <span>MIT licensed. <a href="https://github.com/aarwitz/tapp">GitHub</a> · <a href="https://github.com/aarwitz/tapp/issues/new/choose">Feedback</a> · <a href="https://github.com/aarwitz/tapp/security/policy">Security</a> · <a href="/privacy.html">Privacy</a> · <a href="/terms.html">Terms</a></span>
     <span><a href="mailto:hello@runtapp.com">hello@runtapp.com</a> · <a href="https://www.npmjs.com/package/@aarwitz/tapp">npm</a> · <a href="https://marketplace.visualstudio.com/items?itemName=lidi-solutions.tapp">VS Code</a> · <a href="https://github.com/aarwitz/tapp/releases/latest">Latest release</a></span>
-  </div>
-</footer>
+  </footer>
+
+</div>
 
 <script>
-  // Respect reduced-motion: stop the embedded loops and surface controls instead.
+  // Respect reduced-motion: stop the embedded loop and surface controls instead.
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     for (const film of document.querySelectorAll("video.embedded-film")) {
       film.removeAttribute("autoplay");
@@ -508,9 +348,9 @@
     }
   }
 
-  // runtapp.com is the landing page; app.runtapp.com runs the Studio. The hero prompt only
-  // collects a target and hands it over — classification, refusals and execution all live in the
-  // product, so this page has no product logic of its own to drift.
+  // runtapp.com is the landing page; app.runtapp.com runs the Studio. The box only collects a
+  // target and hands it over — classification, refusals and execution all live in the product,
+  // so this page has no product logic of its own to drift.
   const STUDIO = "https://app.runtapp.com/";
   // Websites only: the box on the front door audits a public site in the cloud. Repositories,
   // builds and anything private run on the person's own machine (ADR-0011), and the command for

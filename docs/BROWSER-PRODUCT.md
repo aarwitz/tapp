@@ -191,9 +191,14 @@ own address, the same UI. For a visitor the cloud card says *coming soon* and ta
 (`POST /api/cloud/interest` → `TAPP_HOME/cloud-interest.jsonl`, an address and a date, nothing
 else); an existing account signs in from that card.
 
-**Setting this machine up (ADR-0012's journey).** On a local Studio the first screen carries a
-setup card above the prompt — *This machine* — with four steps, from one answer
-(`GET /api/setup`): the **runtime** (tapp and Node versions, python3 and PyYAML for Flow replay,
+**Setting this machine up (ADR-0012's journey, ADR-0015).** On a local Studio the first screen
+carries a setup card above the prompt — *This machine* — with four steps, from one answer
+(`GET /api/setup`). Each thing that is missing is a **button, not a sentence**: *Set this machine
+up* runs every step that needs nobody's permission (Chromium, the coding agents, Google's adb —
+all into `TAPP_HOME/tools`, no administrator, no PATH edit), and the Apple-gated ones (Xcode's
+App Store page, `xcode-select --install`, the Accessibility pane) open the right thing and wait.
+The run narrates into the chat like any other (`POST /api/operations/setup {step}`, `step:"all"`
+for the lot; 404 on a hosted Studio). The card's steps: the **runtime** (tapp and Node versions, python3 and PyYAML for Flow replay,
 disk); **your agent** (every engine found, how it is signed in, Use to choose which drives the
 chat — Claude Code or Codex, each with its own threads; the owner's switch *Let the agent use this machine*, on by default — Claude Code with its own tools under `--permission-mode auto`, Codex in `workspace-write` with on-request approvals — and off, today's read-and-drive-only run (`POST /api/engines {hands}`, `TAPP_HOME/agent/hands.json`, ADR-0012 §3a); a *Sign in with ChatGPT* button for Codex
 that runs `codex login --device-auth` and shows the link and one-time code until Codex reports a

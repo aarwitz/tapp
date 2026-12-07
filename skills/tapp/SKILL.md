@@ -19,6 +19,8 @@ screen or journey works from source inspection alone.
 | Drive a specific journey | `tapp_session` start → act → end |
 | Find bugs autonomously (owned app/environment; it clicks) | `explore` / `tapp_explore` |
 | Check production or a site you do not own (never clicks) | `explore --read-only` / `tapp_explore {readOnly:true}` |
+| Read what a web page SAYS (JavaScript-rendered pages included) | `tapp look <url> --text` — `--tree` lists what you can ACT ON and carries no prose |
+| Drive a page step by step, keeping its state | `tapp session start <url>` → `tap`/`type --into`/`wait`/`tree` → `end` (`tapp_session` over MCP) |
 | Preserve a journey | `tapp_session {action:"save_flow"}`; replay it with `run` / `tapp_run` |
 | Decide whether a merge passes policy | `ci`; exploration never decides this |
 

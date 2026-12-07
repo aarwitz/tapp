@@ -9,6 +9,7 @@
 import fs from "fs";
 import path from "path";
 import { buildQaReport, observationBadge, observationSummary } from "./report.js";
+import { splitObservations } from "./page-observations.js";
 
 const SEV_COLOR = { critical: "#cf222e", high: "#bc4c00", medium: "#9a6700", low: "#57606a" };
 
@@ -76,10 +77,7 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
   const shots = collectShots(captureDir);
   const video = ["exploration.webm", "exploration.mov"].find((f) => fs.existsSync(path.join(captureDir, f)));
 
-  const findingsHtml = r.findings.length
-    ? r.findings
-        .map(
-          (f) => `<li>
+  const renderFinding = (f) => `<li>
   <span class="sev" style="background:${SEV_COLOR[f.severity] || "#57606a"}">${esc(f.severity)}</span>
   ${esc(f.title)}${f.screen ? ` <span class="dim">— on ${esc(f.screen)}</span>` : ""}${f.url ? ` <span class="dim">— ${esc(f.url)}</span>` : ""}
   ${f.crashReport ? `<div class="dim">crash report: ${esc(f.crashReport)}</div>` : ""}
@@ -89,10 +87,12 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
   ${f.evidence && fs.existsSync(path.join(captureDir, f.evidence))
       ? `<a class="evidence" href="${esc(f.evidence)}"><img loading="lazy" src="${esc(f.evidence)}" alt="The specific control named above, scrolled into view"></a>`
       : ""}
-</li>`
-        )
-        .join("\n")
-    : "<li>None found ✨</li>";
+</li>`;
+  // The same split the CLI prints: a contrast ratio and an unfinished sentence are not peers,
+  // and a list sorted only by severity buries the second under thirty of the first.
+  const { notable: actionable, lint } = splitObservations(r.findings);
+  const findingsHtml = actionable.length ? actionable.map(renderFinding).join("\n") : "<li>None found ✨</li>";
+  const lintHtml = lint.map(renderFinding).join("\n");
 
   const shotsHtml = shots
     .map(
@@ -155,6 +155,11 @@ ${scopeHtml}
 <ul class="findings">
 ${findingsHtml}
 </ul>
+${lint.length ? `<h2>Presentation details <span class="dim">· ${lint.length} occurrence(s)</span></h2>
+<div class="meta">Contrast ratios, tap-target sizes and text sizes, every occurrence on every page audited — the summary counts each distinct one once. Each is a measurement against a threshold, not a judgement about this page.</div>
+<ul class="findings">
+${lintHtml}
+</ul>` : ""}
 ${Array.isArray(r.trace) && r.trace.length ? `<h2>Action trace — what was done, in order</h2>
 <table class="trace"><thead><tr><th>t</th><th>action</th><th>target</th><th>screen</th></tr></thead><tbody>
 ${r.trace.map((a) => `<tr><td>${typeof a.t === "number" ? (a.t / 1000).toFixed(1) + "s" : "—"}</td><td>${esc(a.type || "")}</td><td>${esc(a.target || "")}</td><td>${esc(a.screen || "")}</td></tr>`).join("\n")}

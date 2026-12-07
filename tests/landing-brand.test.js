@@ -18,14 +18,11 @@ test("landing page establishes runtapp.com and @aarwitz/tapp as canonical", () =
   assert.match(index, /https:\/\/www\.npmjs\.com\/package\/@aarwitz\/tapp/);
   assert.match(index, /"@type": "SoftwareApplication"/);
   assert.match(index, /"operatingSystem": "macOS, Windows, Linux"/);
-  assert.match(index, /iOS simulator/);
-  assert.match(index, /Android emulator or device/);
   // Windows desktop is not a target (owner decision, 2026-11-25): no card, no claim.
   assert.doesNotMatch(index, /Windows desktop|WinForms|WinUI/);
   assert.doesNotMatch(index, /\(beta\)|not currently supported/i);
   assert.match(index, /npx -y skills add aarwitz\/tapp --skill tapp/);
-  assert.match(index, /npx -y @aarwitz\/tapp@latest init \. --explore/);
-  assert.match(index, /Point tapp at anything\./);
+  assert.match(index, /Point tapp at your app\./);
   // The audit's own lens on our own page (ADR-0014): an assistant sent to reach us needs something
   // to press. The first run of the lens on runtapp.com found nothing; this is the fix.
   assert.match(index, /<a href="mailto:hello@runtapp\.com">hello@runtapp\.com<\/a>/);
@@ -33,21 +30,27 @@ test("landing page establishes runtapp.com and @aarwitz/tapp as canonical", () =
   // own machine with the same Studio, and macOS desktop is listed because it is driven.
   assert.match(index, /npx -y @aarwitz\/tapp@latest app\b/);
   assert.match(index, /runs on your own machine/);
-  assert.match(index, /macOS desktop/);
   assert.match(index, /A public website runs in the cloud/);
-  assert.match(index, /Real evidence/);
-  assert.match(index, /The Studio on a real run: ask, go inside, keep, replay/);
-  assert.match(index, /assets\/tapp-film\.mp4/);
+  // Every platform tapp drives is named. The page no longer carries a card each, but a platform
+  // that is driven must never be missing from the front door, and one that is not must not appear.
+  for (const platform of ["Web", "iOS", "Android", "macOS"]) assert.match(index, new RegExp(platform));
   assert.match(index, /prefers-reduced-motion/);
   assert.match(index, /assets\/tapp-studio-film\.mp4/);
   assert.match(index, /assets\/tapp-studio-film-poster\.jpg/);
-  assert.match(index, /assets\/tapp-film-poster\.jpg/);
-  assert.match(index, /evidence\/webdemo\/report\.html/);
-  // The pilot intake was retired on 2026-10-22 (owner decision: "there is no founding pilot");
-  // the landing now leads with what the Studio does behind a sign-in, shown with real frames.
+  // The pilot intake was retired on 2026-10-22 (owner decision: "there is no founding pilot").
   assert.doesNotMatch(index, /founding-pilot\.yml|Founding tapp Teams/);
-  assert.match(index, /A run becomes a journey you own/);
-  for (const frame of ["studio-ask.jpg", "studio-keep.jpg", "studio-journeys.jpg"]) assert.match(index, new RegExp(`assets/${frame.replace(".", "\\.")}`));
+  // The front door is one screen (owner decision, 2026-12-07: "extremely simple and beautiful
+  // and intuitive"). The seven sections it used to carry — the journey walkthrough and its three
+  // frames, the platform cards, the toolkit, the gate, the pull-request section, the sample
+  // evidence report — moved to the docs and the README, which is why their copy is no longer
+  // asserted here. What survives above is every decision that still has to hold on one screen.
+  const bodyCopy = index
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .split(/\s+/)
+    .filter(Boolean).length;
+  assert.ok(bodyCopy < 150, `the front door stays readable at a glance (${bodyCopy} words of copy)`);
   assert.match(index, /og:image" content="https:\/\/runtapp\.com\/assets\/tapp-social\.png/);
   assert.doesNotMatch(index, /href="#"/);
   assert.doesNotMatch(index, /onclick=/);

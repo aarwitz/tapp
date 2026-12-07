@@ -18,7 +18,7 @@ import {
   auditFindingsFromControls, slug, detectBlockingOverlay, chooseOverlayDismissal,
 } from "./web-explorer.js";
 import { buildQaReport } from "./report.js";
-import { collectPageObservations, observationFindings, OBSERVATION_SCOPE } from "./page-observations.js";
+import { collectPageObservations, observationFindings, splitObservations, OBSERVATION_SCOPE } from "./page-observations.js";
 import { writeHtmlReport } from "./html-report.js";
 import { buildUiMapFromMarkers, writeUiMap } from "./ui-map.js";
 import { writeCaptureProvenance } from "./capture-provenance.js";
@@ -536,6 +536,7 @@ export async function auditWebSite({
     const botChecks = results.filter((r) => r.botCheck).length;
     const coveredPages = results.filter((r) => r.blockedByOverlay).length;
     const issues = dedupeSiteIssues(findings);
+    const observationSplit = splitObservations(observations);
     const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
     for (const f of findings) if (f.severity in bySeverity) bySeverity[f.severity] += 1;
     const wiringUnverifiable = results.map((r) => r.wiringUnverifiable).filter(Boolean);
@@ -561,6 +562,11 @@ export async function auditWebSite({
       // issue count stays a count of things that are broken.
       observations,
       observationCount: observations.length,
+      // The same list split by whether a person decided it wrongly or a threshold measured it:
+      // unfinished copy and a clipped sentence are worth a summary line, thirty contrast
+      // ratios are worth a number. Both keep their full detail in `observations`.
+      notableObservationCount: observationSplit.notable.length,
+      presentationLintCount: observationSplit.lint.length,
       lookedForAlso: OBSERVATION_SCOPE,
       // The third kind: what an assistant acting for a customer meets. Never a defect, never
       // merged with the two counts above.

@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.35.16
+
+**runtapp.com is one screen.** It was nearly a thousand words down seven stacked sections; it is
+now the line, the box, the command, the film and where it runs — about sixty-five words, with
+nothing to scroll on a laptop or a phone. Every decision the old page carried still holds (where
+each thing runs, the contact address, the agent-skill install line, dark mode, reduced motion);
+the detail moved to the README and the docs, which already had it. The film is now a recording of
+the Studio itself.
+
+**An audit leads with what you would act on.** A website audit now reads up to ten pages of a site
+by default, not just its homepage, and says when it found pages it did not get to. Contrast
+ratios, tap-target sizes and text sizes are counted apart from everything else, so three findings
+worth fixing — "Coming soon" left on a live page, a sentence cut in half on a phone — are no
+longer buried under thirty lines of "this label is 3.8:1". The full detail stays in the report.
+
+**`tapp session` — the tap → inspect loop from a terminal.** The one thing the MCP server could
+do that the CLI could not. The browser opens once on `tapp session start <url>` and stays up, so
+an opened modal, a signed-in state and the app's own route survive between commands — then
+`tapp session tap "Checkout"`, `type "3" --into qty`, `wait`, `back`, `tree`, and `end` when you
+are done. What a step does to the page is now one implementation shared with `tapp_session`, so
+the two surfaces cannot drift apart again, and a test fails if either grows a capability the
+other lacks. Web today; iOS and Android sessions remain `tapp_session` over MCP.
+
+**A page that loads as you scroll is read whole: `--scroll`.** It showed only its first screen —
+six controls on a page with eighty. `--scroll` drives the page's own scrolling container (the
+window never moves on most apps) until it stops growing, and says plainly when it stopped before
+the page did, so a bounded read is never reported as the whole thing. Works with `--tree` and
+`--text`, and as `scroll:true` on `tapp_look`.
+
+**`tapp_look` can look at a web page.** Over MCP it took a bundle id or a capture and no URL at
+all, so an agent on Cursor or Copilot could not do what the CLI could. It now answers the same
+three ways: the picture, `tree:true` for what you can act on, `text:true` for what it says.
+
+**What a page says is its own question: `tapp look <url> --text`.** `--tree` lists what you can
+act on — links, buttons, fields — and carries none of the page's prose, which is right for flows
+and the UI map but left an agent unable to read or check a word of a page. The words are now
+their own question, read from the rendered page so a JavaScript-drawn page works where `curl`
+sees nothing; `--json` adds the headings with their levels. `--tree` is unchanged.
+
+**A first web run no longer breaks on somebody else's Playwright.** Playwright pins a browser
+build to its own version, so a Playwright installed another way — globally, or Python's —
+downloads a build tapp's bundled one will not accept, and Playwright's own advice installs the
+wrong one again. tapp now says what actually fixes it, naming the build it wants, and
+**`tapp doctor --fix`** installs it — along with anything else this machine is missing that tapp
+can install itself. The README no longer tells you to install a global Playwright.
+
+**tapp sets the machine up itself.** What the setup card used to *tell* you to run, it now does:
+one **Set this machine up** button installs Chromium, the coding agent and Google's Android
+tools (adb — no Java, no Android Studio), and each missing thing has its own button beside it.
+Everything lands in tapp's own folder under your account — no administrator, no PATH to edit, and
+deleting that one folder undoes all of it — and what tapp installed is what tapp uses, even on a
+machine with nothing on its PATH. The only things you are ever asked for are the ones somebody
+else's rules demand: pressing Get on Xcode, Apple's command-line-tools dialog, the Accessibility
+switch, and signing in to your own Claude or ChatGPT plan. tapp opens each at the right page and
+waits. Works the same on Windows and on a Mac — a Windows machine gets the web and Android steps
+and is not shown the Apple ones. A hosted Studio installs nothing, on anyone's machine.
+
 ## 0.35.15
 
 **Codex drives the chat.** Signed in with ChatGPT, Codex now drives tapp from the Studio chat

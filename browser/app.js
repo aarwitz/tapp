@@ -739,6 +739,24 @@ function renderSetup() {
   const agentWord = !engine ? "no agent signed in" : engine.usable ? `${engine.label}${engine.billing === "plan" ? ` on your ${engine.account?.plan ? engine.account.plan[0].toUpperCase() + engine.account.plan.slice(1) : engine.plan} plan` : engine.billing === "api-key" ? " on an API key" : ""}` : `${engine.label} not signed in`;
   $("#setup-sub").textContent = `${agentWord} · ${readyTargets.length ? `${readyTargets.join(", ")} ready` : "no target ready yet"} · ${setup.link ? `reports to ${setup.link.email || setup.link.origin}` : "not linked to an account"}`;
 
+  // What tapp can put on this machine itself, and what only the person can finish (ADR-0015).
+  // Each step's button sits where that thing is already described, and one button at the top
+  // does every step that needs nobody's permission.
+  const plan = setup.plan || [];
+  const planById = Object.fromEntries(plan.map((step) => [step.id, step]));
+  const automatic = plan.filter((step) => step.automatic && step.state === "ready");
+  const installAll = $("#setup-install-all");
+  if (installAll) {
+    installAll.classList.toggle("hidden", !automatic.length || !!state.activeJob);
+    installAll.textContent = automatic.length > 1 ? `Set this machine up — ${automatic.length} things` : automatic.length ? `Install ${automatic[0].label}` : "Set this machine up";
+    installAll.title = automatic.length ? `${automatic.map((step) => step.label).join(", ")} — installed under your account in this machine's tapp folder. Nothing else is touched.` : "";
+  }
+  const installButton = (id) => {
+    const step = planById[id];
+    if (!step || step.state === "done") return "";
+    const label = step.automatic ? `Install ${step.label}` : `Open ${step.label}`;
+    return ` <button class="quiet" type="button" data-setup-install="${esc(id)}" title="${esc(step.why)}">${esc(label)}</button>`;
+  };
   const mark = (ok, warn = false) => ok ? "✓" : warn ? "⚠️" : "○";
   const pill = (e) => e.state === "ok" ? `<span class="journey-status passing">signed in</span>` : e.state === "warning" ? `<span class="journey-status warning">${esc(e.billing === "api-key" ? "API key" : "not signed in")}</span>` : `<span class="journey-status never">not installed</span>`;
   const r = setup.runtime || {};
@@ -747,7 +765,7 @@ function renderSetup() {
 
   const claude = (setup.engines || []).find((e) => e.id === "claude");
   const codex = (setup.engines || []).find((e) => e.id === "codex");
-  const engineRows = (setup.engines || []).map((e) => `<li class="engine-line"><span>${pill(e)}</span><span><strong>${esc(e.label)}</strong>${e.id === setup.selected && e.usable ? ' <small class="journey-status passing" style="display:inline">drives the chat</small>' : ""}<small>${esc(e.detail)}${e.fix ? ` ${esc(e.fix)}` : ""}${e.usable && !e.drives ? " Driving the chat from here comes next." : ""}</small>${e.usable && e.drives && e.id !== setup.selected ? `<button class="quiet" type="button" data-engine-select="${esc(e.id)}" style="margin-top:4px">Use</button>` : ""}</span></li>`).join("");
+  const engineRows = (setup.engines || []).map((e) => `<li class="engine-line"><span>${pill(e)}</span><span><strong>${esc(e.label)}</strong>${e.id === setup.selected && e.usable ? ' <small class="journey-status passing" style="display:inline">drives the chat</small>' : ""}<small>${esc(e.detail)}${e.fix ? ` ${esc(e.fix)}` : ""}${e.usable && !e.drives ? " Driving the chat from here comes next." : ""}</small>${e.usable && e.drives && e.id !== setup.selected ? `<button class="quiet" type="button" data-engine-select="${esc(e.id)}" style="margin-top:4px">Use</button>` : ""}${e.state === "missing" ? installButton(e.id) : ""}</span></li>`).join("");
   const codexSignIn = codex && codex.state !== "missing" && codex.billing !== "plan"
     ? (setup.deviceAuth
       ? `<div class="button-row"><span>1. Open <a href="${esc(setup.deviceAuth.url)}" target="_blank" rel="noreferrer">${esc(setup.deviceAuth.url)}</a> &nbsp; 2. Enter <code>${esc(setup.deviceAuth.code)}</code> — waiting for you to finish…</span><button class="quiet" type="button" data-codex-cancel>Cancel</button></div>`
@@ -775,7 +793,7 @@ function renderSetup() {
   const agent = `<li class="setup-step"><i>${mark(agentOk, !!claude && claude.state !== "missing")}</i><div><h3>Your agent</h3><p>tapp signs you in to nothing and holds no token: it drives the coding agent you already signed in to — Claude Code or Codex — in the background on this computer, on your own plan.</p><ul>${engineRows}</ul>${handsRow}${codexSignIn}${apiKey}${own}</div></li>`;
 
 
-  const targets = `<li class="setup-step"><i>${mark(readyTargets.length > 1, readyTargets.length === 1)}</i><div><h3>What you'll test</h3><p>What this machine has for each kind of app, and the one thing to install when something is missing.</p><ul>${(setup.targets || []).map((t) => `<li><span>${mark(t.ready)}</span><span><strong>${esc(t.label)}</strong>${t.items.map((i) => `<small>${i.ok ? "✓" : "○"} ${esc(i.text)}${i.fix ? ` — ${esc(i.fix)}` : ""}</small>`).join("")}</span></li>`).join("")}</ul></div></li>`;
+  const targets = `<li class="setup-step"><i>${mark(readyTargets.length > 1, readyTargets.length === 1)}</i><div><h3>What you'll test</h3><p>What this machine has for each kind of app, and the one thing to install when something is missing.</p><ul>${(setup.targets || []).map((t) => `<li><span>${mark(t.ready)}</span><span><strong>${esc(t.label)}</strong>${t.items.map((i) => `<small>${i.ok ? "✓" : "○"} ${esc(i.text)}${i.fix ? ` — ${esc(i.fix)}` : ""}</small>`).join("")}${plan.filter((step) => step.target === t.id && step.state !== "done").map((step) => installButton(step.id)).join("")}</span></li>`).join("")}</ul></div></li>`;
 
   const account = `<li class="setup-step"><i>${mark(!!setup.link)}</i><div><h3>Your account <small>optional</small></h3><p>${setup.link ? `Journeys run here report to <strong>${esc(setup.link.email || setup.link.origin)}</strong>. <button class="quiet" type="button" data-unlink-studio>Disconnect</button>` : "Link this machine to your account on app.runtapp.com and journeys run here show up there with how they went. Nothing else leaves this machine."}</p>${setup.link ? "" : linkFormMarkup()}</div></li>`;
   steps.innerHTML = runtime + agent + targets + account;
@@ -792,6 +810,18 @@ function watchChatGPTSignIn() {
       if (chatgpt?.signedIn) toast("Signed in with ChatGPT — tapp's own checks run on your plan.");
     }
   }, 3000);
+}
+
+async function installSetup(step) {
+  showProduct();
+  const result = await runOperation("setup", { step }, { input: step === "all" ? "Set this machine up" : step });
+  await refreshSetup();
+  const waiting = (result?.steps || []).filter((item) => item.waiting);
+  const failed = (result?.steps || []).filter((item) => item.error);
+  if (result?.nothingToDo) toast("This machine already has everything tapp can install.");
+  else if (failed.length) toast(failed[0].error, true);
+  else if (waiting.length) toast(waiting[0].waiting);
+  else toast("Installed. This machine is ready.");
 }
 
 async function refreshSetup() {
@@ -1837,6 +1867,13 @@ document.addEventListener("click", (event) => {
     api("/api/studio-link", { method:"DELETE" }).then(async () => { toast("Disconnected."); await refreshSession(); }).catch((error) => toast(error.message, true));
   }
   if (event.target.closest("#setup-refresh")) refreshSetup().then(() => toast("Checked again.")).catch((error) => toast(error.message, true));
+  // Setting this machine up by doing it (ADR-0015): one step, or everything that needs nobody's
+  // permission. The run shows in the chat like any other, and the card re-reads the machine after.
+  const installButton = event.target.closest("[data-setup-install]") || event.target.closest("#setup-install-all");
+  if (installButton) {
+    const step = installButton.dataset.setupInstall || "all";
+    installSetup(step).catch((error) => toast(error.message, true));
+  }
   if (event.target.closest("#setup-toggle")) {
     state.setupCollapsed = !$("#setup-card").classList.contains("collapsed");
     try { localStorage.setItem("tapp.setupCollapsed", state.setupCollapsed ? "1" : "0"); } catch { /* fine */ }
