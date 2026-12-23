@@ -216,6 +216,7 @@ test("agent-facing trees omit empty native hierarchy containers but retain actio
 test("native recording failures become concise actionable evidence warnings", () => {
   assert.match(engine.recordingUnavailableReason("Host recording is already in progress — Resource busy"), /recorder is busy/);
   assert.match(engine.recordingUnavailableReason("WARNING: Could not start simulator video recording"), /could not start/);
+  assert.match(engine.recordingUnavailableReason("WARNING: No video on a real iPhone (simulator-only recorder); screenshots are kept."), /real iPhone is not recorded/);
   assert.match(engine.recordingUnavailableReason(""), /did not produce/);
 });
 
@@ -424,19 +425,18 @@ test("quick-capture writes NO default credentials — the credential lock depend
   assert.equal(passwordLines.length, 2, "both config writers pass the password through empty-default");
 });
 
-test("a verbose/full screen readout lists every control, not the first eight", () => {
-  const elements = Array.from({ length: 12 }, (_, i) => ({
+test("a verbose/full screen readout lists every control, not just the default cap", () => {
+  const elements = Array.from({ length: 28 }, (_, i) => ({
     type: "Button", role: "button", label: `Tab ${i + 1}`, isEnabled: true,
     frame: { x: 0, y: i * 30, width: 80, height: 28 },
   }));
-  // Field issue #9: the Controls line capped at 8, so the fifth tab's label was invisible and
-  // tapping by coordinate was the only way to reach it.
+  // Field issue #9: the Controls line is capped by default (24), while full:true lists every control.
   const capped = engine.formatScreen("Home", elements);
   assert.match(capped, /… and 4 more/);
-  assert.doesNotMatch(capped, /Tab 12/);
+  assert.doesNotMatch(capped, /Tab 28/);
 
   const full = engine.formatScreen("Home", elements, { full: true });
-  assert.match(full, /Tab 12/);
+  assert.match(full, /Tab 28/);
   assert.doesNotMatch(full, /… and \d+ more/);
 });
 

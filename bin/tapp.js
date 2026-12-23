@@ -454,7 +454,7 @@ async function resolveTargetOrExit(engine, input, { inspect = false } = {}) {
 function safeCommandUsage(verb) {
   const usage = {
     workflows: "tapp plan workflows [repo] [--save FILE --confirm] [--workflow ID] [--json]",
-    explore: "tapp explore [target] [--platform ios|android|web] [--actions N] [--timeout SEC] [--email VALUE] [--password VALUE] [--baseline FILE] [--json FILE]\n  Web: --interactive stops at a sign-in and asks on this terminal (--remember keeps it, encrypted, for next time); --actor NAME starts from that actor's saved session\n  --read-only <url>...: never clicks (dead controls, broken links/assets, failed requests, JS exceptions, mixed content, overflow) [--pages N] [--urls FILE] [--json [FILE]]\n  --goal \"SCREEN OR CONTROL\": source-locate a screen/control and take the shortest observed route [--project-dir REPO] [--target NAME|PATH] [--map FILE] [--out FILE]\n  Web: [--watch] opens Tapp's controlled browser and shows its actions; [--device \"iPhone 13\"] [--viewport 390x844] render at a device profile or explicit size\n  iOS: [--device \"iPhone 16\"|UDID] chooses the simulator (required when more than one is booted; TAPP_UDID is the default)\n  iOS launch configuration: [--launch-arg VALUE ...] [--launch-env '{\"KEY\":\"VALUE\"}']\n  Android: [--app-id ID] [--apk FILE] [--serial ID] [--keep-data]",
+    explore: "tapp explore [target] [--platform ios|android|web] [--actions N] [--timeout SEC] [--email VALUE] [--password VALUE] [--baseline FILE] [--json FILE]\n  Web: --interactive stops at a sign-in and asks on this terminal (--remember keeps it, encrypted, for next time); --actor NAME starts from that actor's saved session\n  --read-only <url>...: never clicks (dead controls, broken links/assets, failed requests, JS exceptions, mixed content, overflow) [--pages N] [--urls FILE] [--json [FILE]]\n  --goal \"SCREEN OR CONTROL\": source-locate a screen/control and take the shortest observed route [--project-dir REPO] [--target NAME|PATH] [--map FILE] [--out FILE]\n  Web: [--watch] opens Tapp's controlled browser and shows its actions; [--device \"iPhone 13\"] [--viewport 390x844] render at a device profile or explicit size\n  iOS: [--device \"iPhone 16\"|UDID] chooses the simulator (required when more than one is booted; TAPP_UDID is the default); --device phone (or the phone's name or UDID) runs on a real iPhone plugged into this Mac — `tapp doctor` lists its setup steps\n  iOS launch configuration: [--launch-arg VALUE ...] [--launch-env '{\"KEY\":\"VALUE\"}']\n  Android: [--app-id ID] [--apk FILE] [--serial ID] [--keep-data]",
     focus: "tapp explore --goal \"SCREEN OR CONTROL\" [target] [--platform ios|android|web] [--project-dir REPO] [--target NAME|PATH] [--map FILE] [--out FILE]",
     init: "tapp init [repo] [--explore] [--refresh] [--platform PLATFORM] [--target NAME] [--url URL] [--watch] [--dry-run]",
     open: "tapp look [target] [--platform ios|android|web] [--out FILE] [--tap TEXT] [--wait-for TEXT]\n  --tree: accessibility tree of the current screen — what you can ACT ON (--json for every element)\n  --text: what a web page SAYS — its visible text, and its headings with --json\n  --scroll: scroll a page that loads as you scroll until it stops growing, before reading it\n  <capture>|latest: the screens of a finished run — [--at N|\"screen\"] one frame, [--frames] contact sheets for scanning, [--json] the index\n  --sim: screenshot the booted simulator only (never builds or installs)\n  iOS: [--device \"iPhone 16\"|UDID] chooses the simulator (required when more than one is booted)\n  Web: [--device \"iPhone 13\"] [--viewport 390x844] [--full-page]",
@@ -477,8 +477,8 @@ function safeCommandUsage(verb) {
     report: "tapp report [captureId|latest]\n  --journeys: list the journeys you own and how each one's last check went (exit 1 if any is failing)\n    Add --studio https://app.runtapp.com (or $TAPP_STUDIO) with a token from the Studio's “Your coding agent” card ($TAPP_TOKEN) to ask your hosted Studio.",
     feedback: "tapp feedback \"short title\" [--body TEXT|--body-file FILE] [--type bug|idea|question] [--capture ID|latest|none] [--as human] [--submit] [--json]\n  Drafts a public GitHub issue on aarwitz/tapp about tapp itself; --submit files it with the authenticated gh CLI.\n  Exit codes: 0 drafted or filed · 1 gh submission failed · 2 usage error",
     audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  Also says, apart from defects, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see).\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages); default 10, pass --pages 1 for the start page alone. Writes a capture with screenshots, evidence and report.html.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
-    session: "tapp session <start URL|tap TEXT|type TEXT --into FIELD|wait TEXT|back|swipe up|down|left|right|login|tree|screenshot|end> [--json]\n  The tap → inspect loop: the browser opens once on `start` and stays up, so the signed-in state, an open modal and the app's own route survive between commands.\n  `start [--headed]` opens it · one action per command · `end` closes it. Web today; iOS and Android sessions are `tapp_session` over MCP.\n  Exit codes: 0 the step did what it said · 1 it did not (not found, timed out)",
-    doctor: "tapp doctor [--json] [--fix] [--install]\n  --fix installs what this machine is missing and tapp can install itself — the browser build the web needs, a coding agent, Android tools (adb) — into tapp's own folder, with no administrator and no PATH changes. Apple's own steps (Xcode, Accessibility) are named, not performed.\n  --install prebuilds the iOS exploration harness (~2 min; otherwise it builds on first use)\n  Exit codes: 0 environment healthy · 1 blocked (fix ❌ items)",
+    session: "tapp session <start URL|tap TEXT|type TEXT --into FIELD|select OPTION --in FIELD|press KEY [--on CONTROL]|open_url PATH|wait TEXT|back|swipe up|down|left|right|login|tree|screenshot|end> [--json]\n  The tap → inspect loop: the browser opens once on `start` and stays up, so the signed-in state, an open modal and the app's own route survive between commands.\n  Under the page: `text [WORDS]` the page's words · `source [REGEX] [--file F --from N --lines N]` the site's JavaScript · `network [TEXT] [--all]` · `request PATH [--method POST --body JSON]` (same site, session cookies) · `evaluate EXPR`.\n  `start [--headed]` opens it · one action per command · `end` closes it. Web today; iOS and Android sessions are `tapp_session` over MCP.\n  Exit codes: 0 the step did what it said · 1 it did not (not found, timed out)",
+    doctor: "tapp doctor [--json] [--fix] [--install] [--ios-team TEAMID]\n  --fix installs what this machine is missing and tapp can install itself — the browser build the web needs, a coding agent, Android tools (adb) — into tapp's own folder, with no administrator and no PATH changes. Run it in a project and it also signs in to the services that project runs on (Railway, Firebase, Vercel), with each one's own login. Apple's own steps (Xcode, Accessibility) are named, not performed.\n  --install prebuilds the iOS exploration harness (~2 min; otherwise it builds on first use)\n  Real iPhone: doctor checks each step (Xcode signed in, the phone trusted and in Developer Mode, tapp's runner signed and started) and names the next one; --fix does the step tapp can do (sign and start its runner); --ios-team TEAMID chooses the signing team when this Mac has more than one\n  Exit codes: 0 environment healthy · 1 blocked (fix ❌ items)",
     install: "tapp doctor --install",
     mcp: "tapp mcp",
   };
@@ -608,6 +608,14 @@ if (typedCommand === "run" && (typedRest.includes("--studio") || process.env.TAP
     console.error(`❌ ${error.message}`);
     process.exit(2);
   }
+}
+
+// `--device phone` (or a phone's name or UDID) has to reach every iOS step of this one command —
+// building the app, installing it, running it — and several of those never see the flags. The
+// engine reads TAPP_DEVICE wherever it chooses between a simulator and a real iPhone.
+{
+  const at = rest.indexOf("--device");
+  if (at >= 0 && typeof rest[at + 1] === "string" && !rest[at + 1].startsWith("--") && !process.env.TAPP_DEVICE) process.env.TAPP_DEVICE = rest[at + 1];
 }
 
 switch (command) {
@@ -1159,6 +1167,7 @@ switch (command) {
           device: typeof flags.device === "string" ? flags.device : "",
           surface: "cli",
           onProgress,
+          onStatus: (text) => console.error(`⏳ ${text}`),
         });
     finishProgress();
     if (r.error) {
@@ -1279,7 +1288,10 @@ switch (command) {
     }
     const show = (result) => {
       if (flags.json) { console.log(JSON.stringify(result, null, 2)); return; }
+      if (typeof result.data === "string") { console.log(result.data); if (result.detail) console.error(`   ${result.detail}`); return; }
       if (result.screenTitle || result.elements) console.log(engine.formatScreen(result.screenTitle, result.elements || result.controls || []));
+      if (result.botProtection) console.log(`🛡️  ${result.botProtection.message}`);
+      if (result.conversation) console.log(`💬 Chat${result.replyWait ? ` (reply after ${(result.replyWait.waitedMs / 1000).toFixed(1)} s${result.replyWait.timedOut ? ", still writing when tapp stopped waiting" : ""})` : ""}:\n${result.conversation.text.split("\n").map((line) => `   ${line}`).join("\n")}`);
       if (result.detail) console.error(`   ${result.detail}`);
     };
     try {
@@ -1298,8 +1310,28 @@ switch (command) {
       if (action === "tap" || action === "wait") { cmd.id = value; cmd.text = value; }
       if (action === "type") { cmd.text = value; cmd.id = typeof flags.into === "string" ? flags.into : ""; }
       if (action === "swipe") cmd.direction = value || "up";
+      if (action === "select") { cmd.text = value; cmd.id = typeof flags.in === "string" ? flags.in : ""; }
+      if (action === "press") { cmd.key = value || "Enter"; if (typeof flags.on === "string") cmd.id = flags.on; if (flags.times) cmd.times = Number(flags.times); }
+      if (action === "open_url") cmd.url = value;
+      if (action === "source") { cmd.query = value; if (typeof flags.file === "string") cmd.file = flags.file; if (flags.from) cmd.from = Number(flags.from); if (flags.lines) cmd.lines = Number(flags.lines); }
+      if (action === "text") cmd.query = value;
+      if (action === "network") { cmd.query = value; cmd.all = flags.all === true; }
+      if (action === "request") { cmd.url = value; cmd.method = typeof flags.method === "string" ? flags.method : "GET"; if (typeof flags.body === "string") { try { cmd.body = JSON.parse(flags.body); } catch { cmd.body = flags.body; } } }
+      if (action === "evaluate" || action === "script") {
+        cmd.script = typeof flags.file === "string" ? fs.readFileSync(flags.file, "utf8") : value;
+      }
+      if (action === "steps") {
+        const raw = typeof flags.file === "string" ? fs.readFileSync(flags.file, "utf8") : value;
+        cmd.steps = JSON.parse(raw || "[]");
+      }
+      if (action === "save_flow") {
+        cmd.name = value;
+        cmd.replace = flags.replace === true;
+        cmd.keepRecording = flags["keep-recording"] === true;
+        if (typeof flags.url === "string") cmd.url = flags.url;
+      }
       if (action === "login") { cmd.email = typeof flags.email === "string" ? flags.email : ""; cmd.password = typeof flags.password === "string" ? flags.password : ""; }
-      const result = await actInSession({ home: tappHome, cmd });
+      const result = await actInSession({ home: tappHome, cmd, projectDir: process.cwd() });
       show(result);
       if (result.status !== "ok") { console.error(`❌ ${action}: ${result.status}${result.detail ? ` — ${result.detail}` : ""}`); process.exit(1); }
     } catch (error) {
@@ -1676,9 +1708,10 @@ switch (command) {
       if (launch.appLaunchEnv) env.OCQA_APP_LAUNCH_ENV_JSON = JSON.stringify(launch.appLaunchEnv);
       // --device is a simulator name or UDID here (issue #31); the runner gets the UDID, and with
       // several simulators booted and none chosen the run refuses rather than guess.
-      const sim = await (await engineImport()).ensureBootedSim({ device: typeof flags.device === "string" ? flags.device : "" });
+      const sim = await (await engineImport()).ensureBootedSim({ device: typeof flags.device === "string" ? flags.device : "", onStatus: (text) => console.error(`⏳ ${text}`) });
       if (sim.error) { console.error(`❌ ${sim.error}`); process.exit(2); }
-      env.TAPP_UDID = sim.booted.udid;
+      // A real iPhone needs the whole phone environment (signing team, phone ids), not just a UDID.
+      Object.assign(env, sim.env || { TAPP_UDID: sim.booted.udid });
     }
     if (typeof flags.email === "string") env.OCQA_TEST_EMAIL = flags.email;
     if (typeof flags.password === "string") env.OCQA_TEST_PASSWORD = flags.password;
@@ -1759,6 +1792,7 @@ switch (command) {
     }
     if (recordTo) {
       if (platform !== "ios") { console.error(`❌ --record records an iOS simulator (this Flow is ${platform})`); process.exit(2); }
+      if (env.TAPP_PHONE) { console.error("❌ --record records an iOS simulator; a real iPhone has no recorder tapp can drive (its screenshots are kept)."); process.exit(2); }
       const { prepareRecorder, recorderToolingError, startRecording } = await import(path.join(packageRoot, "mcp-server", "src", "sim-recorder.js"));
       const missing = recorderToolingError();
       if (missing) { console.error(`❌ ${missing}`); process.exit(2); }
@@ -2247,6 +2281,47 @@ switch (command) {
       say(`  ⬜ iOS — requires macOS (this host: ${process.platform})`);
     }
 
+    // A real iPhone (ios-device.js): every step from "Xcode is signed in" to "tapp's runner starts
+    // on the phone", each checked rather than assumed, with the one thing to do next. Optional:
+    // a machine with no iPhone stays healthy.
+    if (process.platform === "darwin" && report.platforms.ios.available) {
+      const dev = await import(path.join(packageRoot, "mcp-server", "src", "ios-device.js"));
+      if (typeof doctorFlags["ios-team"] === "string") {
+        const wanted = doctorFlags["ios-team"].trim().toUpperCase();
+        const teams = await dev.signingTeams();
+        if (!teams.some((team) => team.id === wanted)) {
+          sayBad("iPhone signing team", `${wanted} has no Apple Development certificate on this Mac. Teams here: ${teams.map((team) => `${team.id} (${team.name})`).join(", ") || "none"}`);
+          healthy = false;
+        } else {
+          dev.writePhoneState(tappHome, { ...dev.readPhoneState(tappHome), team: wanted });
+          sayOk("iPhone signing team", `${wanted} — tapp signs its test runner with it from now on`);
+        }
+      }
+      let iphone = await dev.iphoneReadiness({ home: tappHome, xcode: report.platforms.ios.xcode });
+      const pending = dev.nextIphoneStep(iphone.steps);
+      if (doctorFlags.fix === true && pending?.id === "runner" && pending.who === "tapp") {
+        const check = await dev.checkRunner({ phone: iphone.phone, team: iphone.team, home: tappHome, packageRoot, onProgress: (text) => say(`  iPhone: ${text}`) });
+        if (check.locked) say(`  ⬜ ${dev.lockedMessage(iphone.phone)}`);
+        iphone = await dev.iphoneReadiness({ home: tappHome, xcode: report.platforms.ios.xcode });
+      }
+      const next = dev.nextIphoneStep(iphone.steps);
+      const phone = iphone.phone;
+      report.platforms.iphone = {
+        ready: !next,
+        phone: phone ? { name: phone.name, model: phone.model, os: phone.os, udid: phone.udid, reachable: phone.reachable } : null,
+        team: iphone.team ? iphone.team.id : null,
+        steps: iphone.steps,
+        next,
+      };
+      if (!next) sayOk("iPhone", `${phone.name} (${phone.model}) — run with --device phone`);
+      else if (!iphone.phones.length && next.id === "connect") say("  ⬜ iPhone — optional: plug in an iPhone to test on a real phone, then run doctor again for its steps");
+      else {
+        say("  ⬜ iPhone — not ready yet:");
+        for (const step of iphone.steps) say(`     ${step.ok ? "✅" : step === iphone.steps.find((s) => !s.ok) ? "👉" : "⬜"} ${step.text}`);
+        say(`     Next${next.who === "tapp" ? " (tapp does this: `doctor --fix`)" : ""}: ${next.fix}`);
+      }
+    }
+
     // macOS desktop applications. The driver is the Accessibility API, which needs a one-time
     // permission nothing can grant for you — so report the permission, not just the platform.
     if (process.platform === "darwin") {
@@ -2341,6 +2416,20 @@ switch (command) {
             healthy = false;
             sayBad(step.label, error.message || String(error));
           }
+        }
+      }
+      // The services this project runs on, found from the project and signed in with each
+      // vendor's own login (project-services.js) — the person is at this terminal to click.
+      const { detectServices, signInService } = await import(path.join(packageRoot, "mcp-server", "src", "project-services.js"));
+      for (const service of detectServices(process.cwd())) {
+        try {
+          const outcome = await signInService(service.id, { home: tappHome, say: (text) => say(`  👉 ${text}`), onProgress: () => {} });
+          if (outcome.done) sayOk(service.label, outcome.already ? "already signed in" : "signed in");
+          else if (outcome.waiting) say(`  ⬜ ${outcome.waiting}`);
+          if (outcome.done && !outcome.already) installed.push(`service:${service.id}`);
+        } catch (error) {
+          healthy = false;
+          sayBad(service.label, error.message || String(error));
         }
       }
       // What only a person may finish, named once, with no pretence that tapp could do it.
@@ -2633,17 +2722,19 @@ switch (command) {
     // there is no way to offer them safely to an anonymous visitor on a shared machine.
     const publicAccess = flags.public === true;
     const publicOrigin = typeof flags.origin === "string" ? flags.origin : "";
-    // --connect: this runtime is driven from app.runtapp.com (or another hosted Studio) in the
+    // --connect: this runtime is driven from runtapp.com (or another hosted Studio) in the
     // browser, instead of from its own page. The hosted page is opened with this runtime's
     // address and launch secret in the URL fragment, which never reaches the hosted server.
-    const connectOrigin = flags.connect === true ? "https://app.runtapp.com" : typeof flags.connect === "string" ? flags.connect.replace(/\/$/, "") : "";
+    const connectOrigin = flags.connect === true ? "https://runtapp.com" : typeof flags.connect === "string" ? flags.connect.replace(/\/$/, "") : "";
     if (connectOrigin && publicAccess) { console.error("❌ --connect is for a Studio on your own machine, not a --public one"); process.exit(2); }
-    if (connectOrigin && !/^https?:\/\/[^\s/]+$/.test(connectOrigin)) { console.error("❌ --connect needs a Studio origin like https://app.runtapp.com"); process.exit(2); }
-    // https for anything real; plain http on loopback so the public mode can be dry-run locally
-    // before a tunnel or TLS terminator is in front of it.
-    const localOrigin = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(publicOrigin);
-    if (publicAccess && !localOrigin && !/^https:\/\/[^\s/]+$/.test(publicOrigin)) {
-      console.error("❌ --public needs --origin https://your.domain (or an http://127.0.0.1:PORT origin to try it locally)");
+    if (connectOrigin && !/^https?:\/\/[^\s/]+$/.test(connectOrigin)) { console.error("❌ --connect needs a Studio origin like https://runtapp.com"); process.exit(2); }
+    // https for anything real (comma-separated allowlist, first entry canonical); plain http on
+    // loopback so the public mode can be dry-run locally before a tunnel or TLS terminator is in front of it.
+    const originList = publicOrigin.split(",").map((v) => v.trim().replace(/\/$/, "")).filter(Boolean);
+    const localOrigin = originList.length === 1 && /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(originList[0]);
+    const validHttpsOrigins = originList.length > 0 && originList.every((o) => /^https:\/\/[^\s,/]+$/.test(o));
+    if (publicAccess && !localOrigin && !validHttpsOrigins) {
+      console.error("❌ --public needs --origin https://your.domain (or comma-separated https origins, or http://127.0.0.1:PORT locally)");
       process.exit(2);
     }
     if (publicAccess && flags.port === undefined) { console.error("❌ --public needs an explicit --port"); process.exit(2); }

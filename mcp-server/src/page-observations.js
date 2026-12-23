@@ -9,7 +9,7 @@
 // Every check here is deterministic and reads the rendered page — no model, no API key, no
 // judgement call that cannot be re-derived from the DOM. Each is capped so one bad page cannot
 // produce a thousand lines, and each carries the selector it came from so the report can point.
-const CAPS = { contrast: 8, tap: 8, clipped: 6, overlap: 4, placeholder: 5, unlabelled: 6, nameless: 6, tiny: 5, alt: 6 };
+const CAPS = { contrast: 3, tap: 4, clipped: 4, overlap: 3, placeholder: 4, unlabelled: 4, nameless: 4, tiny: 3, alt: 4 };
 
 /**
  * Run the in-page pass. Returns raw observations; `observationFindings` turns them into findings.
@@ -30,7 +30,16 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
         const style = getComputedStyle(el);
         if (style.visibility === "hidden" || style.display === "none" || Number(style.opacity) === 0) return false;
         const box = rect(el);
-        return box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0;
+        if (!(box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0)) return false;
+        // Hidden dropdown menus / drawers frequently hide an ancestor via opacity:0 or height:0.
+        let p = el.parentElement;
+        while (p && p !== document.documentElement) {
+          const ps = getComputedStyle(p);
+          if (ps.visibility === "hidden" || ps.display === "none" || Number(ps.opacity) === 0) return false;
+          if (/hidden|clip/.test(ps.overflow + ps.overflowY) && p.getBoundingClientRect().height < 2) return false;
+          p = p.parentElement;
+        }
+        return true;
       };
       const textOf = (el) => (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
       const count = (kind) => out.filter((o) => o.kind === kind).length;
@@ -48,12 +57,32 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
       };
       const backgroundOf = (el) => {
         let node = el;
-        while (node && node !== document.documentElement) {
-          const bg = parseColor(getComputedStyle(node).backgroundColor);
+        while (node) {
+          const s = getComputedStyle(node);
+          // A CSS gradient, background image, or backdrop filter makes DOM solid-color contrast
+          // math fiction — return null so we do not invent false "Hard to read" complaints.
+          if (s.backgroundImage && s.backgroundImage !== "none") return null;
+          if (s.backdropFilter && s.backdropFilter !== "none") return null;
+          const bg = parseColor(s.backgroundColor);
           if (bg && bg.a > 0.75) return bg;
+          if (node === document.documentElement) break;
           node = node.parentElement;
         }
         return { r: 255, g: 255, b: 255, a: 1 };
+      };
+      const hasVisualMediaBehind = (el) => {
+        const box = rect(el);
+        let p = el.parentElement;
+        for (let depth = 0; depth < 4 && p && p !== document.body; depth += 1, p = p.parentElement) {
+          for (const media of p.querySelectorAll(":scope > img, :scope > picture, :scope > video, :scope > canvas, :scope > svg")) {
+            if (media.contains(el)) continue;
+            const mb = rect(media);
+            const overlapW = Math.max(0, Math.min(box.right, mb.right) - Math.max(box.left, mb.left));
+            const overlapH = Math.max(0, Math.min(box.bottom, mb.bottom) - Math.max(box.top, mb.top));
+            if (overlapW * overlapH > (box.width * box.height) * 0.35) return true;
+          }
+        }
+        return false;
       };
       const ratio = (fg, bg) => {
         const a = luminance(fg) + 0.05;
@@ -65,19 +94,19 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
         if (count("low_contrast") >= limits.contrast) break;
         // Only elements whose own text is the thing being read.
         const own = [...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join("").replace(/\s+/g, " ").trim();
-        if (own.length < 8 || !visible(el)) continue;
+        if (own.length < 12 || !visible(el)) continue;
         const style = getComputedStyle(el);
         const fg = parseColor(style.color);
         if (!fg || fg.a < 0.75) continue;
-        // A background image can carry any colour; the computed ratio would be fiction.
-        if (getComputedStyle(el).backgroundImage !== "none") continue;
         const bg = backgroundOf(el);
+        if (!bg || hasVisualMediaBehind(el)) continue;
         const size = parseFloat(style.fontSize) || 16;
         const bold = Number(style.fontWeight) >= 700;
         const large = size >= 24 || (size >= 18.66 && bold);
-        const need = large ? 3 : 4.5;
+        // Only report genuinely washed-out, hard-to-read text — never pedantic 4.4:1 vs 4.5:1 nits.
+        const need = large ? 2.2 : 2.8;
         const got = ratio(fg, bg);
-        if (got + 0.05 < need) out.push({ kind: "low_contrast", selector: tag(el), text: own.slice(0, 60), ratio: Math.round(got * 10) / 10, need, size: Math.round(size) });
+        if (got < need) out.push({ kind: "low_contrast", selector: tag(el), text: own.slice(0, 60), ratio: Math.round(got * 10) / 10, need, size: Math.round(size) });
       }
 
       // ── controls too small to hit, and controls sitting on top of each other ───────────────
@@ -89,10 +118,9 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
         // controls only (a link that is its own block, or any button).
         const inlineLink = el.tagName === "A" && getComputedStyle(el).display.startsWith("inline") && box.height < 30 && textOf(el).length > 0 && el.parentElement && textOf(el.parentElement).length > textOf(el).length + 10;
         if (inlineLink) continue;
-        // Footer link lists are dense everywhere and nobody is surprised by them; reporting six
-        // of them buries the button someone actually needs to hit.
-        if (el.tagName === "A" && el.closest("footer,[role=contentinfo]")) continue;
-        if (box.width < 32 || box.height < 32) out.push({ kind: "tiny_tap_target", selector: tag(el), label: textOf(el).slice(0, 40) || el.getAttribute("aria-label") || el.tagName.toLowerCase(), width: Math.round(box.width), height: Math.round(box.height) });
+        // Header/nav/footer text links and wide single-line links are standard web design, not bugs.
+        if (el.tagName === "A" && (el.closest("header,nav,footer,[role=navigation],[role=contentinfo]") || (box.width >= 48 && box.height >= 16))) continue;
+        if (box.width < 30 && box.height < 30) out.push({ kind: "tiny_tap_target", selector: tag(el), label: textOf(el).slice(0, 40) || el.getAttribute("aria-label") || el.tagName.toLowerCase(), width: Math.round(box.width), height: Math.round(box.height) });
       }
       for (let i = 0; m === "phone" && i < interactive.length && count("overlapping_controls") < limits.overlap; i += 1) {
         for (let j = i + 1; j < interactive.length; j += 1) {
@@ -151,14 +179,16 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
       const vagueLinks = m === "phone" ? [] : [...document.querySelectorAll("a[href]")].filter(visible).map(textOf).filter((t) => vague.has(t.toLowerCase()));
       if (vagueLinks.length) out.push({ kind: "vague_link_text", total: vagueLinks.length, sample: [...new Set(vagueLinks)].slice(0, 3) });
 
-      // ── text too small to read comfortably ─────────────────────────────────────────────────
+      // ── text too small to read comfortably (body copy only — ignore short uppercase eyebrows) ─
       for (const el of (m === "phone" ? [] : textNodes)) {
         if (count("tiny_text") >= limits.tiny) break;
         if (!visible(el)) continue;
-        const own = [...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join("").trim();
-        if (own.length < 25) continue;
-        const size = parseFloat(getComputedStyle(el).fontSize) || 16;
-        if (size < 12) out.push({ kind: "tiny_text", selector: tag(el), size: Math.round(size * 10) / 10, text: own.replace(/\s+/g, " ").slice(0, 50) });
+        const own = [...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join("").replace(/\s+/g, " ").trim();
+        if (own.length < 40) continue;
+        const style = getComputedStyle(el);
+        if (style.textTransform === "uppercase" || own === own.toUpperCase()) continue;
+        const size = parseFloat(style.fontSize) || 16;
+        if (size < 11) out.push({ kind: "tiny_text", selector: tag(el), size: Math.round(size * 10) / 10, text: own.replace(/\s+/g, " ").slice(0, 50) });
       }
 
       // ── pictures with nothing to say, and a page with no headline ──────────────────────────

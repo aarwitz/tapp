@@ -16,6 +16,8 @@
   --tapp-panel-3: #21262d;
   --tapp-panel-soft: rgba(22, 27, 34, 0.85);
   --tapp-control: #21262d;
+  /* The two sides of the reading page: the ground, one step lighter and bluer */
+  --tapp-side: #131b29;
 
   /* Lines */
   --tapp-border: #30363d;

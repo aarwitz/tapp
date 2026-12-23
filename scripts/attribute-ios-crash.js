@@ -16,7 +16,16 @@ if (!captureDir || !bundleId) {
 // Reports can be written a few seconds after the process dies; look back a little before the run
 // started so a crash at launch is not missed, and never miss one written after we checked.
 const since = Number(startSeconds) > 0 ? Number(startSeconds) * 1000 - 15_000 : Date.now() - 3_600_000;
-const attribution = attributeRunCrash({ since, bundleId, simulatorUdid: simulatorUdid || undefined });
+// A real iPhone keeps its crash reports on the phone: copy this run's off first, then read them
+// exactly as the Mac's own (TAPP_PHONE, from ios-device.js).
+let dir;
+if (process.env.TAPP_PHONE === "1" && process.env.TAPP_PHONE_ID) {
+  const { pullPhoneCrashReports } = await import("../mcp-server/src/ios-device.js");
+  dir = path.join(path.resolve(captureDir), "phone-crash-reports");
+  const pulled = await pullPhoneCrashReports({ id: process.env.TAPP_PHONE_ID, name: process.env.TAPP_PHONE_NAME || "iPhone" }, { since, dest: dir });
+  if (pulled.error) console.log(`Crash attribution: could not read the iPhone's crash reports (${pulled.error})`);
+}
+const attribution = attributeRunCrash({ since, bundleId, simulatorUdid: process.env.TAPP_PHONE === "1" ? undefined : (simulatorUdid || undefined), dir });
 writeAttribution(path.resolve(captureDir), attribution);
 const r = attribution.reports;
 const line = attribution.verdict === "app"

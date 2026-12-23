@@ -26,6 +26,10 @@ APP="${2:-}"
 UDID="${TAPP_UDID:-}"
 [ -z "$UDID" ] && UDID="$(xcrun simctl list devices booted -j 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((x["udid"] for v in d["devices"].values() for x in v if x.get("state")=="Booted"), ""))')"
 [ -z "$UDID" ] && { echo "❌ No booted simulator."; exit 2; }
+# TAPP_PHONE: a real iPhone (ios-device.js). Same runner, signed for the phone; the config rides in
+# the environment because the phone cannot read this Mac's files.
+DESTINATION="platform=iOS Simulator,id=$UDID"
+[ -n "${TAPP_PHONE:-}" ] && DESTINATION="id=$UDID"
 # CLI, MCP, sessions, and doctor share the same source/toolchain-validated descriptor.
 XCTR="$(bash "$ROOT/scripts/quick-capture.sh" prepare-harness)" || exit 2
 
@@ -78,7 +82,9 @@ if launch_env:
     if not isinstance(value, dict) or not all(isinstance(key, str) and isinstance(item, str) for key, item in value.items()):
         raise SystemExit("OCQA_APP_LAUNCH_ENV_JSON must be a JSON object with string values")
     d["OCQA_APP_LAUNCH_ENV"] = value
-if os.environ.get("ANTHROPIC_API_KEY"):
+# assert_ai passes the screen as a file the host reads; a phone cannot write one here, so on a
+# phone those steps are skipped (reported as such), never guessed.
+if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("TAPP_PHONE"):
     d["OCQA_FLOW_AI_RESPONSE_PATH"] = ai_resp
     d["OCQA_FLOW_AI_IMAGE_DIR"] = ai_dir
 open(cfg, "w").write(json.dumps(d))
@@ -96,20 +102,29 @@ print("OCQA_FLOW_PLAN:" + json.dumps({"name": flow.get("name", "flow"), "total":
 PY
 # assert_ai judge sidecar (only when a key is present) — same file-channel as vision escalation.
 RESPONDER_PID=""
-if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+if [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -z "${TAPP_PHONE:-}" ]; then
   mkdir -p "$AI_DIR"
   python3 "$ROOT/scripts/flow_ai_judge.py" "$LOG" "$AI_RESP" > "/tmp/ocqa-flow-judge-$TOKEN.log" 2>&1 &
   RESPONDER_PID=$!
 fi
 
-TEST_RUNNER_OCQA_CONFIG_PATH="$CFG" xcodebuild test-without-building \
-  -xctestrun "$XCTR" -destination "platform=iOS Simulator,id=$UDID" \
+PHONE_ENV=()
+if [ -n "${TAPP_PHONE:-}" ]; then
+  PHONE_ENV=(TEST_RUNNER_OCQA_ON_DEVICE=1 "TEST_RUNNER_OCQA_CONFIG_JSON=$(base64 < "$CFG" | tr -d '\n')")
+fi
+env ${PHONE_ENV[@]+"${PHONE_ENV[@]}"} TEST_RUNNER_OCQA_CONFIG_PATH="$CFG" xcodebuild test-without-building \
+  -xctestrun "$XCTR" -destination "$DESTINATION" \
   -only-testing:"OCQAHarnessUITests/ExplorerTests/testReplayFlow" \
   -resultBundlePath "$RESULT_BUNDLE" >> "$LOG" 2>&1
 XCODE_STATUS=$?
 [ -n "$RESPONDER_PID" ] && { kill "$RESPONDER_PID" 2>/dev/null; wait "$RESPONDER_PID" 2>/dev/null; }
 
 cp "$LOG" "$EVIDENCE_DIR/flow.log"
+# On a phone the harness cannot write its screenshots here; they are attachments in the result
+# bundle, so copy them out to where a simulator run would have put them.
+if [ -n "${TAPP_PHONE:-}" ] && [ -d "$RESULT_BUNDLE" ]; then
+  xcrun xcresulttool export attachments --path "$RESULT_BUNDLE" --output-path "$EVIDENCE_DIR" >/dev/null 2>&1 || true
+fi
 # XCTest can put the actionable failure only in the result bundle. Keep that summary
 # beside the log so both the CLI and MCP report readers surface it before generic status.
 if [ "$XCODE_STATUS" -ne 0 ] && [ -d "$RESULT_BUNDLE" ]; then

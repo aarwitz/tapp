@@ -720,10 +720,14 @@ export function evaluateGate({ report, regression = null, flows = [], scenarios 
   // deterministic gate → inconclusive/needs-review (it must not silently pass, and a model verdict
   // must not masquerade as a deterministic fail). No `--policy probabilistic` opt-in in 0.17.
   const deterministicFail = (s) => s.deterministicFailed === true || (s.passed === false && !s.modelObserved);
-  const classify = (s) => (deterministicFail(s) ? "fail" : s.modelObserved ? "needs-review" : "pass");
+  // TM-1487: a suite a bot check stopped was not decided either way — the robot was refused, which
+  // says nothing about people. Never a fail; never a silent pass.
+  const classify = (s) => (s.blocked ? "blocked" : deterministicFail(s) ? "fail" : s.modelObserved ? "needs-review" : "pass");
   for (const [label, suites] of [["flow", flows], ["multi-actor scenario", scenarios], ["release contract", contracts]]) {
     const failed = suites.filter((s) => classify(s) === "fail");
     if (failed.length) fail(`${failed.length} ${label}(s) failed`);
+    const blocked = suites.filter((s) => classify(s) === "blocked");
+    if (blocked.length) inconclusive(`${blocked.length} ${label}(s) stopped by bot protection (${[...new Set(blocked.map((s) => s.blocked.vendor || "bot check"))].join(", ")}) — not testable by automation; use the vendor's test keys on the gated deployment`);
     const needsReview = suites.filter((s) => classify(s) === "needs-review");
     if (needsReview.length) inconclusive(`${needsReview.length} ${label}(s) contain assert_ai (model-observed); the deterministic gate cannot decide them — review, or add an explicit probabilistic policy`);
   }

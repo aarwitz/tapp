@@ -159,7 +159,7 @@ test("a child install can find node, and has a working directory — the two thi
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-setup-"));
   try {
     const seen = [];
-    await runSetupStep("claude", { home, npm: "npm", platform: "darwin", env: { PATH: "/usr/bin" },
+    await runSetupStep("claude", { home, npm: "npm", platform: "darwin", env: { PATH: "/usr/bin" }, execPath: "/opt/tapp/bin/node",
       runImpl: async (command, args, options) => { seen.push(options); return { code: 0, tail: "" }; } });
     assert.ok(fs.existsSync(seen[0].cwd), "the working directory exists before anything is spawned");
     assert.ok(seen[0].env.PATH.endsWith("/usr/bin") && seen[0].env.PATH !== "/usr/bin", "and node is on the child's PATH");

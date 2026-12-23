@@ -36,7 +36,8 @@ try {
   });
   const report = spawnSync("python3", [path.join(root, "scripts", "flow_lib.py"), "report", logPath], { encoding: "utf8" });
   process.stdout.write((report.stdout || "").trim() + "\n");
-  process.exit(result.passed ? 0 : 1);
+  // 3 = inconclusive (GATE_EXIT): a bot check stopped the journey (TM-1487).
+  process.exit(result.blocked ? 3 : result.passed ? 0 : 1);
 } catch (error) {
   // A run that dies before step 1 (no browser installed, bad url) still owes a structured
   // report: without one the scoreboard shows an empty row and consumers keep whatever text

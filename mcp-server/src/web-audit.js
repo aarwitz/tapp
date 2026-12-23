@@ -23,6 +23,7 @@ import { writeHtmlReport } from "./html-report.js";
 import { buildUiMapFromMarkers, writeUiMap } from "./ui-map.js";
 import { writeCaptureProvenance } from "./capture-provenance.js";
 import { passiveUrlRisk } from "./business-observation.js";
+import { botProtectionOn } from "./bot-protection.js";
 import { collectAgentReadiness, agentReadinessFindings, robotsKeepsAssistantsOut, challengeVendor, servedText, ASSISTANT_SCOPE } from "./agent-readiness.js";
 
 const require = createRequire(import.meta.url);
@@ -35,7 +36,7 @@ const LINK_CHECK_TIMEOUT_MS = 10_000;
 
 // What an audit does and does not look at. Spelled out so a report never borrows the exploration
 // run's "checked for" list and claims clicks that never happened.
-export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1, wiringUnverifiable = [], botChecks = 0 } = {}) {
+export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1, wiringUnverifiable = [], botChecks = 0, protectedForms = [] } = {}) {
   const checkedFor = [
     "controls that were never alive: dead in-page anchors, placeholder links, aria-controls naming nothing, buttons with no handler/form/link",
     "images that failed to load",
@@ -62,6 +63,11 @@ export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1,
     notChecked.unshift(`dead controls and placeholder links on ${wiringUnverifiable.length} page(s) where the check would accuse working controls: ${reasons.join("; ")}`);
   }
   if (botChecks) notChecked.unshift(ASSISTANT_SCOPE.botChecks(botChecks));
+  // TM-1487: first, because it is the line a reader most needs before trusting anything about a form.
+  for (const p of protectedForms) {
+    const which = p.forms?.length ? `the “${p.forms[0]}” form` : "the form";
+    notChecked.unshift(`sending ${which} on ${p.path}: it has ${p.vendor} bot protection, which refuses automated browsers by design while people pass without noticing. Not a fault in the site; test it with the vendor's test keys on a staging copy`);
+  }
   return { checkedFor, notChecked };
 }
 
@@ -170,7 +176,7 @@ function healthFindings(raw = []) {
 // HEAD each same-origin link (GET when HEAD is refused). A link the server cannot answer is
 // reported low — a WAF or rate limit answers that way too — while 404/410 and 5xx are the server's
 // own word.
-async function checkLinks(context, links, { limit, pageUrl }) {
+async function checkLinks(context, links, { limit, pageUrl, onChecked = null }) {
   const unique = new Map();
   for (const link of links) {
     if (!link.sameOrigin || link.href === pageUrl) continue;
@@ -179,6 +185,8 @@ async function checkLinks(context, links, { limit, pageUrl }) {
   const targets = [...unique.entries()].slice(0, Math.max(0, limit));
   const findings = [];
   let cursor = 0;
+  let done = 0;
+  onChecked?.(0, targets.length, targets[0]?.[0]);
   const worker = async () => {
     while (cursor < targets.length) {
       const [href, label] = targets[cursor++];
@@ -206,6 +214,7 @@ async function checkLinks(context, links, { limit, pageUrl }) {
           findings.push({ type: "broken_link", severity: "low", title: `Link ${where} → ${pathOf} could not be fetched twice (${String(again?.message || again).split("\n")[0].slice(0, 80)})`, target: href, url: href });
         }
       }
+      onChecked?.(done += 1, targets.length, href);
     }
   };
   await Promise.all(Array.from({ length: Math.min(LINK_CHECK_CONCURRENCY, targets.length) }, worker));
@@ -213,9 +222,53 @@ async function checkLinks(context, links, { limit, pageUrl }) {
   return { findings, total: unique.size, checked: targets.length };
 }
 
+// A viewport frame and the visible content within it, in normalized screenshot coordinates.
+async function firstSight(page, file) {
+  try {
+    await page.screenshot({ path: file, type: "jpeg", quality: 72, timeout: 4_000 });
+    const { content, controls, links } = await page.evaluate(() => {
+      const { width, height } = window.visualViewport;
+      const content = [];
+      const controls = [];
+      const links = new Map();
+      const controlSelector = "a[href],button,[role=button],input,select,textarea";
+      const range = document.createRange();
+      const round = (n) => Math.round(n * 1e4) / 1e4;
+      for (const el of document.querySelectorAll(`h1,h2,h3,[role=heading],p,${controlSelector}`)) {
+        const control = el.matches(controlSelector);
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+        let rect = el.getBoundingClientRect();
+        if (!control) {
+          if (!el.textContent.trim()) continue;
+          range.selectNodeContents(el);
+          rect = range.getBoundingClientRect();
+        }
+        const left = Math.max(0, rect.left);
+        const top = Math.max(0, rect.top);
+        const right = Math.min(width, rect.right);
+        const bottom = Math.min(height, rect.bottom);
+        const w = right - left;
+        const h = bottom - top;
+        if (w < 12 || h < 8 || w * h > width * height * 0.4) continue;
+        const front = document.elementFromPoint(left + w / 2, top + h / 2);
+        if (!el.contains(front)) continue;
+        const box = { x: round(left / width), y: round(top / height), w: round(w / width), h: round(h / height) };
+        (control ? controls : content).push(box);
+        if (el.matches("a[href]") && /^https?:/.test(el.href)) {
+          const href = el.href.split("#")[0];
+          if (!links.has(href)) links.set(href, box);
+        }
+      }
+      const readingOrder = (boxes) => boxes.sort((a, b) => Math.round(a.y * 40) - Math.round(b.y * 40) || a.x - b.x).slice(0, 24);
+      return { content: readingOrder(content), controls: readingOrder(controls), links: [...links] };
+    }).catch(() => ({ content: [], controls: [], links: [] }));
+    return { file, content, controls, links: new Map(links) };
+  } catch { return null; }
+}
+
 // One page, inside an already-open context. Collects everything, then (if a capture is open) shoots
 // the page and each named element and appends the markers.
-async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests = new WeakSet(), observationOnly = false, allowLink = () => true }) {
+async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests = new WeakSet(), observationOnly = false, allowLink = () => true, look = null }) {
   const page = await context.newPage();
   const bounded = Math.max(1000, Math.min(60_000, Number(timeoutMs) || NAV_TIMEOUT_MS));
   page.setDefaultTimeout(bounded);
@@ -248,6 +301,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
   });
 
   try {
+    look?.({ step: "open" });
     const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: bounded });
     if (response && response.status() >= 400) {
       // A 403 that is really a bot check is the agent-readiness finding of the whole site: say
@@ -258,17 +312,36 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     }
     // The document as served, for the checks that compare it with the page as drawn.
     const servedHtml = response ? await response.text().catch(() => "") : "";
+    const takeSight = look && capture
+      ? (name) => firstSight(page, path.join(capture.dir, `look_${capture.states + 1}_${name}.jpg`))
+      : null;
+    const preview = takeSight?.("preview").then((sight) => {
+      if (sight && (sight.content.length || sight.controls.length)) {
+        look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls });
+      }
+      return sight;
+    });
     await waitForWebStability(page, { timeoutMs: Math.min(5_000, bounded) });
-
+    const early = await preview;
+    const sight = takeSight ? await takeSight("settled") || early : null;
+    if (sight && !(early?.content.length || early?.controls.length)) {
+      look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls });
+    }
+    look?.({ step: "controls", ...(sight ? { file: sight.file } : {}), boxes: sight?.controls || [] });
     const controls = await auditStructuralControls(page);
+    look?.({ step: "controls", count: controls.controlCount, boxes: sight?.controls || [] });
     const health = await auditPageHealth(page);
     const allowedLinks = health.links.filter(allowLink);
-    const links = await checkLinks(context, allowedLinks, { limit: linkCheckLimit, pageUrl: page.url() });
+    const links = await checkLinks(context, allowedLinks, { limit: linkCheckLimit, pageUrl: page.url(), onChecked: look ? (done, total, href) => {
+      const box = sight?.links.get(href);
+      if (total) look({ step: "links", done, total, boxes: box ? [box] : [] });
+    } : null });
 
     const structural = auditFindingsFromControls(controls.dead).map((f, i) => ({ ...f, selector: controls.dead[i].selector }));
     const findings = [...structural, ...healthFindings(health.findings), ...loadFindings, ...links.findings];
     // Things a person would notice and not like — counted and listed apart from defects, so the
     // issue count never quietly includes opinions. See page-observations.js.
+    look?.({ step: "problems", boxes: sight?.content || [] });
     const observations = observationFindings(await collectPageObservations(page));
     // A pop-up in front of the page is the first thing a visitor meets, and the read-only pass
     // cannot press it — that is the promise. So say it is there, name it, and name the way out
@@ -293,6 +366,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     let statePath = "";
     let framePath = "";
     if (capture) {
+      look?.({ step: "pictures", boxes: [] });
       capture.states += 1;
       const stateName = `state_${capture.states}_${slug(target.pathname === "/" ? (controls.title || "home") : target.pathname)}.png`;
       statePath = path.join(capture.dir, stateName);
@@ -314,13 +388,30 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
       }
     }
     for (const f of [...findings, ...observations, ...forAssistants]) delete f.selector;
+    const protection = await botProtectionOn(page);
+    const pageDigest = await page.evaluate(() => {
+      const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+      const vis = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) !== 0 && r.width > 0 && r.height > 0;
+      };
+      const headings = [...document.querySelectorAll("h1,h2,h3")].filter(vis).map((e) => clean(e.innerText || e.textContent)).filter(Boolean).slice(0, 6);
+      const buttons = [...document.querySelectorAll("button,a[href],[role=button]")].filter(vis).map((e) => clean(e.getAttribute("aria-label") || e.textContent)).filter((t) => t.length >= 2 && t.length <= 50).slice(0, 12);
+      const inputs = [...document.querySelectorAll("input,textarea,select")].filter(vis).map((e) => clean(e.getAttribute("placeholder") || e.getAttribute("aria-label") || e.getAttribute("name") || "")).filter(Boolean).slice(0, 6);
+      const excerpt = clean(document.body?.innerText || "").slice(0, 650);
+      return { headings, buttons: [...new Set(buttons)].slice(0, 10), inputs: [...new Set(inputs)], excerpt };
+    }).catch(() => null);
 
     return {
       url: page.url(),
       title: controls.title,
+      ...(pageDigest ? { pageDigest } : {}),
       observations,
       forAssistants,
       ...(forAssistants.some((f) => f.type === "bot_check") ? { botCheck: true } : {}),
+      ...(protection?.where === "form" ? { protectedForm: { vendor: protection.vendor, forms: protection.forms, path: new URL(page.url()).pathname } } : {}),
       ...(observationOnly ? { visibleText: await page.locator("body").innerText({ timeout: bounded }).then(text => text.slice(0, 12000)).catch(() => ""),
         visibleTextLimit: 12000 } : {}),
       ...(page.video() ? { recording: path.basename(await page.video().path()) } : {}),
@@ -355,14 +446,14 @@ export function auditCaptureId(now = new Date()) {
   return `web-audit-${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
 }
 
-function finalizeCapture(capture, { startUrl, pages, findings, robotsBlocked, linksChecked, observationLimits = [], skippedLinks = [], wiringUnverifiable = [], botChecks = 0 }) {
+function finalizeCapture(capture, { startUrl, pages, findings, robotsBlocked, linksChecked, observationLimits = [], skippedLinks = [], wiringUnverifiable = [], botChecks = 0, protectedForms = [] }) {
   capture.emit("COMPLETE", { actions: 0, screens: pages.length, credentialsProvided: false, credentialsUsed: false, timedOut: false, stop: "audit-complete", readOnly: true, robotsBlocked });
   capture.close();
   const markers = path.join(capture.dir, "ocqa-markers.txt");
   const report = buildQaReport(markers, { platform: "web", target: startUrl });
   if (!report) return null;
   // The exploration report's coverage floor and wording assume clicks; an audit has none by design.
-  const scope = auditScope({ linksChecked, pages: pages.length, wiringUnverifiable, botChecks });
+  const scope = auditScope({ linksChecked, pages: pages.length, wiringUnverifiable, botChecks, protectedForms });
   const counts = report.deterministicFindingCounts || report.findingCounts || { critical: 0, high: 0, medium: 0, low: 0 };
   Object.assign(report, {
     kind: "tapp-structural-audit",
@@ -413,7 +504,7 @@ export function dedupeSiteIssues(findings = []) {
 export async function auditWebSite({
   url, pages = 1, timeoutMs = NAV_TIMEOUT_MS, device = "", viewport = "",
   linkCheckLimit = AUDIT_LINK_CHECK_LIMIT, delayMs = AUDIT_CRAWL_DELAY_MS,
-  capturesDir = "", captureId = "", onPage = null, observationOnly = false, recordVideo = false,
+  capturesDir = "", captureId = "", onPage = null, onLook = null, observationOnly = false, recordVideo = false,
 }) {
   let start;
   try { start = new URL(url); }
@@ -422,6 +513,10 @@ export async function auditWebSite({
   if (observationOnly && passiveUrlRisk(start.href)) throw new Error("Passive checks cannot open signed or potentially state-changing links");
   const maxPages = Math.max(1, Math.min(200, Number(pages) || 1));
 
+  // onLook hears what is happening while it happens; onPage hears about a page once it is done. A
+  // watcher that throws must never stop the audit.
+  const tell = typeof onLook === "function" ? (event) => { try { onLook(event); } catch { /* watching is optional */ } } : null;
+  tell?.({ step: "start" });
   const { chromium, devices } = await loadPlaywright();
   const browser = await launchWebBrowser(chromium, webBrowserLaunchOptions(process.env, {}));
   const capture = capturesDir ? openCapture(capturesDir, captureId || auditCaptureId()) : null;
@@ -499,7 +594,8 @@ export async function auditWebSite({
       }
       let result;
       try {
-        result = await auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests, observationOnly, allowLink });
+        result = await auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests, observationOnly, allowLink,
+          look: tell ? (event) => tell({ ...event, page: results.length + 1, path: target.pathname }) : null });
       } catch (error) {
         if (results.length === 0) throw error;
         result = { url: target.href, title: "", controlsExamined: 0, linksChecked: { total: 0, checked: 0 }, links: [],
@@ -534,13 +630,14 @@ export async function auditWebSite({
     if (capture) for (const f of siteForAssistants) capture.emit("ISSUE", { type: f.type, severity: f.severity, category: f.category, title: f.title, screen: "/", target: f.target, url: robotsUrl });
     const forAssistants = dedupeSiteIssues([...siteForAssistants, ...results.flatMap((r) => r.forAssistants || [])]);
     const botChecks = results.filter((r) => r.botCheck).length;
+    const protectedForms = results.map((r) => r.protectedForm).filter(Boolean);
     const coveredPages = results.filter((r) => r.blockedByOverlay).length;
     const issues = dedupeSiteIssues(findings);
     const observationSplit = splitObservations(observations);
     const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
     for (const f of findings) if (f.severity in bySeverity) bySeverity[f.severity] += 1;
     const wiringUnverifiable = results.map((r) => r.wiringUnverifiable).filter(Boolean);
-    const scope = auditScope({ linksChecked: { total: linksTotal, checked: linksChecked }, pages: results.length, wiringUnverifiable, botChecks });
+    const scope = auditScope({ linksChecked: { total: linksTotal, checked: linksChecked }, pages: results.length, wiringUnverifiable, botChecks, protectedForms });
     const summary = {
       kind: "tapp-structural-audit",
       readOnly: true,
@@ -583,7 +680,7 @@ export async function auditWebSite({
       capture: null,
     };
     if (capture) {
-      finalizeCapture(capture, { startUrl: start.href, pages: results, findings, robotsBlocked, linksChecked: { total: linksTotal, checked: linksChecked }, observationLimits: [...observationLimits], skippedLinks: [...skippedLinks.values()], wiringUnverifiable, botChecks });
+      finalizeCapture(capture, { startUrl: start.href, pages: results, findings, robotsBlocked, linksChecked: { total: linksTotal, checked: linksChecked }, observationLimits: [...observationLimits], skippedLinks: [...skippedLinks.values()], wiringUnverifiable, botChecks, protectedForms });
       summary.capture = { id: capture.id, path: capture.dir, report: path.join(capture.dir, "report.html"), provenance };
       fs.writeFileSync(path.join(capture.dir, "audit.json"), JSON.stringify(summary, null, 2));
     }

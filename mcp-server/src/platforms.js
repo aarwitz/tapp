@@ -38,7 +38,7 @@ export const PLATFORM_TARGETS = Object.freeze([
     machine: "any machine",
   },
   {
-    id: "ios", label: "iOS", subject: "iOS apps", give: "A simulator .app or a bundle id",
+    id: "ios", label: "iOS", subject: "iOS apps", give: "A simulator .app, a bundle id, or an iPhone plugged into this Mac",
     driver: "xcuitest", needs: "macOS with Xcode",
     machine: "a Mac with Xcode",
   },

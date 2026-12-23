@@ -1,5 +1,5 @@
 import { customerProductContract } from "./product-contract.js";
-import { classifyPrompt, coverageGraph, groupFindings, narrate, narrateFinding, operationIsPending, severityTally, summarize, parseConnectFragment, latestAuditFor, auditCountsLine } from "./view-model.js";
+import { classifyPrompt, coverageGraph, groupFindings, narrate, narrateFinding, statusLine, operationIsPending, severityTally, summarize, parseConnectFragment, latestAuditFor, auditCountsLine } from "./view-model.js";
 
 const API_BASE = String(document.querySelector('meta[name="tapp-api-base"]')?.content || "").replace(/\/$/, "");
 const LOGIN_URL = String(document.querySelector('meta[name="tapp-login-url"]')?.content || "");
@@ -28,7 +28,8 @@ function apiRoute(route) {
 const state = {
   csrf: "", session: null, project: null, audits: [], explores: [], activeJob: null, activeView: "overview",
   selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, brands: [], landedOnBrands: false, frameTimer: null, pendingInput: null,
-  chatCollapsed: false, shotScreens: new Set(), lastShotAt: 0,
+  chatCollapsed: false, shotScreens: new Set(), lastShotAt: 0, openActivities: new Set(), authMode: "signin",
+  stageMode: "device", reconHost: "", reconTotal: 4, reconNodes: [], reconThoughts: [], reconDesigning: false, reconPick: null, reconLog: [], reconLook: null, reconStarted: 0, reconStep: "", reconStepAt: 0, reconTick: 0, reconTimer: null, readFolded: false, readWidth: 400, railOpen: false, pickerUrl: "", premiumOpen: false, premiumContext: null, schedules: [], chatBusy: false, visitReplay: null,
 };
 {
   // The runtime hands this page its address and secret in the fragment; keep them here, and take
@@ -69,7 +70,7 @@ async function api(route, options = {}) {
     location.replace(LOGIN_URL);
     throw Object.assign(new Error("Sign in to continue"), { status:401, code:"authentication-required" });
   }
-  if (!response.ok) throw Object.assign(new Error(data.error || `Request failed (${response.status})`), { status: response.status, code: data.code });
+  if (!response.ok) throw Object.assign(new Error(data.error || `Request failed (${response.status})`), { status: response.status, code: data.code, signIn: data.signIn });
   return data;
 }
 
@@ -177,6 +178,7 @@ function activateView(view) {
   $$('[data-view-panel]').forEach((panel) => panel.classList.toggle("active", panel.dataset.viewPanel === view));
   $$('.primary-nav [data-view]').forEach((button) => button.classList.toggle("active", button.dataset.view === view));
   history.replaceState(null, "", `#${view}`);
+  syncReading();
   window.scrollTo({ top:0, behavior:"instant" });
   // Findings and Coverage read whichever run is selected; render on arrival so they are never a
   // stale picture of a run the person has since changed in another view.
@@ -193,11 +195,115 @@ function activateView(view) {
 // What the cloud will do for this account, in a word: the trial's days left, that it ended, or
 // that there is nothing to count (ADR-0011 §3). Never shown to the deployment's owner.
 function planPill(plan) {
-  if (!plan || plan.kind === "owner") return "";
-  if (plan.kind === "paid") return `<span class="journey-status passing" title="On a plan">plan</span>`;
-  if (plan.kind === "lapsed") return `<span class="journey-status failing" title="Cloud runs are for accounts on a plan — write to hello@runtapp.com">trial ended</span>`;
-  const days = plan.daysLeft ?? 0;
-  return `<span class="journey-status ${days <= 3 ? "failing" : "never"}" title="Free trial until ${esc(String(plan.endsAt || "").slice(0, 10))}">trial · ${esc(String(days))} day${days === 1 ? "" : "s"} left</span>`;
+  if (!plan || plan.kind === "owner" || plan.tier === "owner") return "";
+  if (plan.tier === "premium") return `<span class="journey-status passing" title="Premium · up to 10 parallel customers">Premium</span>`;
+  if (plan.tier === "pro" || plan.kind === "paid") return `<span class="journey-status passing" title="Pro plan">Pro</span>`;
+  if (plan.kind === "lapsed") return `<span class="journey-status failing" title="Saved checks still re-run free — upgrade to Pro or Premium for more AI customer tests">Free · upgrade</span>`;
+  const left = Math.max(0, Number(plan.explorationsLimit ?? 1) - Number(plan.explorationsUsed ?? 0));
+  return `<span class="journey-status ${left > 0 ? "passing" : "never"}" title="Free plan: 1 AI customer test + unlimited free check re-runs">${left > 0 ? `Free · ${left} test left` : "Free · checks unlimited"}</span>`;
+}
+
+function setAuthMode(mode = "signin", { titleText = "", subText = "" } = {}) {
+  state.authMode = mode === "register" ? "register" : "signin";
+  const isRegister = state.authMode === "register";
+  for (const tab of document.querySelectorAll(".signin-tab[data-auth-mode]")) {
+    const active = tab.dataset.authMode === state.authMode;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  const title = $("#signin-title");
+  const sub = $("#signin-subtitle");
+  const pw = $("#signin-password");
+  const send = $("#signin-send");
+  const sw = $("#signin-switch");
+  const err = $("#signin-error");
+  if (title) title.textContent = titleText || (isRegister ? "Create your tapp account" : "Sign in to tapp");
+  if (sub) sub.textContent = subText || (isRegister
+    ? "Includes 1 free customer test — plus unlimited free re-runs of every check it saves."
+    : "Welcome back. Pick up your customer tests and saved checks.");
+  if (pw) {
+    pw.autocomplete = isRegister ? "new-password" : "current-password";
+    pw.placeholder = isRegister ? "Create a password (6+ characters)" : "Enter your password";
+  }
+  if (send) send.textContent = isRegister ? "Create free account" : "Sign in";
+  if (sw) {
+    sw.innerHTML = isRegister
+      ? 'Already have an account? <button type="button" class="linklike" data-auth-mode="signin">Sign in</button>'
+      : 'New to tapp? <button type="button" class="linklike" data-auth-mode="register">Create a free account</button>';
+  }
+  if (err) { err.textContent = ""; err.classList.add("hidden"); }
+  $("#signin-form")?.classList.remove("hidden");
+  $("#signin-sent")?.classList.add("hidden");
+  renderTurnstileWidget(isRegister);
+}
+
+let turnstileWidgetId = null;
+let turnstileToken = "";
+let turnstileScriptPromise = null;
+
+function loadTurnstileScript() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (turnstileScriptPromise) return turnstileScriptPromise;
+  turnstileScriptPromise = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    s.async = true;
+    s.defer = true;
+    s.onload = () => resolve(window.turnstile);
+    s.onerror = () => reject(new Error("Could not load verification widget."));
+    document.head.appendChild(s);
+  });
+  return turnstileScriptPromise;
+}
+
+function renderTurnstileWidget(show) {
+  const host = $("#signin-turnstile");
+  const siteKey = state.session?.turnstileSiteKey || "";
+  if (!host) return;
+  if (!show || !siteKey) {
+    host.classList.add("hidden");
+    turnstileToken = "";
+    return;
+  }
+  host.classList.remove("hidden");
+  loadTurnstileScript().then((ts) => {
+    if (!ts || !$("#signin-turnstile") || state.authMode !== "register") return;
+    if (turnstileWidgetId !== null) {
+      try { ts.reset(turnstileWidgetId); } catch {}
+      turnstileToken = "";
+      return;
+    }
+    host.replaceChildren();
+    turnstileWidgetId = ts.render(host, {
+      sitekey: siteKey,
+      theme: "dark",
+      callback: (token) => { turnstileToken = String(token || ""); },
+      "expired-callback": () => { turnstileToken = ""; },
+      "error-callback": () => { turnstileToken = ""; },
+    });
+  }).catch(() => {});
+}
+
+function openAuthModal(mode = "signin", copy = {}) {
+  setAuthMode(mode, copy);
+  state.signInOpen = true;
+  renderAccount();
+  showPrompt();
+  setTimeout(() => $("#signin-email")?.focus(), 50);
+}
+
+function promptSignInForExplore(url = "") {
+  if (url) {
+    try { localStorage.setItem("tapp:pending-explore", url); } catch {}
+  }
+  if (state.sessionEnded) {
+    openAuthModal("signin", { titleText: "Sign in again to explore", subText: "Your Tapp session ended. Sign in to pick up where you left off." });
+    return;
+  }
+  openAuthModal("register", {
+    titleText: "Create a free account to explore",
+    subText: "Includes 1 full AI customer exploration — plus unlimited free reruns of every Flow it creates.",
+  });
 }
 
 function renderAccount() {
@@ -211,22 +317,19 @@ function renderAccount() {
     }
     slot.classList.toggle("hidden", !isPublic);
     if (!isPublic) continue;
-    // A visitor is not offered a sign-in button up front: the cloud is coming soon, and the way
-    // in for an account that already exists sits on that card (ADR-0011 §3).
     slot.innerHTML = session.access === "account"
       ? `<span class="account-email" title="${esc(session.email || "")}">${esc(session.email || "")}</span>${planPill(session.plan)}<button type="button" data-signout>Sign out</button>`
-      : "";
+      : `<button type="button" data-signin>Sign in</button><button type="button" class="primary" data-register>Create account</button>`;
   }
   $("#signin-card")?.classList.toggle("hidden", session.access !== "anonymous" || !state.signInOpen);
   renderSignInOptions();
 }
 
-// The ways in this deployment actually offers. A button with nothing configured behind it is
-// never shown, so the card can never promise a sign-in that cannot happen.
+// OAuth providers (Google, GitHub) when configured. Email + password is always the primary form.
 function renderSignInOptions() {
   const slot = $("#signin-providers");
   if (!slot) return;
-  const providers = (state.session?.signInOptions || []).filter((option) => option.kind !== "email");
+  const providers = (state.session?.signInOptions || []).filter((option) => option.kind !== "email" && option.kind !== "cloudflare");
   slot.innerHTML = providers.map((option) => `<a class="signin-provider ${esc(option.kind)}" href="/auth/${esc(option.kind)}">${providerMark(option.kind)}<span>${esc(option.label)}</span></a>`).join("")
     + (providers.length ? '<div class="signin-or"><span>or</span></div>' : "");
 }
@@ -237,18 +340,46 @@ function providerMark(kind) {
   return "";
 }
 
-async function requestSignInLink(email) {
+async function submitPasswordAuth(email, password) {
   const button = $("#signin-send");
-  if (button) button.disabled = true;
+  const err = $("#signin-error");
+  const isRegister = state.authMode === "register";
+  if (err) { err.textContent = ""; err.classList.add("hidden"); }
+  if (button) { button.disabled = true; button.textContent = isRegister ? "Creating account…" : "Signing in…"; }
   try {
-    await api("/api/auth/link", { method:"POST", body:JSON.stringify({ email }) });
-    $("#signin-form")?.classList.add("hidden");
-    const sent = $("#signin-sent");
-    if (sent) { sent.textContent = `Check your email — a sign-in link is on its way to ${email}. It works once, for 15 minutes.`; sent.classList.remove("hidden"); }
+    const endpoint = isRegister ? "/api/auth/register" : "/api/auth/password";
+    const companyUrl = $("#signin-hp")?.value || "";
+    const siteKey = state.session?.turnstileSiteKey || "";
+    if (isRegister && siteKey && !turnstileToken) {
+      throw new Error("Please complete the human verification check first.");
+    }
+    const payload = isRegister
+      ? { email, password, ...(companyUrl ? { companyUrl } : {}), ...(turnstileToken ? { turnstileToken } : {}) }
+      : { email, password };
+    const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
+    state.signInOpen = false;
+    turnstileToken = "";
+    const pwInput = $("#signin-password");
+    if (pwInput) pwInput.value = "";
+    await refreshSession();
+    await refresh();
+    toast(isRegister ? `Account created — signed in as ${res.email}.` : `Signed in as ${res.email}.`);
+    let pendingExplore = "";
+    try { pendingExplore = localStorage.getItem("tapp:pending-explore") || ""; if (pendingExplore) localStorage.removeItem("tapp:pending-explore"); } catch {}
+    if (pendingExplore) {
+      const input = $("#prompt-input");
+      if (input) input.value = pendingExplore;
+      await startFromPrompt(pendingExplore);
+    }
   } catch (error) {
-    toast(error.message, true);
+    if (isRegister && turnstileWidgetId !== null && window.turnstile) {
+      try { window.turnstile.reset(turnstileWidgetId); } catch {}
+      turnstileToken = "";
+    }
+    if (err) { err.textContent = error.message; err.classList.remove("hidden"); }
+    else toast(error.message, true);
   } finally {
-    if (button) button.disabled = false;
+    if (button) { button.disabled = false; button.textContent = isRegister ? "Create free account" : "Sign in"; }
   }
 }
 
@@ -266,6 +397,8 @@ function applyAccessMode() {
   renderPlatforms();
   renderStudioLink();
   renderSetup();
+  $("#alerts-panel")?.classList.toggle("hidden", session.access === "anonymous");
+  renderChatPrompt();
   if (session.access !== "anonymous" && session.access !== "account") return;
   const signedIn = session.access === "account";
   const accepts = new Set(session.accepts || ["url"]);
@@ -280,12 +413,19 @@ function applyAccessMode() {
     const usable = kind === "url" ? accepts.has("url") : accepts.has(kind);
     button.closest("li")?.classList.toggle("hidden", !usable);
   }
-  $("#selfhost-card")?.classList.remove("hidden");
-  $("#cloud-card")?.classList.toggle("hidden", signedIn);
-  const lead = $("#selfhost-lead");
-  if (lead && state.connectionLost) lead.innerHTML = `<strong>This page could not reach your machine at ${esc(state.connectionLost.origin)}</strong> (${esc(state.connectionLost.reason)}). If Chrome asked to access devices on your local network, allow it and run the command again. Otherwise open the Studio directly on your machine — the same thing, served from there: <a href="${esc(state.connectionLost.launch)}">${esc(state.connectionLost.origin)}</a>.`;
+  // The front page is the prompt and nothing else (owner, 2026-12-08): no command to copy, no
+  // cards to read. What runs on the person's own computer is said when they ask for it.
+  const lost = $("#connecting-note");
+  if (lost && state.connectionLost) {
+    lost.innerHTML = `This page could not reach your computer. If Chrome asked about devices on your local network, allow it — or <a href="${esc(state.connectionLost.launch)}">open tapp on your computer</a>.`;
+    lost.classList.remove("hidden");
+  }
   const input = $("#prompt-input");
-  if (input && !accepts.has("path")) input.placeholder = "A business name or website URL…";
+  if (input && !accepts.has("path")) {
+    if (!state.placeholderCycleStarted) input.placeholder = "Business name, website, or what to test…";
+    startPromptPlaceholderCycle(input);
+  }
+  $("#onboarding-mode-pill")?.classList.add("hidden");
   // Everything that only means something against a source repository: a target to build, a
   // runner, a release gate, a decision. A hosted visitor auditing a URL has none of them, and
   // showing the empty frames makes a working run look like a broken one.
@@ -296,14 +436,9 @@ function applyAccessMode() {
   // refreshSession() runs on every poll, so this must not overwrite a heading the current run
   // already set — that is what made "Website audit" revert to "tapp" when a run finished.
   if (!state.headingOwnedByRun) setHeading("tapp", signedIn ? "Give it a website. If there is a sign-in, I will ask you for a test account and remember it." : "Give it a public website and it will audit the pages read-only.");
-  const note = $("#privacy-note-detail");
-  if (note) note.textContent = signedIn
-    ? "Public websites are explored in the cloud. Test accounts you give tapp are kept encrypted, used only to sign in, and never shown again."
-    : "Public websites are audited read-only in the cloud; nothing is clicked. Sign in to go inside a site from here.";
   $("#actors-panel")?.classList.toggle("hidden", !signedIn);
   $("#journeys-panel")?.classList.toggle("hidden", !signedIn);
   $("#agent-panel")?.classList.toggle("hidden", !signedIn);
-  $("#alerts-panel")?.classList.toggle("hidden", !signedIn);
   $("#admin-nav")?.classList.toggle("hidden", !state.session?.admin);
 }
 
@@ -407,7 +542,7 @@ function renderAdmin() {
 
     <section class="panel section">
       <div class="section-heading compact"><div><p class="eyebrow">Accounts</p><h2>People with a tapp account <i class="zero">${data.accounts.length}</i></h2><p>Test accounts are counted, never shown — tapp cannot show them.</p></div></div>
-      ${data.accounts.length ? data.accounts.map((account) => `<div class="actor-row"><span><strong>${esc(account.email)}</strong>${owner(account.email) ? ' <small class="journey-status passing">owner</small>' : ` ${planPill(account.plan)}`}<br><small>joined ${esc(compactDate(account.createdAt))}${account.lastSeenAt ? ` · last seen ${esc(compactDate(account.lastSeenAt))}` : ""}</small></span><span><small>${account.journeys} journey${account.journeys === 1 ? "" : "s"}${account.failing ? ` · <b class="journey-status failing">${account.failing} failing</b>` : ""}${account.neverRun ? ` · ${account.neverRun} never run` : ""}<br>${account.testAccounts} test account${account.testAccounts === 1 ? "" : "s"} · ${account.tokens} token${account.tokens === 1 ? "" : "s"}</small></span><span class="journey-actions">${owner(account.email) ? "" : `<button class="quiet" type="button" data-plan-account="${esc(account.id)}" data-plan-kind="trial" data-plan-days="30">+30 days</button>${account.plan?.kind === "paid" ? "" : `<button class="quiet" type="button" data-plan-account="${esc(account.id)}" data-plan-kind="paid">Mark paid</button>`}`}</span></div>`).join("") : '<div class="empty">Nobody has signed in yet.</div>'}
+      ${data.accounts.length ? data.accounts.map((account) => `<div class="actor-row"><span><strong>${esc(account.email)}</strong>${owner(account.email) ? ' <small class="journey-status passing">owner</small>' : ` ${planPill(account.plan)}`}<br><small>joined ${esc(compactDate(account.createdAt))}${account.lastSeenAt ? ` · last seen ${esc(compactDate(account.lastSeenAt))}` : ""}</small></span><span><small>${account.journeys} journey${account.journeys === 1 ? "" : "s"}${account.failing ? ` · <b class="journey-status failing">${account.failing} failing</b>` : ""}${account.neverRun ? ` · ${account.neverRun} never run` : ""}<br>${account.testAccounts} test account${account.testAccounts === 1 ? "" : "s"} · ${account.tokens} token${account.tokens === 1 ? "" : "s"}</small></span><span class="journey-actions">${owner(account.email) ? "" : `<button class="quiet" type="button" data-plan-account="${esc(account.id)}" data-plan-kind="trial" data-plan-days="30">+30d</button>${account.plan?.tier === "pro" ? "" : `<button class="quiet" type="button" data-plan-account="${esc(account.id)}" data-plan-kind="pro">Pro</button>`}${account.plan?.tier === "premium" ? "" : `<button class="quiet" type="button" data-plan-account="${esc(account.id)}" data-plan-kind="premium">Premium</button>`}`}</span></div>`).join("") : '<div class="empty">Nobody has signed in yet.</div>'}
     </section>
 
     <section class="panel section">
@@ -425,11 +560,95 @@ function renderAdmin() {
 // which host it points at and when it last delivered, never the URL — anyone holding it can post
 // into that channel.
 async function loadAlerts() {
-  if (state.session?.access !== "account") { state.alerts = null; return; }
-  state.alerts = await api("/api/alerts").catch(() => null);
+  if (state.session?.access !== "account" && state.session?.mode !== "local") { state.alerts = null; state.schedules = []; return; }
+  const [alerts, sched] = await Promise.all([
+    state.session?.access === "account" ? api("/api/alerts").catch(() => null) : Promise.resolve(null),
+    api("/api/schedules").catch(() => ({ schedules: [] })),
+  ]);
+  state.alerts = alerts;
+  state.schedules = Array.isArray(sched?.schedules) ? sched.schedules : [];
+}
+
+function renderSchedules() {
+  const listEl = $("#schedules-list");
+  const datalist = $("#schedule-suggestions");
+  const journeys = state.journeys || [];
+  if (datalist) {
+    const opts = new Map();
+    for (const j of journeys) opts.set(`flow:${j.slug}`, `Saved check (free): ${j.name}`);
+    for (const a of state.audits || []) if (a.url) opts.set(a.url, a.url);
+    for (const e of state.explores || []) if (e.target && /^https?:\/\//i.test(e.target)) opts.set(e.target, e.target);
+    datalist.innerHTML = [...opts.entries()].map(([val, label]) => `<option value="${esc(val)}">${esc(label)}</option>`).join("");
+  }
+  if (listEl) {
+    const rows = state.schedules || [];
+    listEl.innerHTML = rows.map((s) => `<div class="schedule-row">
+      <div>
+        <strong>${esc(s.name || s.url || s.journeySlug)}</strong>
+        <small>${s.journeySlug ? "Saved check (free) · " : ""}${s.url ? `${esc(s.url)} · ` : ""}next run ${esc(compactDate(s.nextRunAt))}</small>
+      </div>
+      <span class="schedule-freq">${esc(s.frequency || "daily")}</span>
+      <span class="schedule-actions">
+        ${s.journeySlug ? `<button class="quiet" type="button" data-run-journey="${esc(s.journeySlug)}">▶ Re-run</button>` : (s.url ? `<button class="quiet" type="button" data-schedule-run-url="${esc(s.url)}">▶ Run</button>` : "")}
+        <button class="quiet" type="button" data-delete-schedule="${esc(s.id)}">Remove</button>
+      </span>
+    </div>`).join("");
+  }
+  const checksSection = $("#saved-checks-section");
+  const checksList = $("#saved-checks-list");
+  if (checksSection && checksList) {
+    const runnable = journeys.filter((j) => j.source !== "reported");
+    checksSection.classList.toggle("hidden", !runnable.length);
+    checksList.innerHTML = runnable.map((j) => {
+      const yamlHref = apiRoute(`/api/journeys/${encodeURIComponent(j.slug)}/yaml`);
+      const lastLabel = j.status ? (j.status.passed ? `passed ${compactDate(j.status.at)}` : `failed ${compactDate(j.status.at)}`) : "ready to re-run";
+      const statusBadge = j.status ? `<span class="journey-status ${j.status.passed ? "passing" : "failing"}">${j.status.passed ? "Passing" : "Failed"}</span>` : "";
+      return `<div class="saved-check-row">
+        <div>
+          <strong>${esc(j.name)} ${statusBadge}</strong>
+          <small>${j.steps || 0} steps${j.url ? ` · ${esc(j.url)}` : ""} · ${esc(lastLabel)}</small>
+        </div>
+        <span class="saved-check-actions">
+          <button class="quiet" type="button" data-run-journey="${esc(j.slug)}">▶ Re-run (free)</button>
+          <button class="quiet" type="button" data-schedule-weekly-flow="${esc(j.slug)}">🗓️ Weekly</button>
+          <a class="saved-check-link" href="${esc(yamlHref)}" download="${esc(j.slug)}.yml" title="Download Playwright Flow YAML">YAML</a>
+          ${j.source === "kept" ? `<button class="quiet" type="button" data-forget-journey="${esc(j.slug)}">Remove</button>` : ""}
+        </span>
+      </div>`;
+    }).join("");
+  }
+}
+
+async function addSchedule(rawTarget, frequency = "daily") {
+  const value = String(rawTarget || "").trim();
+  if (!value) { toast("Enter a website URL or choose a saved check.", true); return; }
+  const isFlow = value.startsWith("flow:");
+  const journeySlug = isFlow ? value.slice(5) : "";
+  const matchedJourney = journeySlug ? (state.journeys || []).find((j) => j.slug === journeySlug) : null;
+  const payload = isFlow
+    ? { journeySlug, name: matchedJourney?.name || journeySlug, url: matchedJourney?.url || "", frequency }
+    : { url: value, frequency };
+  try {
+    const res = await api("/api/schedules", { method: "POST", body: JSON.stringify(payload) });
+    state.schedules = res.schedules || [];
+    const input = $("#schedule-target");
+    if (input) input.value = "";
+    renderSchedules();
+    toast(`Scheduled ${frequency} checks.`);
+  } catch (error) { toast(error.message, true); }
+}
+
+async function deleteSchedule(id) {
+  try {
+    const res = await api(`/api/schedules/${encodeURIComponent(id)}`, { method: "DELETE" });
+    state.schedules = res.schedules || [];
+    renderSchedules();
+    toast("Schedule removed.");
+  } catch (error) { toast(error.message, true); }
 }
 
 function renderAlerts() {
+  renderSchedules();
   const node = $("#alerts-body");
   if (!node) return;
   const alerts = state.alerts;
@@ -439,7 +658,7 @@ function renderAlerts() {
     : "";
   node.innerHTML = alerts?.configured
     ? `<div class="actor-row"><span><strong>Posting to ${esc(alerts.host)}</strong><br><small>set ${esc(compactDate(alerts.updatedAt))}</small></span><span></span><span class="journey-actions"><button class="quiet" type="button" data-alert-test>Send a test</button><button class="quiet" type="button" data-alert-clear>Stop</button></span></div>${last}`
-    : `<form id="alerts-form" class="signin-row"><input id="alert-webhook" type="url" placeholder="https://hooks.slack.com/services/…" required><button class="primary" type="submit">Save</button></form><p class="muted">tapp posts a test message when you save, so you know it works before anything breaks.</p>${last}`;
+    : `<form id="alerts-form" class="signin-row"><input id="alert-webhook" type="url" placeholder="Slack or Discord webhook URL (optional)…" required><button class="secondary" type="submit">Save webhook</button></form>${last}`;
 }
 
 async function saveAlerts(webhook) {
@@ -499,6 +718,34 @@ function renderOwnedLink() {
   slot.classList.toggle("hidden", !show);
   const parts = [brands ? `${brands} brand${brands === 1 ? "" : "s"}` : "", journeys ? `${journeys} journey${journeys === 1 ? "" : "s"}` : ""].filter(Boolean);
   if (show) slot.innerHTML = `<button type="button" class="quiet" data-open-owned>You have ${parts.join(" and ")} — see how they are doing →</button>`;
+}
+
+function startPromptPlaceholderCycle(input) {
+  if (!input || state.placeholderCycleStarted) return;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+  state.placeholderCycleStarted = true;
+  const examples = [
+    "Test checkout on yourshop.com on iPhone",
+    "John Smith sales BigCorp LLC",
+    "Check if a new visitor can book a demo on acme.io",
+    "runtapp.com",
+    "Find broken links or confusing pricing on yourshop.com",
+    "Business name, website, or what to test…",
+  ];
+  let idx = 0;
+  window.setInterval(() => {
+    if (input.value) {
+      input.classList.remove("swapping");
+      return;
+    }
+    input.classList.add("swapping");
+    window.setTimeout(() => {
+      if (input.value) { input.classList.remove("swapping"); return; }
+      input.placeholder = examples[idx % examples.length];
+      idx += 1;
+      input.classList.remove("swapping");
+    }, 220);
+  }, 2800);
 }
 
 function showPrompt() {
@@ -565,6 +812,635 @@ function renderTargets() {
     : "Builds and starts the selected repository web application, then explores it in Chromium.";
 }
 
+function resetVisitActionBar() {
+  state.visitReplay = null;
+  const video = $("#live-replay-video");
+  if (video) {
+    try { video.pause(); } catch { /* ignore */ }
+    video.removeAttribute("src");
+    video.load();
+    video.classList.add("hidden");
+  }
+  const img = $("#live-frame-image");
+  if (img) img.classList.remove("hidden");
+  const bar = $("#visit-action-bar");
+  if (bar) { bar.innerHTML = ""; bar.classList.add("hidden"); }
+}
+
+function renderVisitActionBar() {
+  const bar = $("#visit-action-bar");
+  if (!bar) return;
+  const info = state.visitReplay;
+  if (!info || (!info.recordingUrl && !info.savedFlow && !info.reportUrl)) {
+    bar.innerHTML = "";
+    bar.classList.add("hidden");
+    return;
+  }
+  const parts = [];
+  if (info.recordingUrl) {
+    const label = info.playing ? "⏹ Final screen" : (info.playedOnce ? "↺ Replay video" : "▶ Replay video");
+    parts.push(`<button type="button" class="visit-action-btn ${info.playing ? "playing" : "primary"}" data-toggle-replay>${label}</button>`);
+    parts.push(`<a class="visit-action-link" href="${esc(info.recordingUrl)}" download="${esc(info.recordingName || "customer-test.mp4")}">⬇ Download</a>`);
+  }
+  if (info.savedFlow?.slug) {
+    if (parts.length) parts.push(`<span class="visit-action-sep" aria-hidden="true"></span>`);
+    parts.push(`<button type="button" class="visit-action-btn" data-run-journey="${esc(info.savedFlow.slug)}">🔁 Re-run check (free)</button>`);
+    parts.push(`<button type="button" class="visit-action-btn" data-schedule-weekly-flow="${esc(info.savedFlow.slug)}">🗓️ Schedule weekly</button>`);
+    parts.push(`<a class="visit-action-link subtle" href="${esc(apiRoute(`/api/journeys/${encodeURIComponent(info.savedFlow.slug)}/yaml`))}" download="${esc(info.savedFlow.slug)}.yml" title="Download deterministic Playwright Flow YAML">YAML</a>`);
+  } else if (info.url) {
+    if (parts.length) parts.push(`<span class="visit-action-sep" aria-hidden="true"></span>`);
+    parts.push(`<button type="button" class="visit-action-btn" data-schedule-weekly-url="${esc(info.url)}">🗓️ Schedule weekly</button>`);
+  }
+  if (info.reportUrl) {
+    parts.push(`<a class="visit-action-link subtle" href="${esc(info.reportUrl)}" target="_blank" rel="noreferrer">📄 Report</a>`);
+  }
+  bar.innerHTML = parts.join("");
+  bar.classList.remove("hidden");
+}
+
+function toggleVisitVideo(forcePlay = null) {
+  const info = state.visitReplay;
+  const video = $("#live-replay-video");
+  const img = $("#live-frame-image");
+  if (!info?.recordingUrl || !video) return;
+  const shouldPlay = forcePlay === null ? !info.playing : Boolean(forcePlay);
+  if (shouldPlay) {
+    hideLiveCursor();
+    $("#device-placeholder")?.classList.add("hidden");
+    $("#live-frame-loading")?.classList.add("hidden");
+    if (video.getAttribute("src") !== info.recordingUrl) {
+      video.src = info.recordingUrl;
+      video.load();
+    }
+    video.classList.remove("hidden");
+    img?.classList.add("hidden");
+    if (video.ended || video.currentTime >= (video.duration || 0) - 0.1) video.currentTime = 0;
+    info.playing = true;
+    info.playedOnce = true;
+    video.play().catch(() => { /* user can press native play */ });
+  } else {
+    try { video.pause(); } catch { /* ignore */ }
+    video.classList.add("hidden");
+    img?.classList.remove("hidden");
+    info.playing = false;
+  }
+  renderVisitActionBar();
+}
+
+function setStageMode(mode = "device") {
+  state.stageMode = mode;
+  $("#recon-stage")?.classList.toggle("hidden", mode !== "recon");
+  $("#customer-picker-stage")?.classList.toggle("hidden", mode !== "picker");
+  document.querySelector(".device-stage")?.classList.toggle("hidden", mode !== "device");
+  // While reading a site or running a customer test, the chat docks cleanly as a resizable
+  // right-hand side panel (syncReading) instead of floating over the screen. Choosing a customer
+  // needs the full page, so the chat folds to the corner there.
+  if (mode === "picker") setChatCollapsed(true);
+  else if (mode === "device") { state.readFolded = false; setChatCollapsed(false); }
+  if (mode !== "device") { hideLiveCursor(); resetVisitActionBar(); }
+  syncReading();
+}
+
+function resetRecon(url = "", total = 4) {
+  state.reconHost = (() => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url || "your site"; } })();
+  state.reconTotal = Math.max(1, Number(total) || 4);
+  state.reconNodes = [];
+  state.reconThoughts = [];
+  state.reconDesigning = false;
+  state.reconPick = null;
+  state.readFolded = false;
+  state.railOpen = false;
+  $("#recon-stage").replaceChildren();
+  $("#read-list").replaceChildren();
+  state.reconLog = [];
+  state.reconLook = null;
+  state.reconStarted = Date.now();
+  state.reconStep = ""; state.reconStepAt = Date.now(); state.reconTick = 0;
+  clearInterval(state.reconTimer);
+  state.reconTimer = setInterval(tickRecon, 800);
+  $("#read-steps-log").replaceChildren();
+  setStageMode("recon");
+  renderReconStage();
+}
+
+function updateReconFromJob(job) {
+  if (!job || state.stageMode !== "recon") return;
+  const nodesById = new Map();
+  const thoughts = [];
+  let designing = false;
+  let look = null;
+  for (const entry of job.progress || []) {
+    if (entry.phase === "recon-start" && entry.node?.host) {
+      state.reconHost = entry.node.host;
+      if (entry.node.total) state.reconTotal = entry.node.total;
+    } else if (entry.phase === "recon-look" && entry.node) {
+      // One page at a time: opening the next one starts a clean slate, later news adds to it.
+      look = entry.node.step === "open" || !look ? { ...entry.node } : { ...look, ...entry.node };
+    } else if (entry.phase === "recon-node" && entry.node?.id) {
+      const prev = nodesById.get(entry.node.id) || {};
+      nodesById.set(entry.node.id, { ...prev, ...entry.node });
+    } else if (entry.phase === "recon-thought" && entry.node?.thought) {
+      const prev = nodesById.get(entry.node.id) || {};
+      nodesById.set(entry.node.id, { ...prev, understood: true, thought: entry.node.thought });
+      thoughts.push(entry.node.thought);
+    } else if (entry.phase === "recon-design") {
+      designing = true;
+    }
+  }
+  state.reconNodes = [...nodesById.values()];
+  state.reconThoughts = thoughts;
+  state.reconDesigning = designing;
+  state.reconLook = designing ? null : look;
+  state.reconLog = (job.progress || []).filter((entry) => entry.text);
+  renderReconStage();
+}
+
+const RECON_LEAD = "tapp opens a few pages the way a first-time visitor would and writes down what it makes of each. Then it picks customers to try the site.";
+
+// The page tapp is on before it is done with it, as tapp reports it: opening, seen, its controls,
+// its links. Null once that page is in the list as read.
+function reconOpening() {
+  const look = state.reconLook;
+  return look?.id && look.id === `n${(state.reconNodes || []).length + 1}` ? look : null;
+}
+
+// The pages there is a picture of: the ones read, then the one on screen right now.
+function reconViews() {
+  const nodes = state.reconNodes || [];
+  const opening = reconOpening();
+  return opening?.shot ? [...nodes, { id: opening.id, path: opening.path, shot: opening.shot, controls: opening.count || 0 }] : nodes;
+}
+
+function reconChoosing() {
+  const nodes = state.reconNodes || [];
+  return state.reconDesigning || (nodes.length >= Math.max(1, state.reconTotal || 4) && Boolean(nodes.at(-1)?.understood));
+}
+
+// What tapp is doing this second, in words. `it` is how the page is named where it is said.
+function reconDoing(it) {
+  const look = reconOpening();
+  if (!look) return "";
+  if (look.step === "open") return `Opening ${it}`;
+  if (look.step === "links") return `Checking links · ${look.done} of ${look.total}`;
+  if (look.step === "problems") return "Looking for anything broken or hard to read";
+  if (look.step === "pictures") return "Taking pictures for the report";
+  return look.count ? `Looking at ${look.count} links and buttons` : `Looking at ${it}`;
+}
+
+function reconActivity() {
+  const last = (state.reconNodes || []).at(-1);
+  const look = reconOpening();
+  if (reconChoosing()) return "Choosing who should try it";
+  if (look) return look.step === "open" ? reconDoing(look.path === "/" ? "the home page" : reconPageName(look.path)) : `${reconPageName(look.path)} · ${reconDoing("it").replace(/^./, (letter) => letter.toLowerCase())}`;
+  if (last && !last.understood) return `${reconPageName(last.path)} · writing down what it makes of it`;
+  if (last) return "Going to the next page";
+  return state.reconLook?.step === "start" ? "Starting a browser" : `Opening ${state.reconHost}`;
+}
+
+// What each line of the reading list says. Only real opened pages and the current step appear —
+// never numbered "Page 2 / Page 3" placeholders that expose a fixed count. Subtle dots sit between
+// the current step and "Choose customers to try it" while tapp is still exploring.
+function reconSteps() {
+  const nodes = state.reconNodes || [];
+  const look = reconOpening();
+  const writing = !state.reconDesigning && nodes.length > 0 && !nodes.at(-1).understood;
+  const pageSteps = nodes.map((node, index) => {
+    const name = reconPageName(node.path);
+    const found = node.controls ? `${node.controls} link${node.controls === 1 ? "" : "s"} and buttons found` : "";
+    if (node.understood) return { status: "done", name, note: reconNote(node.thought), said: true };
+    if (writing && index === nodes.length - 1) return { status: "now", name, note: "Writing down what it makes of it" };
+    return { status: "done", name, note: found };
+  });
+  const choosing = reconChoosing();
+  if (!choosing && !writing) {
+    if (look) pageSteps.push({ status: "now", name: reconPageName(look.path), note: reconDoing("it") });
+    else pageSteps.push({ status: "now", name: nodes.length ? "Opening the next page" : "Opening the home page", note: "" });
+  }
+  const finalStep = { status: choosing ? "now" : "later", name: "Choose customers to try it", note: choosing ? "Working out who uses a site like this, and what each of them would come to do." : "", final: true };
+  return { pageSteps, finalStep, showDots: !choosing };
+}
+
+// "/how-it-works.html" is "How it works" to the person whose site it is. An address that is not
+// made of words (an id, a code) is left as it is rather than dressed up.
+function reconPageName(path = "/") {
+  if (path === "/" || /^\/index\.\w+$/.test(path)) return "Home";
+  let slug = path.split("/").filter(Boolean).at(-1) || path;
+  try { slug = decodeURIComponent(slug); } catch { /* shown as it came */ }
+  slug = slug.replace(/\.(?:html?|php|aspx?)$/i, "");
+  if (!/^[\p{L}][\p{L}\d]*(?:[-_ ][\p{L}\d]+)*$/u.test(slug) || /\d{3,}/.test(slug) || slug.length > 48) return path;
+  const words = slug.replace(/[-_]+/g, " ");
+  return words[0].toUpperCase() + words.slice(1);
+}
+
+// The notes come from a model: take the Markdown off, and never end one in the middle of a word.
+function reconNote(text = "") {
+  const note = String(text).replace(/[*_`]+(\S(?:.*?\S)?)[*_`]+/g, "$1").replace(/\s+/g, " ").trim();
+  // The engine stops a note at 200 characters wherever that lands.
+  return String(text).length < 200 || /[.!?…”"')]$/.test(note) ? note : `${note.replace(/\s+\S*$/, "").replace(/[\s,;:–—-]+$/, "")}…`;
+}
+
+const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+
+// Built once per run, then updated in place. This runs on every poll, and rebuilding the markup
+// each time restarted every animation on the page: that was the flashing. Only what changed is
+// touched, so a page appears once, a note appears once, and nothing else moves.
+function renderReconStage() {
+  const hostEl = $("#recon-stage");
+  if (!hostEl || state.stageMode !== "recon") return;
+  const list = $("#read-list");
+  if (!hostEl.querySelector(".read-page")) {
+    hostEl.innerHTML = `
+      <figure class="read-page">
+        <div class="read-bar"><span class="tap-mark" aria-hidden="true"></span><span data-read-now></span><time data-read-time></time></div>
+        <div class="read-shot"><div class="read-eyes" aria-hidden="true"><i></i></div><div class="read-wait"><span data-read-wait></span></div></div>
+        <figcaption><strong data-read-name></strong><span data-read-title></span><span data-read-controls></span></figcaption>
+      </figure>
+      <p class="sr-only" role="status" data-read-status></p>`;
+  }
+  const nodes = state.reconNodes || [];
+  const views = reconViews();
+  const { pageSteps, finalStep, showDots } = reconSteps();
+  renderReconSteps();
+  // The page on the left follows along until the person picks one; picking the newest follows again.
+  // While customers are being chosen there is no page to be on, so it looks back over them all.
+  const shown = state.reconPick != null && views[state.reconPick] ? state.reconPick
+    : reconChoosing() && views.length > 1 ? Math.floor(state.reconTick / 4) % views.length : views.length - 1;
+
+  // Persistent anchor rows (dots + final "Choose customers" step) stay mounted so nothing flashes.
+  let dotsRow = list.querySelector(":scope > li.read-dots-row");
+  let finalRow = list.querySelector(":scope > li.read-final-row");
+  if (!dotsRow) {
+    dotsRow = document.createElement("li");
+    dotsRow.className = "read-dots-row";
+    dotsRow.setAttribute("aria-hidden", "true");
+    dotsRow.innerHTML = '<span class="read-dots"><i></i><i></i><i></i></span>';
+    list.append(dotsRow);
+  }
+  if (!finalRow) {
+    finalRow = document.createElement("li");
+    finalRow.className = "read-final-row";
+    finalRow.innerHTML = '<button type="button" class="read-step"><span class="read-mark" aria-hidden="true"></span><strong></strong><span class="read-note"></span></button>';
+    list.append(finalRow);
+  }
+  const pageItems = [...list.querySelectorAll(":scope > li.read-page-row")];
+  while (pageItems.length > pageSteps.length) pageItems.pop().remove();
+  while (pageItems.length < pageSteps.length) {
+    const item = document.createElement("li");
+    item.className = "read-page-row";
+    item.innerHTML = '<button type="button" class="read-step"><span class="read-mark" aria-hidden="true"></span><strong></strong><span class="read-note"></span></button>';
+    list.insertBefore(item, dotsRow);
+    pageItems.push(item);
+  }
+  pageSteps.forEach((step, index) => {
+    const row = pageItems[index].firstElementChild;
+    const openable = Boolean(views[index]);
+    const cls = `read-step ${step.status}${openable && index === shown ? " shown" : ""}`;
+    if (row.className !== cls) row.className = cls;
+    if (row.disabled === openable) row.disabled = !openable;
+    if (openable) { row.dataset.reconPick = String(index); row.setAttribute("aria-pressed", String(index === shown)); }
+    else { delete row.dataset.reconPick; row.removeAttribute("aria-pressed"); }
+    setText(row.querySelector("strong"), step.name);
+    const note = row.querySelector(".read-note");
+    note.classList.toggle("said", Boolean(step.said));
+    setText(note, step.note);
+  });
+  dotsRow.classList.toggle("hidden", !showDots);
+  const finalBtn = finalRow.firstElementChild;
+  const finalCls = `read-step ${finalStep.status}`;
+  if (finalBtn.className !== finalCls) finalBtn.className = finalCls;
+  finalBtn.disabled = true;
+  setText(finalBtn.querySelector("strong"), finalStep.name);
+  const finalNote = finalBtn.querySelector(".read-note");
+  finalNote.classList.remove("said");
+  setText(finalNote, finalStep.note);
+
+  const node = views[shown];
+  const shot = hostEl.querySelector(".read-shot");
+  setText(hostEl.querySelector("[data-read-wait]"), node && !node.shot ? "No picture of this page" : `Opening ${state.reconHost}`);
+  const src = node?.shot ? assetUrl(node.shot) : "";
+  // One picture per page, kept once loaded, so going back to a page is instant.
+  let image = [...shot.querySelectorAll("img")].find((candidate) => candidate.dataset.src === src);
+  if (src && !image) {
+    image = document.createElement("img");
+    image.dataset.src = src;
+    image.onload = () => { image.dataset.ready = "1"; showReconShot(shot); };
+    image.src = src;
+    shot.append(image);
+  }
+  if (image) image.alt = `${reconPageName(node.path)}, as tapp saw it`;
+  shot.dataset.want = src;
+  showReconShot(shot);
+  const activity = reconActivity();
+  if (activity !== state.reconStep) { state.reconStep = activity; state.reconStepAt = Date.now(); }
+  sayReconNow();
+  setText(hostEl.querySelector("[data-read-name]"), node ? reconPageName(node.path) : "");
+  setText(hostEl.querySelector("[data-read-title]"), node ? `${state.reconHost}${node.path === "/" ? "" : node.path}` : "");
+  setText(hostEl.querySelector("[data-read-controls]"), node?.controls ? `${node.controls} links and buttons` : "");
+  const now = [...pageSteps, finalStep].find((step) => step.status === "now");
+  setText(hostEl.querySelector("[data-read-status]"), now ? `${now.name}.` : "");
+}
+
+function moveReconEyes(shot = $("#recon-stage .read-shot")) {
+  if (!shot) return;
+  const eyes = shot.querySelector(".read-eyes");
+  const outline = eyes.firstElementChild;
+  const look = reconOpening();
+  const image = shot.querySelector("img.on");
+  const src = look?.shot ? assetUrl(look.shot) : "";
+  const matchingFrame = src && shot.dataset.want === src && image?.dataset.src === src && image.naturalWidth;
+  const boxes = matchingFrame && ["see", "controls", "links", "problems"].includes(look.step) ? look.boxes || [] : [];
+  if (!boxes.length) {
+    eyes.classList.remove("on");
+    return;
+  }
+  // Match the screenshot's object-fit: cover and top-center positioning.
+  const frameWidth = shot.clientWidth;
+  const frameHeight = shot.clientHeight;
+  const scale = Math.max(frameWidth / image.naturalWidth, frameHeight / image.naturalHeight);
+  const width = image.naturalWidth * scale;
+  const height = image.naturalHeight * scale;
+  const left = (frameWidth - width) / 2;
+  const visible = boxes.filter((box) => left + (box.x + box.w) * width > 0 &&
+    left + box.x * width < frameWidth && box.y * height < frameHeight);
+  if (!visible.length) {
+    eyes.classList.remove("on");
+    return;
+  }
+  const phase = `${src}#${look.step}`;
+  const previousPhase = eyes.dataset.phase;
+  if (phase !== previousPhase) {
+    eyes.dataset.phase = phase;
+    eyes.dataset.startTick = state.reconTick;
+  }
+  const box = visible[Math.min(state.reconTick - Number(eyes.dataset.startTick), visible.length - 1)];
+  const reset = !eyes.classList.contains("on") || !previousPhase?.startsWith(`${src}#`);
+  if (reset) outline.style.transition = "none";
+  Object.assign(eyes.style, { left: `${left}px`, width: `${width}px`, height: `${height}px` });
+  Object.assign(outline.style, { left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` });
+  if (reset) {
+    void outline.offsetWidth;
+    outline.style.transition = "";
+  }
+  eyes.classList.add("on");
+}
+
+function sayReconNow() {
+  const stage = $("#recon-stage");
+  const slow = Date.now() - state.reconStepAt > 12_000 && !reconChoosing();
+  setText(stage.querySelector("[data-read-now]"), slow ? `${state.reconStep} · this one is slow` : state.reconStep);
+  const seconds = Math.max(0, Math.floor((Date.now() - state.reconStarted) / 1000));
+  setText(stage.querySelector("[data-read-time]"), `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`);
+}
+
+// Between polls the clock still runs and the outline still moves.
+function tickRecon() {
+  if (state.stageMode !== "recon") { clearInterval(state.reconTimer); state.reconTimer = null; return; }
+  if (!$("#recon-stage .read-page")) return;
+  state.reconTick += 1;
+  if (reconChoosing()) renderReconStage();
+  else { moveReconEyes(); sayReconNow(); }
+}
+
+// Every step as it happens, for anyone who wants to watch closely: closed, the row shows the newest
+// one; open, the whole log, kept at its end unless the person has scrolled back to read.
+function renderReconSteps() {
+  const log = $("#read-steps-log");
+  const entries = state.reconLog || [];
+  const began = Date.parse(entries[0]?.at || "");
+  const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 12;
+  for (const entry of entries.slice(log.children.length)) {
+    const item = document.createElement("li");
+    const seconds = Math.max(0, Math.round((Date.parse(entry.at || "") - began) / 1000));
+    if (Number.isFinite(seconds)) {
+      const time = document.createElement("time");
+      time.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+      item.append(time);
+    }
+    const text = document.createElement("span");
+    text.textContent = reconNote(entry.text);
+    item.append(text);
+    log.append(item);
+    if (atEnd) log.scrollTop = log.scrollHeight;
+  }
+  setText($("#read-steps-latest"), reconNote(entries.at(-1)?.text || "Starting…"));
+}
+$("#read-steps").addEventListener("toggle", () => { const log = $("#read-steps-log"); log.scrollTop = log.scrollHeight; });
+
+// Swap only when the wanted picture has arrived, so the old page stays up until the new one is in.
+function showReconShot(shot) {
+  const images = [...shot.querySelectorAll("img")];
+  const wanted = images.find((image) => image.dataset.src === shot.dataset.want);
+  if (!wanted || wanted.dataset.ready) {
+    for (const image of images) image.classList.toggle("on", image === wanted);
+  }
+  moveReconEyes(shot);
+}
+
+// ——— The reading page's three parts ——————————————————————————————————————————————————————————
+// Left: the sidebar, folded to its icons. Middle: the page tapp is on. Right: what tapp makes of
+// it, which is the chat card unfolded into a column, so folding the column gives the card back.
+// All of it applies only while a site is being read and Overview is the view on screen.
+const READ_WIDTH = { base: 400, min: 240, view: 300, fold: 170 };
+
+function isReading() { return state.stageMode === "recon" && state.activeView === "overview"; }
+function isDocked() { return (state.stageMode === "recon" || state.stageMode === "device") && state.activeView === "overview"; }
+
+function syncReading() {
+  const shell = $("#product-shell");
+  const reading = isReading();
+  const docked = isDocked();
+  const was = shell.classList.contains("docked");
+  shell.classList.toggle("docked", docked);
+  shell.classList.toggle("reading", reading);
+  shell.classList.toggle("read-folded", docked && state.readFolded);
+  shell.classList.toggle("rail-open", docked && state.railOpen);
+  const rail = $("#rail-toggle");
+  rail.setAttribute("aria-expanded", String(state.railOpen));
+  rail.setAttribute("aria-label", state.railOpen ? "Collapse sidebar" : "Open sidebar");
+  rail.title = rail.getAttribute("aria-label");
+  // Folded to icons, each button still says what it is.
+  for (const button of $$(".primary-nav [data-view], #change-source")) {
+    if (docked && !state.railOpen) button.title = button.dataset.label ||= button.querySelector(".nav-label")?.textContent.trim() || "";
+    else button.removeAttribute("title");
+  }
+  if (docked) {
+    $("#chat-float").classList.toggle("collapsed", state.readFolded);
+    $("#chat-toggle").setAttribute("aria-expanded", String(!state.readFolded));
+    applyReadWidth();
+  } else if (was) setChatCollapsed(true);
+}
+
+function readWidthLimit() {
+  const rail = $(".sidebar").getBoundingClientRect().width;
+  return Math.max(READ_WIDTH.min, window.innerWidth - rail - READ_WIDTH.view);
+}
+
+function applyReadWidth() {
+  const width = Math.round(Math.min(Math.max(state.readWidth, READ_WIDTH.min), readWidthLimit()));
+  $("#product-shell").style.setProperty("--read-width", `${width}px`);
+  const handle = $("#read-resize");
+  handle.setAttribute("aria-valuemin", String(READ_WIDTH.min));
+  handle.setAttribute("aria-valuemax", String(Math.round(readWidthLimit())));
+  handle.setAttribute("aria-valuenow", String(width));
+  return width;
+}
+
+function setReadWidth(width, { keep = true } = {}) {
+  state.readWidth = width;
+  state.readWidth = applyReadWidth();
+  if (keep) try { localStorage.setItem("tapp:read-width", String(state.readWidth)); } catch { /* storage may be unavailable */ }
+}
+
+function setReadFolded(folded) {
+  state.readFolded = folded;
+  syncReading();
+}
+
+function startReadResize(event) {
+  if (event.button) return;
+  event.preventDefault();
+  const handle = $("#read-resize");
+  const shell = $("#product-shell");
+  const before = state.readWidth;
+  handle.setPointerCapture(event.pointerId);
+  shell.classList.add("resizing");
+  let wanted = before;
+  const move = (e) => { wanted = window.innerWidth - e.clientX; setReadWidth(wanted, { keep: false }); };
+  const done = (e) => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", done);
+    handle.removeEventListener("pointercancel", done);
+    shell.classList.remove("resizing");
+    // Pulled almost shut means "put it away"; it opens again at the width it had.
+    if (e.type === "pointerup" && wanted < READ_WIDTH.fold) { setReadWidth(before); setReadFolded(true); }
+    else setReadWidth(state.readWidth);
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", done);
+  handle.addEventListener("pointercancel", done);
+}
+
+function nudgeReadWidth(event) {
+  const step = event.shiftKey ? 120 : 24;
+  const next = { ArrowLeft: state.readWidth + step, ArrowRight: state.readWidth - step, Home: READ_WIDTH.min, End: readWidthLimit() }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  setReadWidth(next);
+}
+
+const CUSTOMER_PHOTO_FILES = [
+  "maya.jpg",
+  "marcus.jpg",
+  "naomi.jpg",
+  "kenji.jpg",
+  "priya.jpg",
+  "david.jpg",
+  "elena.jpg",
+  "liam.jpg",
+];
+
+function fallbackPortraitUrl(seed = "", idx = 0) {
+  let hash = Math.abs(Number(idx) || 0);
+  for (const ch of String(seed || "")) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  const file = CUSTOMER_PHOTO_FILES[(hash + Math.abs(Number(idx) || 0)) % CUSTOMER_PHOTO_FILES.length];
+  return assetUrl(`/assets/avatars/${file}`);
+}
+
+function resolveCustomerPhoto(avatarUrl, seed = "", idx = 0) {
+  const raw = String(avatarUrl || "").trim();
+  // Only trust real photo URLs (http/https, /assets/..., or raster data URIs); upgrade any legacy
+  // SVG cartoon or redacted `tapp-workspace:` string to one of our photorealistic headshots.
+  if (!raw || !/^(?:https?:\/\/|\/assets\/|data:image\/(?:jpeg|jpg|png|webp);)/i.test(raw)) {
+    return fallbackPortraitUrl(seed, idx);
+  }
+  return assetUrl(raw);
+}
+
+function renderCustomerPickerStage() {
+  const hostEl = $("#customer-picker-stage");
+  if (!hostEl) return;
+  const customers = (state.suggestedCustomers || []).slice(0, 3);
+  const url = state.pickerUrl || state.brand?.url || state.brandOffer || "";
+  const host = (() => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url || "your site"; } })();
+  if (!customers.length || !url) {
+    if (state.stageMode === "picker") setStageMode("device");
+    return;
+  }
+  const playIcon = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 3.2v9.6L12.6 8z"/></svg>`;
+  const lockIcon = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
+  const cards = customers.map((c, idx) => {
+    const deviceLabel = /iphone|mobile|phone/i.test(String(c.device || "")) ? "iPhone" : "Desktop";
+    const avatarSrc = resolveCustomerPhoto(c.avatarUrl, `${c.name || ""} ${c.id || ""}`, idx);
+    const accent = c.accent || ["#60a5fa", "#2dd4bf", "#c084fc"][idx % 3];
+    const desc = c.goal || c.why || "";
+    return `<article class="picker-card" style="--card-accent:${esc(accent)}">
+      <div class="picker-avatar"><img src="${esc(avatarSrc)}" alt="${esc(c.name)}"></div>
+      <div class="picker-body">
+        <div class="picker-name-row"><strong>${esc(c.name)}</strong><span class="picker-device">${esc(deviceLabel)}</span></div>
+        <p>${esc(desc)}</p>
+      </div>
+      <button type="button" class="picker-play" data-watch-customer="${idx}" data-watch-url="${esc(url)}" aria-label="Start ${esc(c.name)}" title="Watch customer test">${playIcon}</button>
+    </article>`;
+  }).join("");
+
+  const customCard = `<article class="picker-card custom-card" data-open-premium="custom" data-premium-url="${esc(url)}" role="button" tabindex="0">
+    <div class="picker-custom-icon" aria-hidden="true">＋</div>
+    <div class="picker-body">
+      <div class="picker-name-row"><strong>Describe your own customer</strong><span class="picker-premium-tag">Premium</span></div>
+      <p>Type any visitor, device, or goal in plain English — tapp will run their exact test.</p>
+    </div>
+    <button type="button" class="picker-play locked" data-open-premium="custom" data-premium-url="${esc(url)}" aria-label="Custom customer (Premium)" title="Unlock with Premium">${lockIcon}</button>
+  </article>`;
+
+  hostEl.innerHTML = `
+    <div class="picker-head">
+      <div>
+        <p class="eyebrow">Ready to watch</p>
+        <h2>Who should try ${esc(host)} first?</h2>
+        <p>Press play on any customer to watch them click through your site live.</p>
+      </div>
+      <button type="button" class="picker-run-all" data-open-premium="parallel" data-premium-url="${esc(url)}">
+        <span>⚡ Run all ${customers.length} at once</span>
+        <span class="picker-premium-tag">Premium</span>
+      </button>
+    </div>
+    <div class="picker-grid">${cards}${customCard}</div>`;
+}
+
+function openPremiumModal({ reason = "parallel", url = "" } = {}) {
+  state.premiumOpen = true;
+  state.premiumContext = { reason, url };
+  const modal = $("#premium-modal");
+  if (!modal) return;
+  const title = $("#premium-title");
+  const sub = $("#premium-subtitle");
+  const confirmed = $("#premium-confirmed");
+  const btn = $("#premium-upgrade-btn");
+  const ownerWrap = $("#premium-owner-wrap");
+  const ownerForm = $("#premium-owner-custom-form");
+  const ownerBypass = $("#premium-owner-bypass");
+  if (title) {
+    title.textContent = reason === "custom" ? "Create custom customers with Premium" : "Run all customers in parallel with Premium";
+  }
+  if (sub) {
+    sub.textContent = reason === "custom"
+      ? "Describe any specific audience, device, or goal in plain English and watch them try your site."
+      : "Launch up to 10 realistic customers at the same time and merge everything they find into one report.";
+  }
+  if (confirmed) { confirmed.textContent = ""; confirmed.classList.add("hidden"); }
+  if (btn) { btn.disabled = false; btn.textContent = "Upgrade to Premium — $99/mo"; }
+  const isOwner = state.session?.admin === true || state.session?.mode === "local";
+  ownerWrap?.classList.toggle("hidden", !isOwner);
+  ownerForm?.classList.toggle("hidden", !(isOwner && reason === "custom"));
+  ownerBypass?.classList.toggle("hidden", !(isOwner && reason === "parallel"));
+  modal.classList.remove("hidden");
+}
+
+function closePremiumModal() {
+  state.premiumOpen = false;
+  $("#premium-modal")?.classList.add("hidden");
+}
+
 // The device frame takes the platform's real shape: a phone is tall, a browser is wide. The stage
 // gives it every pixel it can, so the frame class drives the aspect ratio and the stage the size.
 function renderDeviceChrome() {
@@ -572,10 +1448,15 @@ function renderDeviceChrome() {
   const target = currentTarget();
   $("#device-frame").className = `device-frame ${platform || "ios"}`;
   $("#stage").className = `stage ${platform || "ios"}`;
-  $("#device-feed-label").textContent = platform === "android" ? "Android" : platform === "web" ? "Chromium" : "iPhone";
-  $("#device-meta-device").textContent = platform === "ios" ? ((!state.promptRun && target?.runtime?.surface) || "iOS Simulator")
-    : platform === "android" ? (target?.runtime?.serial || "Android emulator / device")
-    : platform === "web" ? "Local Chromium" : "—";
+  const meta = document.querySelector(".device-meta");
+  const showMeta = Boolean(state.live?.active);
+  meta?.classList.toggle("hidden", !showMeta);
+  if (showMeta) {
+    $("#device-feed-label").textContent = platform === "android" ? "Android" : platform === "web" ? "Live" : "iPhone";
+    $("#device-meta-device").textContent = platform === "ios" ? ((!state.promptRun && target?.runtime?.surface) || "iOS Simulator")
+      : platform === "android" ? (target?.runtime?.serial || "Android emulator / device")
+      : "";
+  }
 }
 
 // The device panel shows whichever real surface exists right now: an interactive session's frame,
@@ -615,10 +1496,10 @@ function renderLiveSession() {
     const waiting = !!state.activeJob && !hasFrame;
     const title = $("#device-placeholder-title");
     const detail = $("#device-placeholder-detail");
-    if (title) title.textContent = waiting ? "Opening the browser…" : "No live feed yet";
+    if (title) title.textContent = waiting ? "Opening the browser…" : "Nothing to show yet";
     if (detail) detail.textContent = waiting
       ? "The first screen appears here as soon as the page is rendered."
-      : "Run a release check or open a live session to see the real application here.";
+      : "When tapp looks at your app, you see what it sees here.";
     if (!state.activeJob) $("#live-screen-title").textContent = hasFrame ? $("#live-screen-title").textContent : "—";
     renderDeviceChrome();
     return;
@@ -699,7 +1580,7 @@ function renderStudioLink() {
 
 function linkFormMarkup() {
   return `<form class="link-form" data-link-form autocomplete="off">
-        <input name="origin" type="url" value="https://app.runtapp.com" aria-label="Studio URL" spellcheck="false">
+        <input name="origin" type="url" value="https://runtapp.com" aria-label="Studio URL" spellcheck="false">
         <input name="token" type="password" placeholder="tapp_… — a token from your Studio, under “Your coding agent”" aria-label="Token" autocomplete="off" required>
         <div class="ask-actions"><button class="primary" type="submit">Connect</button><small>The token is kept on this machine only, readable by you.</small></div>
       </form>`;
@@ -795,7 +1676,7 @@ function renderSetup() {
 
   const targets = `<li class="setup-step"><i>${mark(readyTargets.length > 1, readyTargets.length === 1)}</i><div><h3>What you'll test</h3><p>What this machine has for each kind of app, and the one thing to install when something is missing.</p><ul>${(setup.targets || []).map((t) => `<li><span>${mark(t.ready)}</span><span><strong>${esc(t.label)}</strong>${t.items.map((i) => `<small>${i.ok ? "✓" : "○"} ${esc(i.text)}${i.fix ? ` — ${esc(i.fix)}` : ""}</small>`).join("")}${plan.filter((step) => step.target === t.id && step.state !== "done").map((step) => installButton(step.id)).join("")}</span></li>`).join("")}</ul></div></li>`;
 
-  const account = `<li class="setup-step"><i>${mark(!!setup.link)}</i><div><h3>Your account <small>optional</small></h3><p>${setup.link ? `Journeys run here report to <strong>${esc(setup.link.email || setup.link.origin)}</strong>. <button class="quiet" type="button" data-unlink-studio>Disconnect</button>` : "Link this machine to your account on app.runtapp.com and journeys run here show up there with how they went. Nothing else leaves this machine."}</p>${setup.link ? "" : linkFormMarkup()}</div></li>`;
+  const account = `<li class="setup-step"><i>${mark(!!setup.link)}</i><div><h3>Your account <small>optional</small></h3><p>${setup.link ? `Journeys run here report to <strong>${esc(setup.link.email || setup.link.origin)}</strong>. <button class="quiet" type="button" data-unlink-studio>Disconnect</button>` : "Link this machine to your account on runtapp.com and journeys run here show up there with how they went. Nothing else leaves this machine."}</p>${setup.link ? "" : linkFormMarkup()}</div></li>`;
   steps.innerHTML = runtime + agent + targets + account;
 }
 
@@ -871,15 +1752,21 @@ function renderBrands() {
 
 async function openBrand(slug) {
   const brand = await api(`/api/brands/${encodeURIComponent(slug)}`);
-  state.brand = brand; state.brandOffer = null;
+  state.brand = brand; state.brandOffer = null; state.customerReport = null;
+  const existingAudit = brand.url ? latestAuditFor(state.audits, brand.url) : null;
+  state.suggestedCustomers = Array.isArray(existingAudit?.suggestedCustomers) ? existingAudit.suggestedCustomers : [];
+  state.firstImpressions = Array.isArray(existingAudit?.firstImpressions) ? existingAudit.firstImpressions : [];
   state.promptRun = true; state.promptPlatform = "web";
   showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
   document.querySelector(".device-stage")?.classList.add("hidden");
-  setHeading(brand.name || new URL(brand.url).host, `${brand.surfaces.length} surface${brand.surfaces.length === 1 ? "" : "s"} · last checked ${compactDate(brand.mappedAt)}.`, { owned: true });
+  const totalSurfaces = (brand.surfaces?.length || 0) + (brand.website ? 1 : 0);
+  const host = (() => { try { return brand.url ? new URL(brand.url).host : ""; } catch { return ""; } })();
+  setHeading(brand.name || host || "Business", `${totalSurfaces} surface${totalSurfaces === 1 ? "" : "s"} · last checked ${compactDate(brand.mappedAt)}.`, { owned: true });
   renderBrand();
 }
 
 function renderJourneys() {
+  renderSchedules();
   const node = $("#journeys-list");
   if (!node) return;
   const journeys = state.journeys || [];
@@ -912,13 +1799,13 @@ async function runJourney(slug) {
   const name = String(slug).replace(/^\.tapp\/flows\//, "").replace(/\.ya?ml$/i, "");
   const known = (state.journeys || []).find((j) => j.slug === name);
   state.promptRun = true; state.promptPlatform = "web";
-  showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
-  document.querySelector(".device-stage")?.classList.remove("hidden");
-  setHeading(known?.name || name, "Replaying the journey exactly as kept.", { owned: true });
+  resetVisitActionBar();
+  showProduct(); activateView("overview"); setStageMode("device"); renderDeviceChrome(); renderChat();
+  setHeading(known?.name || name, "Re-running saved check for free — exact recorded steps, no AI.", { owned: true });
   const result = await runOperation("run-flow", { name }, { input: name });
   if (result?.kind === "self-host") { answerSelfHost(result); return; }
   if (result?.kind === "journey") {
-    pushLine({ kind: "summary", tone: result.passed ? "ready" : "blocked", pill: result.passed ? "Passed" : "Failed", text: `${result.name}: ${result.executed}/${result.total} steps${result.failed ? `, ${result.failed} failed` : ""}.` });
+    pushLine({ kind: "summary", tone: result.passed ? "ready" : "blocked", pill: result.passed ? "✓ Saved check passed" : "× Saved check failed", text: `${result.name}: ${result.executed}/${result.total} steps${result.failed ? `, ${result.failed} failed` : ""}.` });
     renderChat();
     await loadJourneys(); renderJourneys();
   }
@@ -927,7 +1814,7 @@ async function runJourney(slug) {
 async function forgetJourney(slug) {
   await api(`/api/journeys/${encodeURIComponent(slug)}`, { method:"DELETE" });
   await loadJourneys(); renderJourneys();
-  toast("Forgot that journey.");
+  toast("Saved check removed.");
 }
 
 // A run that got somewhere is worth keeping: offer it in the chat, with a name to edit.
@@ -1014,7 +1901,7 @@ function renderRuns() {
       : report.gate?.outcome === "inconclusive" || report.inconclusive ? "inconclusive"
       : report.gate?.outcome === "pass" ? "ready" : "completed";
     return `<button class="run-row ${selected}" data-run-id="${esc(run.id)}"><span class="run-status ${esc(status)}">${failed ? "×" : report ? "✓" : "…"}</span><span><strong>${esc(report?.headline || `Release run ${run.id.slice(-8)}`)}</strong><small>${compactDate(run.createdAt)} · ${esc(pretty(report?.platform || "unknown"))}</small></span><em>${esc(pretty(status))}</em></button>`;
-  }).join("") : '<div class="empty">No runs yet. Run a release check, or audit a website above.</div>';
+  }).join("") : '<div class="empty">No runs yet. Explore a website to see its report here.</div>';
   const chosen = runs.find((run) => run.id === state.selectedRunId) || runs[0];
   if (chosen) state.selectedRunId = chosen.id;
   renderRunDetail(chosen);
@@ -1040,7 +1927,20 @@ function renderRunDetail(run) {
   if (run.kind === "explore") {
     const e = run.explore;
     const report = e.report || {};
-    $("#run-detail").innerHTML = `<div class="run-detail-head"><div><p class="eyebrow">${esc(report.inconclusive ? "INCONCLUSIVE" : "EXPLORATION")}</p><h2>${esc(report.headline || `Explored ${e.target || e.platform}`)}</h2><small><code>${esc(e.id)}</code> · ${compactDate(e.createdAt)} · an observation, not a release decision</small></div>${evidenceLink(e.id, "Visual report")}</div><div class="run-stats"><div><strong>${report.screensExplored || 0}</strong><small>screens</small></div><div><strong>${report.actionsPerformed || 0}</strong><small>actions</small></div><div><strong>${report.findingCounts?.total ?? (report.findings || []).length}</strong><small>findings</small></div></div><h3>Findings</h3>${(report.findings || []).length ? `<ul class="detail-list">${report.findings.slice(0, 40).map((f) => `<li><b>${esc(f.severity)}</b> · ${esc(f.title)}${f.screen ? ` <small>on ${esc(f.screen)}</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">No findings surfaced in the exercised surfaces.</p>'}${detailLists(report)}`;
+    const isVisit = report.kind === "tapp-customer-visit";
+    const impressions = Array.isArray(report.firstImpressions) ? report.firstImpressions : [];
+    const impressionHtml = impressions.length
+      ? `<h3>Friction &amp; growth ideas</h3><ul class="detail-list">${impressions.slice(0, 20).map((item) => `<li><b>${esc(item.layer === "friction" ? "friction" : "growth")}</b> · ${esc(item.title)}${item.detail ? ` — <small>${esc(item.detail)}</small>` : ""}${item.recommendation ? `<br><small>Try this: ${esc(item.recommendation)}</small>` : ""}</li>`).join("")}</ul>`
+      : "";
+    const videoSlotId = `run-detail-video-${e.id.replace(/[^A-Za-z0-9_-]/g, "")}`;
+    $("#run-detail").innerHTML = `<div class="run-detail-head"><div><p class="eyebrow">${esc(isVisit ? "CUSTOMER TEST" : report.inconclusive ? "INCONCLUSIVE" : "EXPLORATION")}</p><h2>${esc(report.headline || `Explored ${e.target || e.platform}`)}</h2><small><code>${esc(e.id)}</code> · ${compactDate(e.createdAt)}</small></div>${evidenceLink(e.id, "Visual report")}</div><div id="${esc(videoSlotId)}"></div>${report.summary ? `<p class="muted read-only-note">${esc(report.summary)}</p>` : ""}<div class="run-stats"><div><strong>${report.screensExplored || 0}</strong><small>screens</small></div><div><strong>${report.actionsPerformed || 0}</strong><small>actions</small></div><div><strong>${report.findingCounts?.total ?? (report.findings || []).length}</strong><small>broken</small></div>${isVisit ? `<div><strong>${impressions.length}</strong><small>friction &amp; ideas</small></div>` : ""}</div><h3>${isVisit ? "What's broken" : "Findings"}</h3>${(report.findings || []).length ? `<ul class="detail-list">${report.findings.slice(0, 40).map((f) => `<li><b>${esc(f.severity)}</b> · ${esc(f.title)}${f.detail ? ` — <small>${esc(f.detail)}</small>` : f.screen ? ` <small>on ${esc(f.screen)}</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken found in this customer test.</p>'}${impressionHtml}${detailLists(report)}`;
+    api(`/api/captures/${encodeURIComponent(e.id)}/files`).then((files) => {
+      if (!files?.recording) return;
+      const slot = document.getElementById(videoSlotId);
+      if (!slot) return;
+      const href = captureUrl(e.id, files.recording);
+      slot.innerHTML = `<div class="run-detail-video"><video controls playsinline preload="metadata" src="${esc(href)}"></video><div class="run-detail-video-bar"><span>Recorded customer test</span><a href="${esc(href)}" download="${esc(e.id)}-${esc(files.recording)}">⬇ Download video</a></div></div>`;
+    }).catch(() => {});
     return;
   }
   if (!run.report) { $("#run-detail").innerHTML = '<div class="empty">Select a completed run to inspect its evidence.</div>'; return; }
@@ -1259,6 +2159,108 @@ async function loadCoverage(id) {
 }
 
 // ---- tapp chat: the engine's progress log, rendered as a transcript -------------------------
+// An agent writes a little Markdown; a person should read a list as a list and bold as bold, not
+// as dashes and asterisks run into one paragraph. Escaped first, so only these few marks ever
+// become markup: paragraphs, bullet and numbered lists, a heading line, bold, code and links.
+function inline(text = "") {
+  return esc(text)
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, lead, url) => `${lead}<a href="${url}" target="_blank" rel="noreferrer">${url.replace(/^https?:\/\//, "").replace(/\/$/, "")}</a>`);
+}
+function said(text = "") {
+  const blocks = [];
+  let list = null;
+  const close = () => { if (list) { blocks.push(`<${list.tag}>${list.items.map((item) => `<li>${item}</li>`).join("")}</${list.tag}>`); list = null; } };
+  let para = [];
+  const flush = () => { if (para.length) { blocks.push(`<p>${para.join("<br>")}</p>`); para = []; } };
+  for (const rawLine of String(text).split("\n")) {
+    const line = rawLine.trim();
+    const bullet = line.match(/^[-*•]\s+(.*)$/);
+    const numbered = line.match(/^\d+[.)]\s+(.*)$/);
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    if (!line) { flush(); close(); continue; }
+    if (bullet || numbered) {
+      flush();
+      const tag = bullet ? "ul" : "ol";
+      if (list && list.tag !== tag) close();
+      if (!list) list = { tag, items: [] };
+      list.items.push(inline((bullet || numbered)[1]));
+      continue;
+    }
+    if (rawLine.match(/^\s{2,}\S/) && list) { list.items[list.items.length - 1] += `<br>${inline(line)}`; continue; }
+    close();
+    if (heading) { flush(); blocks.push(`<p><b>${inline(heading[1])}</b></p>`); continue; }
+    para.push(inline(line));
+  }
+  flush(); close();
+  return `<div class="md">${blocks.join("")}</div>`;
+}
+
+const ACTIVITY_ICONS = {
+  web: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c1.9 1.8 1.9 10.6 0 12.4M8 1.8c-1.9 1.8-1.9 10.6 0 12.4"/></svg>',
+  search: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14" stroke-linecap="round"/></svg>',
+  tap: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M3.5 2.5 12.5 7.5 8.5 8.8 7 13z"/></svg>',
+  tool: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2a3.5 3.5 0 0 1-7 0v-2zM8 11v2.5"/></svg>',
+  terminal: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1.8"/><path d="M5 6.5 7 8 5 9.5M8.5 9.5H11"/></svg>',
+  note: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M3 4h10M3 8h7M3 12h5"/></svg>',
+};
+const ACTIVITY_CHEV = '<svg class="chat-activity-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4.5 9.5 8 6 11.5"/></svg>';
+
+function activityIconKind(entry) {
+  const t = String(entry?.text || "");
+  if (entry?.kind === "behind") return /bash|shell|command|run /i.test(t) ? "terminal" : "tool";
+  if (!/nothing (?:will be|was) clicked/i.test(t) && /\b(?:tapped|clicked|pressed|tap)\b/i.test(t)) return "tap";
+  if (/searching|checking|probing|finding|found \d+ surface/i.test(t)) return "search";
+  if (/opened|opening|explored|audited|http|https|surface|website|app store|instagram|youtube/i.test(t)) return "web";
+  return "note";
+}
+
+function groupIconKind(items) {
+  const texts = items.map((i) => String(i.text || ""));
+  if (items.some((i) => i.kind === "behind")) return "tool";
+  if (texts.some((t) => !/nothing (?:will be|was) clicked/i.test(t) && /\b(?:tapped|clicked|pressed)\b/i.test(t))) return "tap";
+  if (texts.some((t) => /^(?:Explored|Audited|Opened|Opening) /i.test(t) || /https?:\/\//i.test(t))) return "web";
+  return activityIconKind(items.at(-1));
+}
+
+function activityGroupLabel(items, { active = false } = {}) {
+  const texts = items.map((i) => String(i.text || "").trim()).filter(Boolean);
+  if (!texts.length) return active ? "Working…" : "Activity";
+  if (texts.length === 1) return texts[0];
+  const exploredPages = texts.filter((t) => /^(?:Explored|Audited) https?:\/\//i.test(t)).length;
+  const openedPages = texts.filter((t) => /^Opened \//i.test(t)).length;
+  const taps = texts.filter((t) => /tapped|clicked|pressed/i.test(t)).length;
+  const tools = items.filter((i) => i.kind === "behind").length;
+  const surfaces = texts.filter((t) => /^(?:Website|App Store|Google Play|YouTube|Instagram|X|TikTok|Facebook|LinkedIn)/i.test(t)).length;
+  if (active) return texts.at(-1);
+  if (exploredPages > 0) return `Explored ${exploredPages} page${exploredPages === 1 ? "" : "s"}`;
+  if (surfaces > 0) return `Checked ${surfaces} surface${surfaces === 1 ? "" : "s"}`;
+  if (taps > 0) return taps === 1 ? texts.find((t) => /tapped|clicked|pressed/i.test(t)) : `Clicked ${taps} controls`;
+  if (openedPages > 0) return `Opened ${openedPages} screen${openedPages === 1 ? "" : "s"} · ${texts.find((t) => /^Opened \//i.test(t))}`;
+  if (tools > 0) return `Used ${tools} tool${tools === 1 ? "" : "s"}`;
+  return `${texts.length} steps`;
+}
+
+function renderActivityGroup(group, key, { active = false } = {}) {
+  const items = group.filter((i) => String(i.text || "").trim());
+  if (!items.length) return "";
+  const label = activityGroupLabel(items, { active });
+  const iconKind = groupIconKind(items);
+  const iconHtml = active
+    ? '<span class="chat-activity-ico"><span class="mini-spin"></span></span>'
+    : `<span class="chat-activity-ico">${ACTIVITY_ICONS[iconKind] || ACTIVITY_ICONS.web}</span>`;
+  const isOpen = state.openActivities?.has(key) ? " open" : "";
+  const rows = items.map((item) => {
+    const k = activityIconKind(item);
+    const body = item.kind === "behind"
+      ? `<code>${esc(item.text)}</code>`
+      : `<span>${esc(item.text)}${item.detail ? `<em>${esc(item.detail)}</em>` : ""}</span>`;
+    return `<div class="chat-activity-item"><span class="chat-activity-ico">${ACTIVITY_ICONS[k] || ACTIVITY_ICONS.note}</span>${body}</div>`;
+  }).join("");
+  return `<details class="chat-activity" data-activity-key="${esc(key)}"${isOpen}><summary>${iconHtml}<span class="chat-activity-label">${esc(label)}</span>${ACTIVITY_CHEV}</summary><div class="chat-activity-list">${rows}</div></details>`;
+}
+
 function renderChat() {
   const node = $("#chat-transcript");
   // While an ask is on screen the transcript is rebuilt on every poll, and rebuilding it throws
@@ -1269,24 +2271,98 @@ function renderChat() {
   const openKeep = node.querySelector("#chat-keep");
   if (openKeep && state.pendingKeep && openKeep.dataset.capture === state.pendingKeep.captureId && !state.activeJob) return;
   const stickToBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 24;
-  const lines = state.transcript.map((entry) => {
-    if (entry.kind === "shots") return `<div class="chat-shots">${entry.shots.map((shot) => `<a href="${esc(shot.href)}" target="_blank" rel="noreferrer" title="${esc(shot.caption)}"><img src="${esc(shot.src)}" alt="${esc(shot.caption)}"></a>`).join("")}</div>`;
-    if (entry.kind === "attachments") return `<div class="chat-attachments">${entry.items.map((item) => `<a href="${esc(item.href)}" target="_blank" rel="noreferrer"><span>${item.icon}</span>${esc(item.label)}</a>`).join("")}</div>`;
-    if (entry.kind === "summary") return `<div class="chat-summary ${esc(entry.tone)}"><span class="chat-pill">${esc(entry.pill)}</span><p>${esc(entry.text)}</p></div>`;
-    if (entry.kind === "finding") return `<div class="chat-line finding ${esc(entry.severity)}"><span class="chat-icon">${entry.icon}</span><span>${esc(entry.text)}</span></div>`;
-    if (entry.kind === "progress") return "";
-    return `<div class="chat-line ${esc(entry.kind || "")}"><span class="chat-icon">${entry.icon || "•"}</span><span>${esc(entry.text)}${entry.detail ? ` <em>— ${esc(entry.detail)}</em>` : ""}</span></div>`;
-  }).join("") + renderAskCard() + renderKeepCard() + (state.activeJob && !state.pendingInput ? '<div class="chat-line typing"><span class="chat-icon">✨</span><span>tapp is working<i>…</i></span></div>' : "");
+  // Group consecutive tool-call / activity steps into ChatGPT/Claude-style expandable rows.
+  const blocks = [];
+  let activityBuf = [];
+  let groupSeq = 0;
+  const flushActivity = (isLast = false) => {
+    if (!activityBuf.length) return;
+    groupSeq += 1;
+    const key = `${state.transcriptSource || "t"}-${groupSeq}`;
+    blocks.push(renderActivityGroup(activityBuf, key, { active: isLast && !!state.activeJob && !state.pendingInput }));
+    activityBuf = [];
+  };
+  for (const entry of state.transcript) {
+    if (entry.kind === "progress") continue;
+    if (entry.kind === "step" || entry.kind === "behind") {
+      activityBuf.push(entry);
+      continue;
+    }
+    flushActivity(false);
+    if (entry.kind === "shots") blocks.push(`<div class="chat-shots">${entry.shots.map((shot) => `<a href="${esc(shot.href)}" target="_blank" rel="noreferrer" title="${esc(shot.caption)}"><img src="${esc(shot.src)}" alt="${esc(shot.caption)}"></a>`).join("")}</div>`);
+    else if (entry.kind === "attachments") blocks.push(`<div class="chat-attachments">${entry.items.map((item) => `<a href="${esc(item.href)}" target="_blank" rel="noreferrer"><span>${item.icon}</span>${esc(item.label)}</a>`).join("")}</div>`);
+    else if (entry.kind === "summary") blocks.push(`<div class="chat-summary ${esc(entry.tone)}"><span class="chat-pill">${esc(entry.pill)}</span>${said(entry.text)}</div>`);
+    else if (entry.kind === "finding") blocks.push(`<div class="chat-line finding ${esc(entry.severity)}"><span class="chat-icon">${entry.icon}</span><span>${esc(entry.text)}</span></div>`);
+    else blocks.push(`<div class="chat-line ${esc(entry.kind || "")}"><span class="chat-icon">${entry.icon || "•"}</span><span>${entry.kind === "agent" ? said(entry.text) : esc(entry.text)}${entry.detail ? ` <em>— ${esc(entry.detail)}</em>` : ""}</span></div>`);
+  }
+  flushActivity(true);
+  const lines = blocks.join("") + renderAskCard() + renderClaudeCard() + renderKeepCard() + ((state.activeJob && !state.pendingInput) || state.chatBusy ? '<div class="chat-line typing"><span class="chat-icon">✨</span><span>tapp is thinking<i>…</i></span></div>' : "");
   node.innerHTML = lines;
   if (stickToBottom) node.scrollTop = node.scrollHeight;
   renderChatPrompt();
   const progress = [...state.transcript].reverse().find((entry) => entry.kind === "progress");
-  $("#chat-status").textContent = state.activeJob ? (progress ? `${progress.current}/${progress.total} actions${progress.states != null ? ` · ${progress.states} screens` : ""}` : "working…") : state.transcript.length > 1 ? "done" : "ready";
+  $("#chat-status").textContent = state.chatBusy ? "thinking…" : state.activeJob ? (progress ? `${progress.current}/${progress.total} actions${progress.states != null ? ` · ${progress.states} screens` : ""}` : "working…") : state.transcript.length > 1 ? "done" : "ready";
 }
 
 // The desktop app's prompt, in the chat: Submit, Use defaults, Skip, Don't ask again. Secure
 // fields are password inputs; nothing typed here is echoed into the transcript, and "remember"
 // keeps it in the encrypted actor store so the next run starts signed in.
+// ——— Sign in with Claude, in the chat (ADR-0012) ————————————————————————————————————————————
+// The agent works on the owner's own Claude plan. When Claude is not signed in yet, the chat says
+// so in one line with one button, keeps the message, and sends it the moment the sign-in is done.
+function askAgent(prompt) {
+  runOperation("agent", { prompt, thread: "studio" }, { input: prompt }).catch((error) => {
+    if (error.signIn !== "claude") { toast(error.message, true); return; }
+    state.transcriptKind = "agent";
+    state.transcript.push({ at: new Date().toISOString(), kind: "you", icon: "🧑", text: prompt });
+    state.claudeSignIn = { prompt, status: "offer" };
+    renderChat();
+  });
+}
+
+async function signInWithClaude() {
+  const pending = state.claudeSignIn;
+  if (!pending) return;
+  // Opened now, while the click still counts as the person's, so the browser does not block it.
+  const tab = window.open("about:blank", "_blank");
+  try {
+    const started = await api("/api/engines/claude/sign-in", { method: "POST", body: "{}" });
+    if (started.alreadySignedIn) { tab?.close(); return claudeSignedIn(); }
+    state.claudeSignIn = { ...pending, status: "waiting", url: started.url };
+    if (tab) tab.location.href = started.url;
+    renderChat();
+    const poll = async () => {
+      if (state.claudeSignIn?.status !== "waiting") return;
+      const now = await api("/api/engines/claude/sign-in").catch(() => null);
+      if (now?.signedIn) return claudeSignedIn();
+      if (now && !now.pending) { state.claudeSignIn = { ...state.claudeSignIn, status: "offer" }; renderChat(); return; }
+      setTimeout(poll, 1500);
+    };
+    setTimeout(poll, 1500);
+  } catch (error) {
+    tab?.close();
+    toast(error.message, true);
+  }
+}
+
+async function claudeSignedIn() {
+  const prompt = state.claudeSignIn?.prompt;
+  state.claudeSignIn = null;
+  state.engines = await api("/api/engines").catch(() => state.engines);
+  state.transcript.push({ at: new Date().toISOString(), kind: "agent", icon: "✅", text: "Signed in with Claude. I work on your own Claude plan, right here on your computer." });
+  renderChat();
+  if (prompt) askAgent(prompt);
+}
+
+function renderClaudeCard() {
+  const pending = state.claudeSignIn;
+  if (!pending) return "";
+  const body = pending.status === "waiting"
+    ? `<span>Approve in the Claude tab that opened — I'll start the moment you do. <a href="${esc(pending.url)}" target="_blank" rel="noreferrer">Open it again</a></span>`
+    : `<span>I work through your own Claude plan, right here on your computer. Sign in once and I'll get started.</span>`;
+  return `<div class="chat-ask chat-signin"><div class="chat-ask-head"><span class="chat-icon">✳️</span>${body}</div>${pending.status === "waiting" ? "" : `<div class="ask-actions"><button type="button" class="primary" data-claude-signin>Sign in with Claude</button></div>`}</div>`;
+}
+
 function renderAskCard() {
   const ask = state.pendingInput;
   if (!ask) return "";
@@ -1323,6 +2399,17 @@ function setChatCollapsed(collapsed) {
   try { localStorage.setItem("tapp:chat-collapsed", collapsed ? "1" : "0"); } catch { /* storage may be unavailable */ }
 }
 
+function setChatExpanded(expanded) {
+  state.chatExpanded = expanded;
+  $("#chat-float").classList.toggle("expanded", expanded);
+  const button = $("#chat-expand");
+  button.setAttribute("aria-pressed", String(expanded));
+  button.setAttribute("aria-label", expanded ? "Make chat smaller" : "Expand chat");
+  button.title = button.getAttribute("aria-label");
+  if (expanded) setChatCollapsed(false);
+  try { localStorage.setItem("tapp:chat-expanded", expanded ? "1" : "0"); } catch { /* storage may be unavailable */ }
+}
+
 function pushLine(entry) { state.transcript.push({ at: new Date().toISOString(), ...entry }); }
 
 // ——— Your agent (ADR-0012) ———————————————————————————————————————————————————————————————————
@@ -1338,14 +2425,51 @@ function renderChatPrompt() {
   if (!form) return;
   const engine = selectedEngine();
   const local = state.session?.mode === "local";
-  form.classList.toggle("hidden", !(local && engine?.usable && engine?.drives));
+  const hostedAccount = state.session?.access === "account";
+  const claudeToSignIn = (state.engines?.engines || []).some((e) => e.id === "claude" && e.state === "warning" && e.billing !== "api-key");
+  const canChat = hostedAccount || (local && ((engine?.usable && engine?.drives) || claudeToSignIn));
+  form.classList.toggle("hidden", !canChat);
   const input = $("#chat-prompt-input");
   const send = $("#chat-prompt-send");
   const stop = $("#chat-prompt-stop");
-  const busy = !!state.activeJob;
-  if (input) input.disabled = busy;
+  const busy = !!state.activeJob || !!state.chatBusy;
+  if (input) {
+    input.disabled = busy;
+    input.placeholder = isReading() && busy ? "Ask when tapp is done" : hostedAccount ? "Ask tapp about this run…" : "Message tapp…";
+  }
   if (send) send.disabled = busy;
-  if (stop) stop.classList.toggle("hidden", !(busy && state.activeOperation === "agent"));
+  if (stop) stop.classList.toggle("hidden", !(state.activeJob && state.activeOperation === "agent"));
+}
+
+async function sendHostedChat(prompt) {
+  state.chatBusy = true;
+  pushLine({ kind: "you", icon: "🧑", text: prompt });
+  renderChat();
+  renderChatPrompt();
+  try {
+    const history = (state.transcript || [])
+      .filter((e) => e.kind === "you" || e.kind === "agent" || e.kind === "summary")
+      .slice(-8)
+      .map((e) => ({ role: e.kind === "you" ? "user" : "assistant", text: e.text || "" }));
+    const res = await api("/api/operations/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        message: prompt,
+        context: {
+          url: state.pickerUrl || state.brand?.url || state.brandOffer || "",
+          report: state.customerReport || null,
+          history,
+        },
+      }),
+    });
+    pushLine({ kind: "agent", icon: "💬", text: res.reply || "Done." });
+  } catch (error) {
+    pushLine({ kind: "warning", icon: "⚠️", text: error.message || "Could not answer right now." });
+  } finally {
+    state.chatBusy = false;
+    renderChat();
+    renderChatPrompt();
+  }
 }
 
 async function loadEngines() {
@@ -1403,11 +2527,14 @@ function syncTranscriptFromJob(name, job) {
     else state.transcript = [first];
     state.transcriptKind = name === "agent" ? "agent" : "run";
     state.transcriptSource = job.id;
+    state.transcriptProgressCount = 0;
     state.shotScreens = new Set();
     state.lastShotAt = 0;
   }
-  const seen = state.transcript.filter((entry) => entry.source === job.id).length;
-  for (const entry of job.progress.slice(seen)) {
+  const seen = state.transcriptProgressCount || 0;
+  const fresh = (job.progress || []).slice(seen);
+  state.transcriptProgressCount = seen + fresh.length;
+  for (const entry of fresh) {
     const line = narrate(entry, { platform: currentPlatform() });
     state.transcript.push({ ...(line || { kind: "step", icon: "•", text: "" }), at: entry.at, source: job.id });
     if (line && line.kind !== "progress") {
@@ -1415,22 +2542,222 @@ function syncTranscriptFromJob(name, job) {
       if (last && last.text === line.text && last.kind !== "shots") state.transcript.splice(-1, 1);
     }
     if (entry.screen) keepShot(entry.screen);
+    if (entry.phase === "agent-shot" && entry.shot) {
+      queueStageShot(entry.shot, entry.cursor || null);
+      const line = state.transcript.at(-1);
+      if (line?.kind === "shots") line.shots = line.shots.map((shot) => ({ ...shot, src: assetUrl(shot.src), href: assetUrl(shot.href) }));
+    }
   }
+}
+
+// Smooth native customer cursor overlay + frame queue. The mouse appears ONLY while gliding to
+// click or type, fires a snappy press + ripple ring on arrival, and fades out cleanly when idle
+// so screenshots stay uncluttered and the cursor never looks frozen or teleporting.
+const liveCursorState = {
+  visible: false,
+  x: null,
+  y: null,
+  idleTimer: null,
+  clickTimer: null,
+  queue: [],
+  playing: false,
+  runToken: 0,
+};
+
+function hideLiveCursor({ resetQueue = false } = {}) {
+  clearTimeout(liveCursorState.idleTimer);
+  clearTimeout(liveCursorState.clickTimer);
+  liveCursorState.idleTimer = null;
+  liveCursorState.clickTimer = null;
+  liveCursorState.visible = false;
+  if (resetQueue) {
+    liveCursorState.runToken += 1;
+    liveCursorState.queue = [];
+    liveCursorState.playing = false;
+    liveCursorState.x = null;
+    liveCursorState.y = null;
+  }
+  const actor = $("#live-cursor-actor");
+  const ripple = $("#live-cursor-ripple");
+  if (actor) actor.classList.remove("visible", "clicking");
+  if (ripple) ripple.classList.remove("pulse");
+}
+
+function renderedImageRect(img) {
+  const boxW = img?.clientWidth || 0;
+  const boxH = img?.clientHeight || 0;
+  const natW = img?.naturalWidth || 0;
+  const natH = img?.naturalHeight || 0;
+  if (!boxW || !boxH || !natW || !natH) return { left: 0, top: 0, width: boxW, height: boxH };
+  const scale = Math.min(boxW / natW, boxH / natH);
+  const width = natW * scale;
+  const height = natH * scale;
+  // Matches `.device-screen > #live-frame-image { object-fit: contain; object-position: top center; }`.
+  return { left: (boxW - width) / 2, top: 0, width, height };
+}
+
+function preloadShot(url) {
+  return new Promise((resolve) => {
+    const loader = new Image();
+    let settled = false;
+    const done = () => { if (!settled) { settled = true; resolve(loader); } };
+    const timer = setTimeout(done, 900);
+    loader.onload = () => {
+      if (typeof loader.decode === "function") loader.decode().then(() => { clearTimeout(timer); done(); }, () => { clearTimeout(timer); done(); });
+      else { clearTimeout(timer); done(); }
+    };
+    loader.onerror = () => { clearTimeout(timer); done(); };
+    loader.src = url;
+  });
+}
+
+function scheduleCursorIdleHide(delayMs = 550) {
+  clearTimeout(liveCursorState.idleTimer);
+  liveCursorState.idleTimer = setTimeout(() => {
+    liveCursorState.visible = false;
+    const actor = $("#live-cursor-actor");
+    if (actor) actor.classList.remove("visible", "clicking");
+  }, delayMs);
+}
+
+function animateLiveCursor(cursor, token) {
+  return new Promise((resolve) => {
+    const stage = $("#live-cursor");
+    const actor = $("#live-cursor-actor");
+    const ripple = $("#live-cursor-ripple");
+    const avatar = $("#live-cursor-avatar");
+    const img = $("#live-frame-image");
+    if (!stage || !actor || !img || token !== liveCursorState.runToken) { resolve(); return; }
+
+    clearTimeout(liveCursorState.idleTimer);
+    clearTimeout(liveCursorState.clickTimer);
+
+    const rect = renderedImageRect(img);
+    if (!rect.width || !rect.height) { resolve(); return; }
+    const targetX = rect.left + Math.max(0.01, Math.min(0.99, Number(cursor.x) || 0.5)) * rect.width;
+    const targetY = rect.top + Math.max(0.01, Math.min(0.99, Number(cursor.y) || 0.5)) * rect.height;
+
+    const accent = cursor.customer?.accent || "#3b82f6";
+    stage.style.setProperty("--cursor-accent", accent);
+    const avatarUrl = resolveCustomerPhoto(cursor.customer?.avatarUrl, cursor.customer?.name || "customer", 0);
+    if (avatar && avatar.getAttribute("src") !== avatarUrl) avatar.src = avatarUrl;
+
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      actor.classList.add("no-move");
+      actor.style.transform = `translate3d(${targetX.toFixed(1)}px, ${targetY.toFixed(1)}px, 0)`;
+      actor.classList.add("visible");
+      liveCursorState.visible = true;
+      liveCursorState.x = targetX;
+      liveCursorState.y = targetY;
+      scheduleCursorIdleHide(650);
+      resolve();
+      return;
+    }
+
+    if (!liveCursorState.visible) {
+      // Smooth natural approach from slightly below-left (or opposite edge if near border) so the
+      // cursor glides onto the button instead of popping in place.
+      const startX = Math.max(rect.left + 8, Math.min(rect.left + rect.width - 8, targetX + (targetX > rect.left + rect.width * 0.5 ? -58 : 58)));
+      const startY = Math.max(rect.top + 8, Math.min(rect.top + rect.height - 8, targetY + (targetY > rect.top + rect.height * 0.5 ? -42 : 42)));
+      actor.classList.add("no-move");
+      actor.classList.remove("visible", "clicking");
+      actor.style.transform = `translate3d(${startX.toFixed(1)}px, ${startY.toFixed(1)}px, 0)`;
+      void actor.offsetWidth;
+      actor.classList.remove("no-move");
+    }
+
+    requestAnimationFrame(() => {
+      if (token !== liveCursorState.runToken) { resolve(); return; }
+      actor.classList.add("visible");
+      actor.style.transform = `translate3d(${targetX.toFixed(1)}px, ${targetY.toFixed(1)}px, 0)`;
+      liveCursorState.visible = true;
+      liveCursorState.x = targetX;
+      liveCursorState.y = targetY;
+    });
+
+    // Fire the tactile click press + expanding ripple right as the glide arrives (~300ms).
+    liveCursorState.clickTimer = setTimeout(() => {
+      if (token !== liveCursorState.runToken) { resolve(); return; }
+      actor.classList.add("clicking");
+      if (ripple) {
+        ripple.style.setProperty("--rx", `${targetX.toFixed(1)}px`);
+        ripple.style.setProperty("--ry", `${targetY.toFixed(1)}px`);
+        ripple.classList.remove("pulse");
+        void ripple.offsetWidth;
+        ripple.classList.add("pulse");
+      }
+      setTimeout(() => actor.classList.remove("clicking"), 130);
+      setTimeout(() => {
+        scheduleCursorIdleHide(650);
+        resolve();
+      }, 240);
+    }, 305);
+  });
+}
+
+function queueStageShot(src, cursor = null) {
+  const url = assetUrl(src);
+  if (!url) return;
+  liveCursorState.queue.push({ url, cursor });
+  // Keep playback snappy if the tab was backgrounded: drop older non-cursor frames.
+  while (liveCursorState.queue.length > 4) {
+    const dropIdx = liveCursorState.queue.findIndex((item, i) => i < liveCursorState.queue.length - 1 && !item.cursor);
+    if (dropIdx >= 0) liveCursorState.queue.splice(dropIdx, 1);
+    else liveCursorState.queue.shift();
+  }
+  drainStageQueue();
+}
+
+async function drainStageQueue() {
+  if (liveCursorState.playing) return;
+  liveCursorState.playing = true;
+  const token = liveCursorState.runToken;
+  try {
+    while (liveCursorState.queue.length && token === liveCursorState.runToken) {
+      const item = liveCursorState.queue.shift();
+      const image = $("#live-frame-image");
+      if (!image) break;
+      await preloadShot(item.url);
+      if (token !== liveCursorState.runToken) break;
+      image.src = item.url;
+      $("#live-frame-loading")?.classList.add("hidden");
+      $("#device-placeholder")?.classList.add("hidden");
+      if (state.live?.active) $("#live-screen-title").textContent = "Live view";
+      if (item.cursor && typeof item.cursor.x === "number" && typeof item.cursor.y === "number") {
+        await animateLiveCursor(item.cursor, token);
+      } else {
+        scheduleCursorIdleHide(480);
+      }
+    }
+  } finally {
+    if (token === liveCursorState.runToken) liveCursorState.playing = false;
+  }
+}
+
+// The stage shows what the agent is looking at: the newest picture a tapp tool showed it.
+function showAgentShot(src, cursor = null) {
+  queueStageShot(src, cursor);
 }
 
 function startLine(name, job) {
   const raw = job.input || "";
   const input = /\.(app|apk)$/i.test(raw) ? raw.split("/").filter(Boolean).at(-1) : raw;
-  return { initialize: "Starting a release check — build, launch and explore the real app", gate: "Running the release gate", audit: `Opening ${input} read-only — nothing will be clicked`, "explore-build": `Exploring ${input} on the booted device`, open: `Opening ${input}`, "session-start": "Opening a live session", "session-act": "Acting in the live session", "session-save-flow": "Saving the journey as a Flow", "session-end": "Ending the live session", brand: `Mapping the brand from ${input} — its stores, channels and handles, read-only` }[name] || `${pretty(name)} started`;
+  if (name === "audit" && job.purpose === "explore") return `Reading ${input} to map key pages and suggest realistic customers`;
+  return { initialize: "Starting a release check — build, launch and explore the real app", gate: "Running the release gate", audit: `Opening ${input} read-only — nothing will be clicked`, "explore-build": `Exploring ${input} on the booted device`, open: `Opening ${input}`, "session-start": "Opening a live session", "session-act": "Acting in the live session", "session-save-flow": "Saving as a free check", "session-end": "Ending the live session", brand: `Finding surfaces for ${input}`, "persona-team": `Watching a customer try ${input}`, "run-flow": `Re-running saved check ${input} (free)` }[name] || `${pretty(name)} started`;
 }
 
 async function finishTranscript(name, job) {
+  hideLiveCursor();
   state.transcript = state.transcript.filter((entry) => entry.kind !== "progress" || true);
   if (job.status === "failed") { pushLine({ kind: "warning", icon: "⚠️", text: job.error?.message || `${pretty(name)} failed` }); return; }
   const result = job.result || {};
   // initialize carries its exploration beside the project; the gate carries a report.
   const report = result.exploration || result.report || result;
   for (const finding of (report.findings || result.issues || []).slice(0, 12)) pushLine(narrateFinding(finding));
+  let resolvedRecordingUrl = "";
+  let resolvedRecordingName = "";
+  let resolvedReportUrl = "";
   const id = result.capture?.id || captureId(report);
   if (id) {
     try {
@@ -1450,12 +2777,42 @@ async function finishTranscript(name, job) {
         }
       }
       const items = [];
-      if (files.recording) items.push({ icon: "🎬", label: files.recording, href: captureUrl(id, files.recording) });
-      if (files.report) items.push({ icon: "📄", label: "report.html", href: captureUrl(id, files.report) });
+      const recFile = files.recording || result.recording || result.capture?.recording || "";
+      if (recFile) {
+        resolvedRecordingUrl = captureUrl(id, recFile);
+        resolvedRecordingName = `${id}-${recFile}`;
+        items.push({ icon: "🎬", label: "Watch / download video", href: resolvedRecordingUrl });
+      }
+      if (files.report) {
+        resolvedReportUrl = captureUrl(id, files.report);
+        items.push({ icon: "📄", label: "Visual report", href: resolvedReportUrl });
+      }
       if (items.length) pushLine({ kind: "attachments", items });
     } catch { /* the summary still renders */ }
   }
-  pushLine({ kind: "summary", ...summarize(name, result.exploration ? { ...result, report } : result, { access: state.session?.access || "" }) });
+  if (name === "persona-team" && result?.savedFlow?.name) {
+    pushLine({ kind: "step", icon: "🔁", text: `Saved as a free check (“${result.savedFlow.name}” · ${result.savedFlow.steps} steps) — re-run it anytime or schedule it weekly.` });
+    loadJourneys().then(() => renderJourneys()).catch(() => {});
+  }
+  if ((name === "persona-team" || name === "run-flow") && (resolvedRecordingUrl || result?.savedFlow || result?.slug || resolvedReportUrl)) {
+    const savedFlow = result?.savedFlow
+      || (name === "run-flow" && result?.slug ? { slug: result.slug, name: result.name || result.slug, steps: result.total || 0 } : null);
+    state.visitReplay = {
+      captureId: id || "",
+      recordingUrl: resolvedRecordingUrl,
+      recordingName: resolvedRecordingName,
+      reportUrl: resolvedReportUrl,
+      savedFlow,
+      url: result?.url || job.input || "",
+      playing: false,
+      playedOnce: false,
+    };
+    renderVisitActionBar();
+  }
+  const summary = summarize(name, result.exploration ? { ...result, report } : result, { access: state.session?.access || "" });
+  // The agent's last words are its answer: said once, in the card, not again as the line above it.
+  if (name === "agent") { const said = summary.text.replace(/\s+/g, " ").trim(); state.transcript = state.transcript.filter((entry) => { const line = String(entry.text || "").replace(/\s+/g, " ").trim(); return !(entry.source === job.id && entry.kind === "agent" && (line === said || (line.length > 80 && said.startsWith(line.slice(0, 200))))); }); }
+  pushLine({ kind: "summary", ...summary });
 }
 
 function seedIdleTranscript() {
@@ -1464,7 +2821,7 @@ function seedIdleTranscript() {
   const report = latest?.report;
   state.transcript = report
     ? [{ at: latest.createdAt, kind: "summary", ...summarize("gate", report) }]
-    : [{ at: new Date().toISOString(), kind: "phase", icon: "👋", text: state.project?.state?.inspected ? "Ready. Run a release check and I'll narrate what the app does while you watch it." : "Inspecting the project…" }];
+    : [{ at: new Date().toISOString(), kind: "phase", icon: "👋", text: state.project?.state?.inspected ? `I've read ${state.project?.application?.name || "your project"}. Ask me anything — “check my site the way a customer would”, “why aren't people booking?”, “fix it and put it live”.` : "Reading your project…" }];
 }
 
 function renderCommandState(job = null, name = "") {
@@ -1474,11 +2831,12 @@ function renderCommandState(job = null, name = "") {
   pill.classList.toggle("running", running);
   $("#command-run").disabled = running || !currentTarget();
   $("#run-gate").disabled = running || !currentTarget();
-  $("#run-progress").classList.toggle("hidden", !running);
+  // A chat turn or the futuristic recon canvas carries its own status; the bar is for other runs.
+  $("#run-progress").classList.toggle("hidden", !running || state.activeOperation === "agent" || state.stageMode === "recon");
   $("#idle-badges").classList.toggle("hidden", running);
   if (running) {
     const progress = job?.progress?.at(-1);
-    const text = progress?.text || `${pretty(name)}…`;
+    const text = statusLine(name, job?.progress) || `${pretty(name)}…`;
     $("#phase-pill-text").textContent = text;
     $("#run-progress-text").textContent = text;
     const ratio = progress?.current && progress?.total ? Math.min(92, Math.round(progress.current / progress.total * 100)) : Math.min(88, 8 + (job?.progress?.length || 0) * 4);
@@ -1510,7 +2868,9 @@ function renderProject() {
   showProduct();
   if (!state.headingOwnedByRun) $("#app-name").textContent = project.application?.name || "Unnamed product";
   const platforms = project.application?.platforms?.map(pretty).join(" · ") || "Targets not inspected";
-  if (!state.headingOwnedByRun) $("#app-summary").textContent = `${platforms} · ${project.capabilities?.length || 0} known capabilities`;
+  // A count nobody has built up yet is not a summary; "0 known capabilities" only reads as broken.
+  const known = project.capabilities?.length || 0;
+  if (!state.headingOwnedByRun) $("#app-summary").textContent = known ? `${platforms} · ${known} known capabilit${known === 1 ? "y" : "ies"}` : platforms;
   renderTargets();
   renderRequirements();
   renderDecision();
@@ -1521,28 +2881,56 @@ function renderProject() {
   renderCommandState();
 }
 
+let sessionRefreshVersion = 0;
+
+async function readSession() {
+  const session = await api("/api/session", { cache: "no-store" });
+  if (!session?.csrfToken || !["public", "local", "managed"].includes(session.mode) ||
+      (session.mode === "public" && !["account", "anonymous"].includes(session.access))) {
+    throw new Error("Could not verify your Tapp session. Try again in a moment.");
+  }
+  return session;
+}
+
 async function refreshSession() {
+  const version = ++sessionRefreshVersion;
+  let session;
   if (state.connection) {
     // Chrome asks the person before a page may reach their local network, and the fetch waits
     // on their answer; give that long, then stop waiting rather than show a blank page.
-    const waited = new Promise((_, reject) => setTimeout(() => reject(new Error("this page was not allowed to reach your machine")), 25_000));
-    try { state.session = await Promise.race([api("/api/session"), waited]); }
+    let timer;
+    const waited = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("this page was not allowed to reach your machine")), 25_000); });
+    try { session = await Promise.race([readSession(), waited]); }
     catch (error) {
+      if (version !== sessionRefreshVersion) return;
       // The machine stopped answering (the runtime was closed, Chrome refused, or this browser
       // will not reach loopback). Say so on the hosted page, with the way round it, and carry on
       // as a visitor; the saved connection is dropped so a reload does not loop on the failure.
       state.connectionLost = { origin: state.connection.origin, launch: `${state.connection.origin}/?token=${encodeURIComponent(state.connection.token)}`, reason: error.message };
       state.connection = null;
       saveConnection(null);
-      state.session = await api("/api/session");
-    }
-  } else state.session = await api("/api/session");
+      session = await readSession();
+    } finally { clearTimeout(timer); }
+  } else session = await readSession();
+  if (version !== sessionRefreshVersion) return;
+  const wasSignedIn = state.session?.access === "account";
+  const returningFromSignIn = new URLSearchParams(location.search).get("signin") === "done";
+  // A transient anonymous response must not knock an account back to the sign-in screen.
+  if ((wasSignedIn || returningFromSignIn) && session.access === "anonymous") session = await readSession();
+  if (version !== sessionRefreshVersion) return;
+  state.session = session;
+  if (session.access === "account") state.sessionEnded = false;
+  if (wasSignedIn && session.access === "anonymous") {
+    state.sessionEnded = true;
+    toast("Your Tapp session ended. Sign in again to continue.", true);
+  }
   $("#connecting-note")?.classList.add("hidden");
   state.csrf = state.session.csrfToken;
   const local = state.session.mode === "local";
   $("#mode-pill").textContent = local ? (state.connection ? "Connected · your machine" : "Self-host · this machine") : "Cloud · outbound runner";
   $("#onboarding-mode-pill").textContent = local ? (state.connection ? "Connected · your machine" : "Self-host · this machine") : "Cloud";
-  $("#privacy-note-detail").textContent = local ? "Everything runs on this machine. Exploration, replay and merge decisions are deterministic and need no API key." : "Your repository stays in your private Tapp workspace.";
+  // A visitor does not need to know where tapp runs before they have asked it anything.
+  $("#onboarding-mode-pill").classList.toggle("hidden", !local);
   applyAccessMode();
   // The setup answer takes a few seconds the first time (doctor asks xcodebuild and adb), so it
   // follows the session rather than holding it up.
@@ -1581,28 +2969,33 @@ async function refresh() {
   renderBrand();
 }
 
-async function runOperation(name, body = {}, { input = "" } = {}) {
+// quiet: tapp reading a project it was just pointed at. That is set-up, not something the owner
+// asked for, so it never becomes a line in the chat.
+async function runOperation(name, body = {}, { input = "", quiet = false } = {}) {
   if (state.activeJob) throw new Error("Another operation is still running");
   const started = await api(`/api/operations/${name}`, { method:"POST", body:JSON.stringify(body) });
   if (!started.job) return started; // synchronous answers (open a path, a business name)
   state.activeJob = started.job.id;
   state.activeOperation = name;
   const drawer = $("#operation-drawer");
-  drawer.classList.remove("hidden");
-  $("#operation-title").textContent = name === "audit" ? "Read-only audit" : name === "agent" ? "Your agent is on it" : pretty(name);
+  // A chat turn is followed in the chat; a second box saying the same thing is noise.
+  drawer.classList.toggle("hidden", name === "agent" || quiet);
+  $("#operation-title").textContent = name === "audit" ? "Reading website" : name === "agent" ? "Your agent is on it" : name === "persona-team" ? "Customer test" : name === "run-flow" ? "Re-running saved check" : pretty(name);
   $("#operation-progress").textContent = "Starting";
   $("#operation-progress-bar").style.width = "6%";
-  syncTranscriptFromJob(name, { ...started.job, input });
+  const purpose = String(body?.purpose || "");
+  if (!quiet) syncTranscriptFromJob(name, { ...started.job, input, purpose });
   if (!$("#product-shell").classList.contains("hidden")) { renderCommandState(started.job, name); renderChat(); }
   try {
     while (true) {
       await new Promise((resolve) => setTimeout(resolve, 650));
       const job = await api(`/api/jobs/${state.activeJob}`);
       const progress = job.progress.at(-1);
-      $("#operation-progress").textContent = progress?.text || "Working…";
+      $("#operation-progress").textContent = statusLine(name, job.progress) || "Working…";
       const ratio = progress?.current && progress?.total ? Math.min(92, Math.round(progress.current / progress.total * 100)) : Math.min(88, 8 + job.progress.length * 4);
       $("#operation-progress-bar").style.width = `${ratio}%`;
-      syncTranscriptFromJob(name, { ...job, input });
+      if (!quiet) syncTranscriptFromJob(name, { ...job, input, purpose });
+      if (name === "audit" && purpose === "explore") updateReconFromJob(job);
       // The engine has stopped at a sign-in and is waiting on a person. Show the ask in the chat
       // until it is answered or the engine moves on.
       if (job.input && state.pendingInput?.requestId !== job.input.requestId) { state.pendingInput = { ...job.input, jobId: job.id }; }
@@ -1610,16 +3003,16 @@ async function runOperation(name, body = {}, { input = "" } = {}) {
       if (!$("#product-shell").classList.contains("hidden")) { renderCommandState(job, name); renderChat(); }
       const screen = [...job.progress].reverse().find((entry) => entry.screen)?.screen;
       if (screen && !state.live?.active) $("#live-screen-title").textContent = screen;
-      if (job.frame && !state.jobHasFrame) { state.jobHasFrame = true; refreshLiveFrame(); }
+      if (job.frame && !state.jobHasFrame && name !== "persona-team") { state.jobHasFrame = true; refreshLiveFrame(); }
       if (operationIsPending(job.status)) continue;
-      await finishTranscript(name, job);
+      if (!quiet) await finishTranscript(name, job);
       if (job.status === "failed") throw new Error(job.error?.message || "Operation failed");
       if (job.status !== "completed") throw new Error(`Operation ended in an unknown '${job.status}' state`);
       $("#operation-progress-bar").style.width = "100%";
       if (name === "session-act" && job.result.status !== "ok") toast(job.result.detail || `The action ended with ${job.result.status}`, true);
       else if (name === "session-save-flow") toast(`Saved ${job.result.path} as a reviewable deterministic Flow`);
       else if (name === "gate" && job.result.passed === false) toast("The release gate blocked this revision. Tapp did not soften the result.", true);
-      else if (name === "audit") toast(`Audited ${job.result.pagesAudited} page(s) — ${job.result.issueCount} distinct issue(s)`);
+      else if (name === "audit" && purpose !== "explore") toast(`Audited ${job.result.pagesAudited} page(s) — ${job.result.issueCount} distinct issue(s)`);
       return job.result;
     }
   } finally {
@@ -1630,6 +3023,7 @@ async function runOperation(name, body = {}, { input = "" } = {}) {
       await refreshSession();
       await refresh();
     } finally {
+      renderCommandState();
       renderChat();
       drawer.classList.add("hidden");
     }
@@ -1663,48 +3057,191 @@ function answerSelfHost(answer) {
   toast(answer.message, true);
 }
 
+function buildCustomerFromIntent({ customerName = "", goal = "", device = "desktop" } = {}) {
+  const isPhone = /iphone|mobile|phone|android/i.test(`${device} ${customerName} ${goal}`);
+  const cleanName = String(customerName || "").trim() || (isPhone ? "Mobile Visitor" : "Custom Visitor");
+  return {
+    id: `nl-${Date.now().toString(36)}`,
+    name: cleanName,
+    avatar: isPhone ? "📱" : "✨",
+    avatarUrl: fallbackPortraitUrl(cleanName || goal, 0),
+    accent: "#60a5fa",
+    actor: "guest",
+    device: isPhone ? "iPhone 13" : "desktop",
+    authenticated: false,
+    why: goal || cleanName,
+    goal: goal || `Visit the site as ${cleanName} and complete their goal.`,
+    checks: ["plain-English customer goal", "usability & conversion friction", "bugs & broken steps"],
+  };
+}
+
 let businessRequest = 0;
 function clearBusinessResults() {
   businessRequest++;
   const panel = $("#business-results");
   panel.replaceChildren();
   panel.classList.add("hidden");
-  $("#business-hint").classList.toggle("hidden", classifyPrompt($("#prompt-input").value).kind !== "business");
+  state.pendingIntent = null;
+  const prompt = classifyPrompt($("#prompt-input").value);
+  const hint = $("#business-hint");
+  if (prompt.naturalLanguage && prompt.kind === "url") {
+    const host = (() => { try { return new URL(prompt.value).hostname.replace(/^www\./, ""); } catch { return prompt.value; } })();
+    hint.textContent = `Press Enter — tapp will open ${host} and run your custom check.`;
+    hint.classList.remove("hidden");
+  } else if (prompt.naturalLanguage && prompt.kind === "business") {
+    hint.textContent = "Press Enter — tapp will find the site and run your custom check.";
+    hint.classList.remove("hidden");
+  } else if (prompt.kind === "business") {
+    hint.textContent = "Press Enter to search websites and app stores, or type a website address directly.";
+    hint.classList.remove("hidden");
+  } else {
+    hint.classList.add("hidden");
+  }
 }
 $("#prompt-input").addEventListener("input", clearBusinessResults);
 
 async function searchBusiness(name) {
   const request = ++businessRequest;
   const panel = $("#business-results");
-  panel.textContent = "Searching the App Store…";
+  const parsed = classifyPrompt(name);
+  panel.textContent = parsed.naturalLanguage ? "Understanding your request and finding the site…" : "Searching websites and app stores…";
   panel.classList.remove("hidden");
-  const result = await api("/api/operations/open", { method: "POST", body: JSON.stringify({ input: name, searchAppStore: true }) }).catch(() => ({
-    message: "Search could not finish. Enter a website or try again.", matches: [],
+  const result = await api("/api/operations/open", { method: "POST", body: JSON.stringify({ input: name, searchBusinesses: true }) }).catch(() => ({
+    message: "Search could not finish. Enter a website address or try again.", matches: [],
   }));
   if (request !== businessRequest) return;
-  panel.innerHTML = `<p>${esc(result.message)}</p>` + (result.matches || []).map(app =>
-    `<div class="business-match"><strong>${esc(app.name)}<small>${esc(app.publisher)}</small></strong><a href="${esc(app.listing)}" target="_blank" rel="noreferrer">App Store listing</a>${app.website ? `<button type="button" class="primary" data-brand-site="${esc(app.website)}">Map ${esc(new URL(app.website).host)}</button><button type="button" class="secondary" data-business-site="${esc(app.website)}">Audit it</button>` : "<small>Publisher has no website listed.</small>"}</div>`
-  ).join("");
+  if (result?.kind === "intent" && result.url) {
+    clearBusinessResults();
+    if (state.session?.access === "anonymous") {
+      promptSignInForExplore(name);
+      return;
+    }
+    state.promptRun = true; state.promptPlatform = "web";
+    state.customerReport = null; state.brand = null; state.brandOffer = result.url;
+    showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
+    await runCustomerVisit(result.url, [buildCustomerFromIntent(result)]);
+    return;
+  }
+  const matches = result.matches || [];
+  state.businessMatches = matches;
+  state.pendingIntent = result.intent || null;
+  const surfaceChips = (match) => {
+    const list = Array.isArray(match.surfaces) && match.surfaces.length
+      ? match.surfaces
+      : [
+          ...(match.website ? [{ kind: "website", label: "Web" }] : []),
+          ...(match.listing ? [{ kind: "app-store", label: "iOS App" }] : []),
+        ];
+    return list.map((s) => `<span class="surface-chip">${s.kind === "website" ? "🌐 Web" : s.kind === "app-store" ? "🍎 iOS App" : esc(s.label || s.kind)}</span>`).join("");
+  };
+  const intentBanner = state.pendingIntent?.goal
+    ? `<div class="intent-banner"><strong>Check:</strong> <span>${esc(state.pendingIntent.goal)}</span><small>${esc(state.pendingIntent.device === "iPhone 13" ? "iPhone" : "Desktop")}</small></div>`
+    : "";
+  panel.innerHTML = intentBanner + `<p>${esc(result.message)}</p>` + matches.map((match, idx) => {
+    const host = match.host || (() => { try { return match.website ? new URL(match.website).hostname.replace(/^www\./, "") : ""; } catch { return ""; } })();
+    const subParts = [host, match.publisher && match.publisher !== match.name ? match.publisher : ""].filter(Boolean);
+    const iconHtml = `<span class="business-match-icon" aria-hidden="true">${esc((match.name || host || "?").slice(0, 1).toUpperCase())}</span>`;
+    return `<button type="button" class="business-match-item" data-select-business="${idx}">
+      <span class="business-match-main">
+        ${iconHtml}
+        <span class="business-match-text">
+          <strong>${esc(match.name || host || "Business")}</strong>
+          <small>${esc(subParts.join(" · ") || "App Store listing")}</small>
+        </span>
+      </span>
+      <span class="business-match-meta">${surfaceChips(match)}<span class="business-match-arrow" aria-hidden="true">→</span></span>
+    </button>`;
+  }).join("");
 }
 
-// ——— A brand's surfaces (ADR-0013) ———————————————————————————————————————————————————————————
-// A name or a website becomes the business: its website, its listings in the stores, its
-// channels and handles, each with what a visitor could see of it — read-only, never signed in.
+// ——— A business's surfaces (ADR-0013) ————————————————————————————————————————————————————————
+// Clicking any search result opens its page, maps every surface it has, shows which surfaces
+// can be explored, and offers one Explore action that generates tailored customer journeys.
 const SURFACE_ICONS = { website: "🌐", "app-store": "🍎", "play-store": "🤖", youtube: "▶️", x: "✕", tiktok: "🎵", instagram: "📷", facebook: "📘", threads: "🧵", linkedin: "💼", "google-business": "📍" };
-async function mapBrand(url) {
+async function mapBrand(url, { name = "", knownSurfaces = [] } = {}) {
   clearBusinessResults();
-  state.brand = null; state.brandOffer = null;
+  state.brand = null; state.brandOffer = null; state.suggestedCustomers = []; state.firstImpressions = []; state.customerReport = null;
   state.promptRun = true; state.promptPlatform = "web";
   showProduct(); activateView("overview"); renderDeviceChrome(); renderChat(); renderBrand();
   document.querySelector(".device-stage")?.classList.add("hidden");
-  setHeading("Mapping the brand", "Finding its surfaces from the website — nothing is clicked, nobody is signed in.", { owned: true });
+  const displayTarget = name || (() => { try { return url ? new URL(url).hostname.replace(/^www\./, "") : "this business"; } catch { return url || "this business"; } })();
+  setHeading(`Finding surfaces for ${displayTarget}`, "Checking its website, apps, and social channels…", { owned: true });
   let result;
-  try { result = await runOperation("brand", { url }, { input: url }); }
-  catch (error) { setHeading("Not mapped", error.message, { owned: true }); throw error; }
+  try {
+    result = await runOperation("brand", {
+      ...(url ? { url } : {}),
+      ...(name ? { name } : {}),
+      ...(Array.isArray(knownSurfaces) && knownSurfaces.length ? { knownSurfaces } : {}),
+    }, { input: name || url });
+  } catch (error) {
+    setHeading("Could not check surfaces", error.message, { owned: true });
+    throw error;
+  }
   state.brand = result;
-  setHeading(result.name || "Brand", `${result.surfaces.length} surface${result.surfaces.length === 1 ? "" : "s"} found from ${new URL(result.url).host}.`, { owned: true });
+  const existingAudit = result.url ? latestAuditFor(state.audits, result.url) : null;
+  state.suggestedCustomers = Array.isArray(existingAudit?.suggestedCustomers) ? existingAudit.suggestedCustomers : [];
+  state.firstImpressions = Array.isArray(existingAudit?.firstImpressions) ? existingAudit.firstImpressions : [];
+  const totalSurfaces = (result.surfaces?.length || 0) + (result.website ? 1 : 0);
+  const webDown = result.website?.check?.status === "unreachable";
+  const summaryLine = webDown
+    ? `${result.website.check?.note || "Website is currently unreachable."}${result.counts?.ok ? ` ${result.counts.ok} other surface${result.counts.ok === 1 ? " is" : "s are"} live.` : ""}`
+    : `${totalSurfaces} surface${totalSurfaces === 1 ? "" : "s"} found${result.website?.check?.status === "ok" ? " · Website is ready to explore." : "."}`;
+  setHeading(result.name || displayTarget, summaryLine, { owned: true });
   renderBrand();
   await loadBrands(); renderBrands(); renderOwnedLink();
+}
+
+function renderCustomerJourneysHtml(targetUrl, brandName) {
+  const canWatchCustomer = state.session?.mode === "local" || state.session?.admin === true || state.session?.access === "account";
+  const canRunParallel = state.session?.mode === "local" || state.session?.admin === true || Number(state.session?.plan?.maxParallelCustomers || 1) > 1;
+  if (state.customerReport) {
+    const report = state.customerReport;
+    const renderLayer = (title, items) => `<div class="report-layer-card"><strong>${esc(title)} (${items.length})</strong>${items.length ? `<ul>${items.slice(0, 12).map((item) => `<li><b>${esc(item.title)}</b>${item.persona ? ` (${esc(item.persona)})` : ""}${item.detail ? ` — ${esc(item.detail)}` : ""}${item.recommendation ? `<br><small>Try this: ${esc(item.recommendation)}</small>` : ""}</li>`).join("")}</ul>` : "<p>Nothing flagged here.</p>"}</div>`;
+    return `<div class="customer-journeys-section">
+      <div class="customer-journeys-head">
+        <div><p class="eyebrow">Customer test report</p><h3>What the customer experienced on ${esc(brandName)}</h3></div>
+        <button class="quiet" type="button" data-back-to-journeys>← Back to customers</button>
+      </div>
+      ${renderLayer("1. What's broken", report.bugs || [])}
+      ${renderLayer("2. Where customers get stuck", report.friction || [])}
+      ${renderLayer("3. How to grow sales or views", report.taste || [])}
+    </div>`;
+  }
+  const impressions = Array.isArray(state.firstImpressions) ? state.firstImpressions : [];
+  const impressionsHtml = impressions.length
+    ? `<div class="customer-journeys-section">
+      <div class="customer-journeys-head">
+        <div>
+          <p class="eyebrow">First-impression review</p>
+          <h3>Friction &amp; taste notes for ${esc(brandName)}</h3>
+          <p>What a real prospective customer notices first — separate from technical bugs.</p>
+        </div>
+      </div>
+      ${impressions.map((item) => `<div class="journey-card-row">
+        <span class="surface-icon">${item.layer === "friction" ? "⚡" : "💡"}</span>
+        <span>
+          <strong>${esc(item.title)} <span class="journey-device-pill">${esc(item.layer === "friction" ? "Friction" : "Growth / taste")}</span></strong>
+          ${item.detail ? `<small>${esc(item.detail)}</small>` : ""}
+          ${item.recommendation ? `<small class="journey-goal"><b>Try this:</b> ${esc(item.recommendation)}</small>` : ""}
+        </span>
+      </div>`).join("")}
+    </div>`
+    : "";
+  const customers = Array.isArray(state.suggestedCustomers) ? state.suggestedCustomers : [];
+  if (!customers.length || !targetUrl) return impressionsHtml;
+  // When the 4-card Customer Picker is shown directly inside the main stage, keep the panel below
+  // clean and focused on surfaces & first-impression notes instead of repeating the customer list.
+  if (state.stageMode === "picker") return impressionsHtml;
+  return `${impressionsHtml}<div class="customer-journeys-section">
+    <div class="customer-journeys-head">
+      <div>
+        <p class="eyebrow">Customer tests</p>
+        <h3>${customers.length} realistic customers ready for ${esc(brandName)}</h3>
+        <p>Pick any customer in the window above to press play.</p>
+      </div>
+      <button class="secondary" type="button" data-back-to-journeys>Choose customer</button>
+    </div>
+  </div>`;
 }
 
 function renderBrand() {
@@ -1715,31 +3252,119 @@ function renderBrand() {
   panel.classList.toggle("hidden", !brand && !offer);
   if (!brand && !offer) return;
   if (!brand) {
-    $("#brand-title").textContent = "The rest of this brand";
-    $("#brand-sub").textContent = "Its apps in the stores, its channels and handles — found from the website and checked read-only.";
-    $("#brand-actions").innerHTML = `<button class="primary" type="button" data-brand-site="${esc(offer)}">Map ${esc(new URL(offer).host)}</button>`;
-    $("#brand-list").innerHTML = "";
+    const offerHost = (() => { try { return new URL(offer).hostname.replace(/^www\./, ""); } catch { return offer; } })();
+    $("#brand-title").textContent = offerHost;
+    $("#brand-sub").textContent = "Pick any customer above to watch them try your site, or check all of your apps and channels.";
+    $("#brand-actions").innerHTML = `<button class="secondary" type="button" data-brand-site="${esc(offer)}">Check all surfaces</button>`;
+    $("#brand-list").innerHTML = renderCustomerJourneysHtml(offer, offerHost);
     return;
   }
-  const pill = (status) => status === "ok" ? `<span class="journey-status passing">seen</span>` : status === "warning" ? `<span class="journey-status warning">missing</span>` : status === "unreachable" ? `<span class="journey-status failing">unreachable</span>` : `<span class="journey-status never">not checked</span>`;
-  $("#brand-title").textContent = brand.name || new URL(brand.url).host;
-  $("#brand-sub").textContent = `${brand.surfaces.length} surface${brand.surfaces.length === 1 ? "" : "s"} found from ${new URL(brand.url).host} · ${brand.counts?.ok || 0} seen${brand.counts?.["not-checked"] ? ` · ${brand.counts["not-checked"]} could not be checked` : ""}${brand.counts?.warning ? ` · ${brand.counts.warning} missing` : ""}. tapp reads what a visitor is shown and never signs in to a social account.`;
-  $("#brand-actions").innerHTML = `<button class="secondary" type="button" data-brand-audit="${esc(brand.url)}">Audit the website read-only</button><button class="quiet" type="button" data-brand-site="${esc(brand.url)}">Check again</button>`;
+  const allSurfaces = [...(brand.website ? [brand.website] : []), ...(brand.surfaces || [])];
+  const webOk = brand.website?.check?.status === "ok";
+  const webDown = brand.website?.check?.status === "unreachable";
+  const existingAudit = brand.url ? latestAuditFor(state.audits, brand.url) : null;
+  const host = (() => { try { return brand.url ? new URL(brand.url).hostname.replace(/^www\./, "") : ""; } catch { return ""; } })();
+  const brandLabel = brand.name || host || "Business";
+
+  $("#brand-title").textContent = brandLabel;
+  if (webDown) {
+    $("#brand-sub").textContent = `${brand.website.check?.note || "The website could not be reached."} Other surfaces are listed below.`;
+  } else if (webOk) {
+    $("#brand-sub").textContent = `${allSurfaces.length} surface${allSurfaces.length === 1 ? "" : "s"} found · Website is ready for live customer tests.`;
+  } else {
+    $("#brand-sub").textContent = `${allSurfaces.length} surface${allSurfaces.length === 1 ? "" : "s"} found. Add a website address to explore it in a browser, or connect an app below.`;
+  }
+
   const changed = brand.changes || [];
   if (changed.length) {
     const word = { broke: "stopped answering", recovered: "answering again", appeared: "newly linked from the site", gone: "no longer linked from the site", seen: "shown to a visitor now", unseen: "no longer shown to a visitor" };
-    $("#brand-sub").textContent += ` Since the last check: ${changed.map((c) => `${c.label}${c.handle && c.kind !== "website" ? ` ${c.handle}` : ""} ${word[c.change] || c.change}`).join("; ")}.`;
+    $("#brand-sub").textContent += ` Since last check: ${changed.map((c) => `${c.label}${c.handle && c.kind !== "website" ? ` ${c.handle}` : ""} ${word[c.change] || c.change}`).join("; ")}.`;
   }
-  // The website row also carries the newest read-only audit of that site, in the audit's own
-  // three counts, so the brand page answers "can an assistant buy from me?" without opening a run.
+
+  // ONE primary Explore button (signed-out visitors sign in to get their 1 free AI exploration).
+  const isAnon = state.session?.access === "anonymous";
+  const exploreBtn = webOk
+    ? `<button class="primary" type="button" data-brand-explore="${esc(brand.url)}">${isAnon ? "Sign in to explore free" : (existingAudit ? "Explore again" : "Explore")}</button>`
+    : "";
+  $("#brand-actions").innerHTML = `${exploreBtn}<button class="quiet" type="button" data-brand-refresh>Refresh</button>`;
+
+  const surfacePill = (surface) => {
+    const status = surface.check?.status;
+    if (surface.kind === "website") {
+      if (status === "ok") return `<span class="journey-status passing">Can explore</span>`;
+      if (status === "unreachable") return `<span class="journey-status failing">${surface.check?.httpStatus ? `Down · ${esc(String(surface.check.httpStatus))}` : "Website down"}</span>`;
+    }
+    if (surface.kind === "instagram") return `<span class="journey-status never">Coming soon</span>`;
+    if (status === "ok") return `<span class="journey-status passing">Live</span>`;
+    if (status === "warning") return `<span class="journey-status warning">Missing</span>`;
+    if (status === "unreachable") return `<span class="journey-status failing">Unreachable</span>`;
+    return `<span class="journey-status never">Not checked</span>`;
+  };
   const auditLine = (surface) => {
     if (surface.kind !== "website") return "";
+    if (surface.check?.status === "unreachable") {
+      return `<small class="brand-audit">Cannot be explored until the website responds normally.</small>`;
+    }
     const audit = latestAuditFor(state.audits, surface.url);
     if (!audit) return "";
-    return `<small class="brand-audit">Read-only audit ${esc(compactDate(audit.createdAt))}: ${esc(auditCountsLine(audit))} <button class="quiet" type="button" data-open-run="${esc(audit.id)}">Open the audit</button></small>`;
+    return `<small class="brand-audit">Explored ${esc(compactDate(audit.createdAt))}: ${esc(auditCountsLine(audit))} <button class="quiet" type="button" data-open-run="${esc(audit.id)}">View report</button></small>`;
   };
-  const row = (surface) => `<div class="surface-row"><span class="surface-icon">${SURFACE_ICONS[surface.kind] || "•"}</span><span><strong>${esc(surface.label)}</strong>${surface.kind !== "website" && surface.handle ? ` <small style="display:inline">${esc(surface.handle)}</small>` : ""}<small>${esc(surface.check?.note || "")}</small>${auditLine(surface)}</span>${pill(surface.check?.status)}<a href="${esc(surface.url)}" target="_blank" rel="noreferrer">Open</a></div>`;
-  $("#brand-list").innerHTML = [brand.website, ...brand.surfaces].map(row).join("");
+  const contentGraphLine = (surface) => {
+    const cg = surface.check?.contentGraph;
+    if (!cg || !cg.recentVideos?.length) return "";
+    const titles = cg.recentVideos.slice(0, 3).map((v) => v.title).filter(Boolean).join(" · ");
+    const funnel = cg.outboundFunnelLinks?.length ? ` · ${cg.outboundFunnelLinks.length} funnel link${cg.outboundFunnelLinks.length === 1 ? "" : "s"}` : "";
+    return `<small class="brand-audit">Content map: ${esc(titles)}${cg.recentVideos.length > 3 ? ` · +${cg.recentVideos.length - 3} more` : ""}${esc(funnel)}</small>`;
+  };
+  const appUpgradeLine = (surface) => {
+    if (surface.kind === "app-store") return `<small class="brand-audit">Want tapp to explore your iPhone app too? <button class="quiet" type="button" data-open-platforms="ios">Connect your iPhone app →</button></small>`;
+    if (surface.kind === "play-store") return `<small class="brand-audit">Want tapp to explore your Android app too? <button class="quiet" type="button" data-open-platforms="android">Connect your Android app →</button></small>`;
+    return "";
+  };
+  const row = (surface) => `<div class="surface-row"><span class="surface-icon">${SURFACE_ICONS[surface.kind] || "•"}</span><span><strong>${esc(surface.label)}</strong>${surface.kind !== "website" && surface.handle ? ` <small style="display:inline">${esc(surface.handle)}</small>` : ""}<small>${esc(surface.check?.note || "")}</small>${auditLine(surface)}${contentGraphLine(surface)}${appUpgradeLine(surface)}</span>${surfacePill(surface)}<a href="${esc(surface.url)}" target="_blank" rel="noreferrer">Open</a></div>`;
+  $("#brand-list").innerHTML = allSurfaces.map(row).join("") + renderCustomerJourneysHtml(webOk ? brand.url : "", brandLabel);
+}
+
+async function exploreBrandWebsite(url) {
+  if (state.session?.access === "anonymous") {
+    promptSignInForExplore(url);
+    return;
+  }
+  const host = (() => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; } })();
+  state.customerReport = null;
+  state.promptRun = true; state.promptPlatform = "web";
+  showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
+  resetRecon(url, 4);
+  setHeading(`Reading ${host}`, RECON_LEAD, { owned: true });
+  let result;
+  try {
+    result = await runOperation("audit", {
+      url,
+      pages: 4,
+      purpose: "explore",
+      ...(state.brand?.name ? { brandName: state.brand.name } : {}),
+      ...(Array.isArray(state.brand?.surfaces) ? { surfaces: state.brand.surfaces.map((s) => ({ kind: s.kind, label: s.label, check: { status: s.check?.status || "" } })) } : {}),
+    }, { input: url });
+  } catch (error) {
+    setStageMode("device");
+    document.querySelector(".device-stage")?.classList.add("hidden");
+    setHeading(`Could not explore ${host}`, error.message, { owned: true });
+    renderBrand();
+    throw error;
+  }
+  state.selectedRunId = result?.capture?.id || state.selectedRunId;
+  state.suggestedCustomers = Array.isArray(result?.suggestedCustomers) ? result.suggestedCustomers : [];
+  state.firstImpressions = Array.isArray(result?.firstImpressions) ? result.firstImpressions : [];
+  state.pickerUrl = url;
+  const label = state.brand?.name || host;
+  setHeading(label, `Mapped ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"} · press play on any customer below to watch them try your site.`, { owned: true });
+  if (state.suggestedCustomers.length) {
+    setStageMode("picker");
+    renderCustomerPickerStage();
+  } else {
+    setStageMode("device");
+  }
+  renderBrand();
 }
 
 async function startFromPrompt(raw, { readOnly = false } = {}) {
@@ -1753,9 +3378,27 @@ async function startFromPrompt(raw, { readOnly = false } = {}) {
   const brandOnScreen = readOnly && state.brand && prompt.kind === "url" && sameHost(state.brand.url, prompt.value) ? state.brand : null;
   state.brand = brandOnScreen; state.brandOffer = null; renderBrand();
   if (prompt.kind === "url") {
-    // On your own machine, or signed in to a public Studio, a website is explored for real — it
-    // can stop at a sign-in and ask you. A visitor only ever reads.
-    if (!readOnly && (state.session?.mode === "local" || state.session?.access === "account")) {
+    // On the hosted public Studio, require a free account before running an exploration — never
+    // drop signed-out visitors into a low-value no-AI audit fallback.
+    if (state.session?.access === "anonymous") {
+      await refreshSession();
+      if (state.session?.access === "anonymous") {
+        promptSignInForExplore(prompt.naturalLanguage ? raw : prompt.value);
+        return;
+      }
+    }
+    // Natural-language request targeting a specific URL (e.g. "check checkout on yourshop.com on iPhone"):
+    // launch that exact custom customer visit immediately instead of generic recon.
+    if (!readOnly && prompt.naturalLanguage && prompt.goal) {
+      state.promptRun = true; state.promptPlatform = "web";
+      state.customerReport = null; state.brandOffer = prompt.value;
+      showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
+      await runCustomerVisit(prompt.value, [buildCustomerFromIntent(prompt)]);
+      return;
+    }
+    // Localhost/test hosts explore interactively right away.
+    const isLocalHost = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(prompt.value);
+    if (!readOnly && isLocalHost && (state.session?.mode === "local" || state.session?.access === "account")) {
       state.promptRun = true; state.promptPlatform = "web";
       showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
       document.querySelector(".device-stage")?.classList.remove("hidden");
@@ -1775,15 +3418,40 @@ async function startFromPrompt(raw, { readOnly = false } = {}) {
       return;
     }
     state.promptRun = true; state.promptPlatform = "web";
+    state.customerReport = null;
+    const canWatchCustomer = state.session?.mode === "local" || state.session?.admin === true || state.session?.access === "account";
     showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
-    document.querySelector(".device-stage")?.classList.remove("hidden");
-    if (state.session?.access !== "anonymous") document.querySelector(".summary-panel")?.classList.remove("hidden");
-    setHeading("Website audit", "Read-only. Nothing on the page is clicked.", { owned: true });
-    const result = await runOperation("audit", { url: prompt.value }, { input: prompt.value });
+    const isInteractiveExplore = !readOnly && canWatchCustomer;
+    if (isInteractiveExplore) {
+      resetRecon(prompt.value, 4);
+    } else {
+      setStageMode("device");
+    }
+    if (state.session?.mode === "local") document.querySelector(".summary-panel")?.classList.remove("hidden");
+    const hostName = (() => { try { return new URL(prompt.value).hostname.replace(/^www\./, ""); } catch { return prompt.value; } })();
+    setHeading(isInteractiveExplore ? `Reading ${hostName}` : "Auditing website", isInteractiveExplore ? RECON_LEAD : "Checking pages read-only…", { owned: true });
+    let result;
+    try { result = await runOperation("audit", { url: prompt.value, pages: 4, ...(isInteractiveExplore ? { purpose: "explore" } : {}) }, { input: prompt.value }); }
+    catch (error) {
+      setStageMode("device");
+      document.querySelector(".device-stage")?.classList.add("hidden");
+      setHeading("Could not open website", error.message, { owned: true });
+      throw error;
+    }
     state.selectedRunId = result?.capture?.id || state.selectedRunId;
-    // The website is one surface; the brand has more (ADR-0013) — offer the map, unless the brand
-    // is already on screen, in which case its website row now shows this audit.
+    state.suggestedCustomers = Array.isArray(result?.suggestedCustomers) ? result.suggestedCustomers : [];
+    state.firstImpressions = Array.isArray(result?.firstImpressions) ? result.firstImpressions : [];
+    state.pickerUrl = prompt.value;
     if (!brandOnScreen) state.brandOffer = prompt.value;
+    setHeading(brandOnScreen?.name || hostName, isInteractiveExplore && state.suggestedCustomers.length
+      ? `Mapped ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"} · press play on any customer to watch them try your site.`
+      : `Explored ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"}.`, { owned: true });
+    if (isInteractiveExplore && state.suggestedCustomers.length) {
+      setStageMode("picker");
+      renderCustomerPickerStage();
+    } else {
+      setStageMode("device");
+    }
     renderBrand();
     return;
   }
@@ -1801,7 +3469,7 @@ async function startFromPrompt(raw, { readOnly = false } = {}) {
   await refreshSession();
   await refresh();
   state.selectedTargetId = "";
-  if (state.project?.connected && !state.project?.state?.inspected) await runOperation("initialize", { write:true });
+  if (state.project?.connected && !state.project?.state?.inspected) await runOperation("initialize", { write:true }, { quiet:true });
 }
 
 async function auditWebsite(url) {
@@ -1813,7 +3481,199 @@ async function auditWebsite(url) {
   renderRuns();
 }
 
+async function showCustomerPicker(url) {
+  const data = await api("/api/personas").catch(() => ({ personas: [] }));
+  const customers = data.personas || [];
+  state.suggestedCustomers = customers;
+  setHeading("Pick a customer to watch", `Watch one customer try ${new URL(url).host} live — or run several at once.`, { owned: true });
+  const cards = customers.map((c, idx) => `<div class="surface-row"><span class="surface-icon">${esc(c.avatar || "🛍️")}</span><span><strong>${esc(c.name)}</strong><small>${esc(c.why || c.goal)}</small></span><button class="primary" type="button" data-watch-customer="${idx}" data-watch-url="${esc(url)}">Watch live</button></div>`).join("");
+  const multi = customers.length > 1 ? `<div class="surface-row"><span class="surface-icon">⚡</span><span><strong>Run all ${customers.length} customers at once</strong><small>Check every customer path in parallel and combine what they find into one report.</small></span><button class="secondary" type="button" data-watch-all="${esc(url)}">Run all</button></div>` : "";
+  const customCard = `<form class="custom-customer-card" data-custom-customer-form="${esc(url)}">
+    <div class="custom-head"><span>＋</span><strong>Describe your own customer</strong></div>
+    <div class="custom-fields">
+      <input type="text" name="who" placeholder="Who is visiting? (e.g., A busy parent shopping on their phone)" autocomplete="off">
+      <input type="text" name="goal" placeholder="What are they trying to do? (e.g., Find a gift under $50 and check out as a guest)" autocomplete="off">
+    </div>
+    <div class="custom-actions">
+      <small>Describe them in plain English — no setup needed.</small>
+      <button class="primary" type="submit">Watch live</button>
+    </div>
+  </form>`;
+  $("#brand-list").innerHTML = cards + multi + customCard;
+}
+
+async function runCustomerVisit(url, selectedCustomers = null) {
+  const list = Array.isArray(selectedCustomers) && selectedCustomers.length ? selectedCustomers : (state.suggestedCustomers || []).slice(0, 1);
+  const label = list.length === 1 ? `${list[0].name}` : `Watching ${list.length} customers at once`;
+  hideLiveCursor({ resetQueue: true });
+  resetVisitActionBar();
+  setStageMode("device");
+  setHeading(label, `Testing ${url} — checking what's broken, where customers get stuck, and how to grow.`, { owned: true });
+  let result;
+  try { result = await runOperation("persona-team", { url, personas: list }, { input: url }); }
+  catch (error) { setHeading("Customer test interrupted", error.message, { owned: true }); toast(error.message, true); return; }
+  const runs = Array.isArray(result?.runs) ? result.runs : [];
+  if (runs.length && runs.every((r) => r?.isError)) {
+    const msg = runs[0]?.error || "The customer test could not finish.";
+    setHeading("Customer test interrupted", msg, { owned: true });
+    toast(msg, true);
+    return;
+  }
+  const report = result?.report;
+  if (!report) return;
+  const c = report.counts || { bugs: 0, friction: 0, taste: 0 };
+  state.customerReport = report;
+  setHeading("Customer test complete", `${c.bugs} broken · ${c.friction} friction · ${c.taste} growth idea(s) — replay video above or read the breakdown below.`, { owned: true });
+  renderBrand();
+}
+
+document.addEventListener("submit", (event) => {
+  const ownerCustom = event.target.closest("#premium-owner-custom-form");
+  if (ownerCustom) {
+    event.preventDefault();
+    const who = String(ownerCustom.elements.who?.value || "").trim();
+    const goal = String(ownerCustom.elements.goal?.value || "").trim();
+    if (!who && !goal) { toast("Describe who is visiting or what they want to do.", true); return; }
+    const targetUrl = state.premiumContext?.url || state.pickerUrl || state.brand?.url || state.brandOffer || "";
+    const isPhone = /phone|mobile|iphone|android/i.test(`${who} ${goal}`);
+    const custom = {
+      id: `custom-${Date.now().toString(36)}`,
+      name: who || "Custom Customer",
+      avatar: isPhone ? "📱" : "✨",
+      avatarUrl: fallbackPortraitUrl(who || goal, 2),
+      accent: "#c084fc",
+      actor: "guest",
+      device: isPhone ? "iPhone 13" : "desktop",
+      authenticated: false,
+      why: goal || who,
+      goal: goal || `Visit the site as ${who} and complete their main goal.`,
+      checks: ["plain-English customer goal", "usability & conversion friction", "bugs & broken steps"],
+    };
+    closePremiumModal();
+    if (targetUrl) runCustomerVisit(targetUrl, [custom]).catch((error) => toast(error.message, true));
+    return;
+  }
+  const form = event.target.closest("[data-custom-customer-form]");
+  if (!form) return;
+  event.preventDefault();
+  const who = String(form.elements.who?.value || "").trim();
+  const goal = String(form.elements.goal?.value || "").trim();
+  if (!who && !goal) { toast("Describe who is visiting or what they want to do.", true); return; }
+  const isPhone = /phone|mobile|iphone|android/i.test(`${who} ${goal}`);
+  const custom = {
+    id: `custom-${Date.now().toString(36)}`,
+    name: who || "Custom Customer",
+    avatar: isPhone ? "📱" : "✨",
+    actor: "guest",
+    device: isPhone ? "iPhone 13" : "desktop",
+    authenticated: false,
+    why: goal || who,
+    goal: goal || `Visit the site as ${who} and complete their main goal.`,
+    checks: ["plain-English customer goal", "usability & conversion friction", "bugs & broken steps"],
+  };
+  runCustomerVisit(form.dataset.customCustomerForm, [custom]).catch((error) => toast(error.message, true));
+});
+
 document.addEventListener("click", (event) => {
+  const reconPick = event.target.closest("[data-recon-pick]");
+  if (reconPick) {
+    const index = Number(reconPick.dataset.reconPick);
+    state.reconPick = index === reconViews().length - 1 ? null : index;
+    renderReconStage();
+    return;
+  }
+  const selectBusiness = event.target.closest("[data-select-business]");
+  if (selectBusiness) {
+    const match = state.businessMatches?.[Number(selectBusiness.dataset.selectBusiness)];
+    const pendingIntent = state.pendingIntent;
+    if (match) {
+      if (pendingIntent?.goal && match.website) {
+        clearBusinessResults();
+        if (state.session?.access === "anonymous") {
+          promptSignInForExplore(`${pendingIntent.goal} on ${match.website}`);
+          return;
+        }
+        state.promptRun = true; state.promptPlatform = "web";
+        state.customerReport = null; state.brand = null; state.brandOffer = match.website;
+        showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
+        runCustomerVisit(match.website, [buildCustomerFromIntent(pendingIntent)]).catch((error) => toast(error.message, true));
+        return;
+      }
+      const knownSurfaces = (Array.isArray(match.surfaces) ? match.surfaces : [])
+        .filter((s) => s.kind !== "website" && s.url);
+      if (!knownSurfaces.length && match.listing) knownSurfaces.push({ kind: "app-store", url: match.listing });
+      mapBrand(match.website || "", { name: match.name || "", knownSurfaces }).catch((error) => toast(error.message, true));
+    }
+    return;
+  }
+  const brandExplore = event.target.closest("[data-brand-explore]");
+  if (brandExplore) { exploreBrandWebsite(brandExplore.dataset.brandExplore).catch((error) => toast(error.message, true)); return; }
+  const brandRefresh = event.target.closest("[data-brand-refresh]");
+  if (brandRefresh && state.brand) {
+    const known = (state.brand.surfaces || []).filter((s) => s.url).map((s) => ({ kind: s.kind, url: s.url }));
+    mapBrand(state.brand.url || "", { name: state.brand.name || "", knownSurfaces: known }).catch((error) => toast(error.message, true));
+    return;
+  }
+  const backJourneys = event.target.closest("[data-back-to-journeys]");
+  if (backJourneys) {
+    state.customerReport = null;
+    if (state.suggestedCustomers?.length) { setStageMode("picker"); renderCustomerPickerStage(); }
+    renderBrand();
+    document.getElementById("stage")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  const openPremium = event.target.closest("[data-open-premium]");
+  if (openPremium) {
+    event.preventDefault();
+    openPremiumModal({ reason: openPremium.dataset.openPremium || "parallel", url: openPremium.dataset.premiumUrl || state.pickerUrl || "" });
+    return;
+  }
+  if (event.target.closest("[data-premium-close]") || event.target.id === "premium-modal") {
+    event.preventDefault();
+    closePremiumModal();
+    return;
+  }
+  if (event.target.closest("#premium-upgrade-btn")) {
+    event.preventDefault();
+    const btn = $("#premium-upgrade-btn");
+    const confirmed = $("#premium-confirmed");
+    if (btn) btn.disabled = true;
+    const email = state.session?.email || "";
+    const done = () => {
+      if (btn) btn.textContent = "Premium requested ✓";
+      if (confirmed) {
+        confirmed.textContent = email
+          ? `We've noted your Premium request for ${email} — we'll reach out shortly to activate your plan.`
+          : "We've noted your Premium request — we'll reach out shortly to activate your plan.";
+        confirmed.classList.remove("hidden");
+      }
+    };
+    if (email) api("/api/cloud/interest", { method: "POST", body: JSON.stringify({ email }) }).then(done, done);
+    else done();
+    return;
+  }
+  if (event.target.closest("#premium-owner-bypass")) {
+    event.preventDefault();
+    const targetUrl = state.premiumContext?.url || state.pickerUrl || state.brand?.url || state.brandOffer || "";
+    closePremiumModal();
+    if (targetUrl && state.suggestedCustomers?.length) {
+      runCustomerVisit(targetUrl, state.suggestedCustomers).catch((error) => toast(error.message, true));
+    }
+    return;
+  }
+  const brandCustomers = event.target.closest("[data-brand-customers]");
+  if (brandCustomers) { showCustomerPicker(brandCustomers.dataset.brandCustomers).catch((error) => toast(error.message, true)); return; }
+  const watchOne = event.target.closest("[data-watch-customer]");
+  if (watchOne) {
+    const idx = Number(watchOne.dataset.watchCustomer);
+    const chosen = state.suggestedCustomers?.[idx];
+    runCustomerVisit(watchOne.dataset.watchUrl, chosen ? [chosen] : null).catch((error) => toast(error.message, true));
+    return;
+  }
+  const watchAll = event.target.closest("[data-watch-all]");
+  if (watchAll) { runCustomerVisit(watchAll.dataset.watchAll, state.suggestedCustomers || []).catch((error) => toast(error.message, true)); return; }
+  const openPlatforms = event.target.closest("[data-open-platforms]");
+  if (openPlatforms) { activateView("platforms"); return; }
   const brandSite = event.target.closest("[data-brand-site]");
   if (brandSite) { mapBrand(brandSite.dataset.brandSite).catch((error) => toast(error.message, true)); return; }
   const brandAudit = event.target.closest("[data-brand-audit]");
@@ -1882,6 +3742,7 @@ document.addEventListener("click", (event) => {
   if (event.target.closest("[data-apikey-forget]")) {
     api("/api/engines/api-key", { method:"DELETE" }).then(async () => { toast("Key forgotten."); await refreshSetup(); }).catch((error) => toast(error.message, true));
   }
+  if (event.target.closest("[data-claude-signin]")) { signInWithClaude(); return; }
   if (event.target.closest("[data-codex-signin]")) {
     api("/api/engines/codex/sign-in", { method:"POST", body:"{}" }).then(async (data) => {
       if (data.alreadySignedIn) { toast("Codex is already signed in."); return; }
@@ -1911,10 +3772,6 @@ document.addEventListener("click", (event) => {
       .then(async () => { toast(planKind === "paid" ? "Marked paid." : `Trial set to ${planDays} days from today.`); await loadAdmin(); renderAdmin(); })
       .catch((error) => toast(error.message, true));
   }
-  if (event.target.closest("#selfhost-copy")) {
-    const text = $("#selfhost-command")?.textContent || "";
-    navigator.clipboard?.writeText(text).then(() => toast("Copied. Run it in a terminal on your machine."), () => toast("Select the command and copy it.", true));
-  }
   const liveControl = event.target.closest("[data-live-control]");
   if (liveControl) {
     const target = liveControl.dataset.liveTarget;
@@ -1930,20 +3787,12 @@ document.addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = $("#chat-prompt-input");
     const prompt = String(input?.value || "").trim();
-    if (!prompt || state.activeJob) return;
+    if (!prompt || state.activeJob || state.chatBusy) return;
     input.value = "";
+    input.style.height = "";
     setChatCollapsed(false);
-    runOperation("agent", { prompt, thread: "studio" }, { input: prompt }).catch((error) => toast(error.message, true));
-    return;
-  }
-  const cloudForm = event.target.closest("#cloud-interest");
-  if (cloudForm) {
-    event.preventDefault();
-    try {
-      await api("/api/cloud/interest", { method:"POST", body: JSON.stringify({ email: cloudForm.elements.email?.value || "" }) });
-      cloudForm.classList.add("hidden");
-      const sent = $("#cloud-sent"); if (sent) { sent.textContent = "Noted — we will write when the cloud opens."; sent.classList.remove("hidden"); }
-    } catch (error) { toast(error.message, true); }
+    if (state.session?.access === "account") sendHostedChat(prompt);
+    else askAgent(prompt);
     return;
   }
   const keyForm = event.target.closest("#setup-apikey");
@@ -1986,24 +3835,56 @@ document.addEventListener("submit", (event) => {
   if (ask) { event.preventDefault(); answerAsk(ask, "submit"); }
   const alertsForm = event.target.closest("#alerts-form");
   if (alertsForm) { event.preventDefault(); saveAlerts(alertsForm.elements.webhook?.value || $("#alert-webhook")?.value || ""); }
+  const schedForm = event.target.closest("#schedule-form");
+  if (schedForm) { event.preventDefault(); addSchedule(schedForm.elements.target?.value || "", schedForm.elements.frequency?.value || "daily"); }
   const signin = event.target.closest("#signin-form");
-  if (signin) { event.preventDefault(); requestSignInLink(signin.elements.email.value.trim()); }
+  if (signin) { event.preventDefault(); submitPasswordAuth(signin.elements.email.value.trim(), signin.elements.password?.value || ""); }
   const keep = event.target.closest("#chat-keep");
   if (keep) { event.preventDefault(); keepJourney(keep); }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.signInOpen) { state.signInOpen = false; renderAccount(); }
+  if (event.key === "Escape" && state.premiumOpen) { closePremiumModal(); }
+  // The chat box behaves like every chat: Enter sends, Shift+Enter starts a new line.
+  if (event.target.id === "chat-prompt-input" && event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("#chat-prompt")?.requestSubmit();
+  }
+});
+// …and grows with what is typed, up to a few lines, then scrolls.
+document.addEventListener("input", (event) => {
+  if (event.target.id !== "chat-prompt-input") return;
+  const box = event.target;
+  box.style.height = "auto";
+  box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
 });
 document.addEventListener("click", (event) => {
   const button = event.target.closest("#chat-ask [data-ask]");
   if (button && button.type === "button") { event.preventDefault(); answerAsk(button.closest("#chat-ask"), button.dataset.ask); }
+  const toggleReplay = event.target.closest("[data-toggle-replay]");
+  if (toggleReplay) { event.preventDefault(); toggleVisitVideo(); return; }
+  const schedWeeklyFlow = event.target.closest("[data-schedule-weekly-flow]");
+  if (schedWeeklyFlow) { event.preventDefault(); addSchedule(`flow:${schedWeeklyFlow.dataset.scheduleWeeklyFlow}`, "weekly"); return; }
+  const schedWeeklyUrl = event.target.closest("[data-schedule-weekly-url]");
+  if (schedWeeklyUrl) { event.preventDefault(); addSchedule(schedWeeklyUrl.dataset.scheduleWeeklyUrl, "weekly"); return; }
   const play = event.target.closest("[data-run-journey]");
   if (play) { event.preventDefault(); runJourney(play.dataset.runJourney).catch((error) => toast(error.message, true)); }
   if (event.target.closest("[data-signin]")) {
     event.preventDefault();
-    // With Cloudflare Access in front, the sign-in page is Cloudflare's; otherwise ask for an
-    // address here and mail a link.
-    if (state.session?.signInProvider === "cloudflare") { location.href = "/auth/cloudflare"; return; }
-    state.signInOpen = true; renderAccount(); showPrompt(); setTimeout(() => $("#signin-email")?.focus(), 50);
+    openAuthModal("signin");
+  }
+  if (event.target.closest("[data-register]")) {
+    event.preventDefault();
+    openAuthModal("register");
+  }
+  const authModeBtn = event.target.closest("[data-auth-mode]");
+  if (authModeBtn) {
+    event.preventDefault();
+    setAuthMode(authModeBtn.dataset.authMode);
+    setTimeout(() => $("#signin-email")?.focus(), 20);
   }
   if (event.target.closest("[data-signout]")) { event.preventDefault(); signOut(); }
+  if (event.target.closest("[data-signin-close]") || event.target.id === "signin-card") { event.preventDefault(); state.signInOpen = false; renderAccount(); }
   if (event.target.closest("[data-keep=dismiss]")) { event.preventDefault(); state.pendingKeep = null; renderChat(); }
   const openB = event.target.closest("[data-open-brand]");
   if (openB) { event.preventDefault(); openBrand(openB.dataset.openBrand).catch((error) => toast(error.message, true)); return; }
@@ -2014,6 +3895,10 @@ document.addEventListener("click", (event) => {
   if (event.target.closest("[data-open-owned]")) { event.preventDefault(); showProduct(); activateView("runs"); renderRuns(); }
   if (event.target.closest("[data-alert-test]")) { event.preventDefault(); testAlerts(); }
   if (event.target.closest("[data-alert-clear]")) { event.preventDefault(); saveAlerts(""); }
+  const delSched = event.target.closest("[data-delete-schedule]");
+  if (delSched) { event.preventDefault(); deleteSchedule(delSched.dataset.deleteSchedule); }
+  const runSchedUrl = event.target.closest("[data-schedule-run-url]");
+  if (runSchedUrl) { event.preventDefault(); startFromPrompt(runSchedUrl.dataset.scheduleRunUrl).catch((error) => toast(error.message, true)); }
   if (event.target.closest("#create-token")) { event.preventDefault(); createToken(); }
   const revoke = event.target.closest("[data-revoke-token]");
   if (revoke) { event.preventDefault(); revokeToken(revoke.dataset.revokeToken).catch((error) => toast(error.message, true)); }
@@ -2030,8 +3915,35 @@ document.addEventListener("click", (event) => {
 $$("[data-brand-home]").forEach((button) => button.addEventListener("click", () => state.project?.connected ? (showProduct(), activateView("overview")) : showPrompt()));
 $("#command-run").addEventListener("click", () => { state.promptRun = false; runOperation("initialize", operationPayload({ explore:true })).catch((error) => toast(error.message, true)); });
 $("#refresh-project").addEventListener("click", () => refresh().catch((error) => toast(error.message, true)));
-$("#change-source").addEventListener("click", showPrompt);
-$("#chat-toggle").addEventListener("click", () => setChatCollapsed(!state.chatCollapsed));
+$("#change-source").addEventListener("click", () => {
+  showPrompt();
+  if (state.session?.mode === "public") refreshSession().catch((error) => toast(error.message, true));
+});
+window.addEventListener("pageshow", (event) => {
+  if (!event.persisted || state.session?.mode !== "public") return;
+  const previous = state.session;
+  refreshSession().then(() => {
+    if (state.session.access !== previous.access || state.session.email !== previous.email) return refresh();
+  }).catch((error) => toast(error.message, true));
+});
+$("#chat-toggle").addEventListener("click", () => isDocked() ? setReadFolded(!state.readFolded) : setChatCollapsed(!state.chatCollapsed));
+$("#read-fold").addEventListener("click", () => { setReadFolded(true); $("#chat-toggle").focus(); });
+$("#rail-toggle").addEventListener("click", () => { state.railOpen = !state.railOpen; syncReading(); });
+$("#read-resize").addEventListener("pointerdown", startReadResize);
+$("#read-resize").addEventListener("dblclick", () => setReadWidth(READ_WIDTH.base));
+$("#read-resize").addEventListener("keydown", nudgeReadWidth);
+window.addEventListener("resize", () => { if (isDocked()) applyReadWidth(); });
+try { state.readWidth = Number(localStorage.getItem("tapp:read-width")) || READ_WIDTH.base; } catch { /* storage may be unavailable */ }
+$("#chat-expand").addEventListener("click", () => setChatExpanded(!state.chatExpanded));
+$("#chat-transcript").addEventListener("toggle", (event) => {
+  const details = event.target?.closest?.("details.chat-activity");
+  if (!details) return;
+  const key = details.dataset.activityKey;
+  if (!key) return;
+  if (details.open) state.openActivities.add(key);
+  else state.openActivities.delete(key);
+}, true);
+try { if (localStorage.getItem("tapp:chat-expanded") === "1") setChatExpanded(true); } catch { /* storage may be unavailable */ }
 $("#repository-switcher").addEventListener("change", async (event) => {
   try { await api("/api/repositories/select", { method:"POST", body:JSON.stringify({ id:event.target.value }) }); state.selectedTargetId = ""; await refreshSession(); await refresh(); } catch (error) { toast(error.message, true); }
 });
@@ -2056,7 +3968,13 @@ function signInOutcome() {
   try { outcome = new URLSearchParams(window.location.search).get("signin") || ""; } catch { return; }
   if (!outcome) return;
   try { window.history.replaceState({}, "", window.location.pathname); } catch { /* history may be unavailable */ }
-  if (outcome === "done") toast(`Signed in${state.session?.email ? ` as ${state.session.email}` : ""}.`);
+  if (outcome === "done") {
+    if (state.session?.access === "account") toast(`Signed in as ${state.session.email}.`);
+    else if (state.session?.access === "anonymous") {
+      toast("Tapp could not restore your sign-in. Try signing in again.", true);
+      openAuthModal("signin");
+    }
+  }
   if (outcome === "expired") { toast("That sign-in link has expired or was already used — ask for a new one.", true); state.signInOpen = true; renderAccount(); }
   if (outcome === "failed") { toast("That sign-in did not complete. Try again, or ask for a link by email.", true); state.signInOpen = true; renderAccount(); }
 }
@@ -2082,7 +4000,7 @@ try {
   }
   await refreshSession();
   await refresh();
-  if (state.project?.connected && !state.project?.state?.inspected) await runOperation("initialize", { write:true });
+  if (state.project?.connected && !state.project?.state?.inspected) await runOperation("initialize", { write:true }, { quiet:true });
   signInOutcome();
   // A link to /#runs (or a bookmark) opens what you own rather than the empty prompt.
   if (window.location.hash === "#runs" && (state.journeys?.length || state.audits?.length || state.explores?.length)) {
@@ -2091,15 +4009,20 @@ try {
   // admin.runtapp.com redirects to /admin: open the owner's view, or say plainly why it is not here.
   if (window.location.pathname === "/admin") {
     if (state.session?.admin) { showProduct(); activateView("admin"); renderAdmin(); }
-    else if (state.session?.access === "anonymous") { state.signInOpen = true; renderAccount(); showPrompt(); }
+    else if (state.session?.access === "anonymous") { openAuthModal("signin"); }
     else toast("That account is not an owner of this deployment.", true);
   }
 
   const handoff = handoffTarget();
-  if (handoff) {
+  let pendingExplore = "";
+  if (state.session?.access === "account") {
+    try { pendingExplore = localStorage.getItem("tapp:pending-explore") || ""; if (pendingExplore) localStorage.removeItem("tapp:pending-explore"); } catch {}
+  }
+  const initialTarget = handoff || pendingExplore;
+  if (initialTarget) {
     const input = $("#prompt-input");
-    if (input) input.value = handoff;
-    if (classifyPrompt(handoff).kind === "business") { showPrompt(); clearBusinessResults(); }
-    else await startFromPrompt(handoff);
+    if (input) input.value = initialTarget;
+    if (classifyPrompt(initialTarget).kind === "business") { showPrompt(); clearBusinessResults(); }
+    else await startFromPrompt(initialTarget);
   }
 } catch (error) { toast(error.message, true); }

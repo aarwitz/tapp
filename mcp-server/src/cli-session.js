@@ -15,9 +15,11 @@ import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
-import { webSessionSnapshot, actOnWebPage } from "./web-session.js";
+import { webSessionSnapshot, actOnWebPage, WEB_INSPECT_ACTIONS } from "./web-session.js";
+import { validateFlowSteps, flowVariables, normalizeFlowStep } from "./flow-runtime.js";
+import { flowToYaml } from "./journeys.js";
 
-export const SESSION_ACTIONS = Object.freeze(["start", "tap", "type", "wait", "back", "swipe", "login", "tree", "screenshot", "end"]);
+export const SESSION_ACTIONS = Object.freeze(["start", "tap", "type", "select", "press", "open_url", "wait", "back", "swipe", "login", "tree", "text", "screenshot", "steps", "script", "source", "network", "request", "evaluate", "save_flow", "reset_recording", "end"]);
 
 export function sessionFile(home) { return path.join(home, "session.json"); }
 function profileDir(home) { return path.join(home, "session-profile"); }
@@ -105,7 +107,7 @@ export async function startSession({ home, url, headed = false, loadPlaywright =
   let session;
   try {
     const endpoint = await waitForEndpoint(port);
-    session = { platform: "web", endpoint, port, pid: child.pid, url: target.href, startedAt: new Date().toISOString(), headed: !!headed };
+    session = { platform: "web", endpoint, port, pid: child.pid, url: target.href, startUrl: target.href, recording: [], startedAt: new Date().toISOString(), headed: !!headed };
     const { browser, page } = await attach(session, { loadPlaywright });
     try {
       await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -121,19 +123,189 @@ export async function startSession({ home, url, headed = false, loadPlaywright =
   }
 }
 
+function recordCliStep(recording, cmd, { typedInto = "", isSecure = false, currentUrl = "" } = {}) {
+  if (!Array.isArray(recording)) return;
+  switch (cmd.action) {
+    case "tap": if (cmd.id || cmd.label) recording.push({ tap: cmd.id || cmd.label }); break;
+    case "type": {
+      const field = cmd.id || cmd.label || typedInto || "";
+      const redacted = isSecure || /\b(password|passcode|pin|secret)\b/i.test(field) ? "$TEST_PASSWORD" : String(cmd.text ?? "");
+      if (field) recording.push({ type: { field, value: redacted } });
+      break;
+    }
+    case "wait": {
+      const target = cmd.id || cmd.text || "";
+      if (target) recording.push({ wait_for: target });
+      break;
+    }
+    case "select": if (cmd.id || cmd.label) recording.push({ select: { field: cmd.id || cmd.label, value: String(cmd.text ?? "") } }); break;
+    case "press": recording.push({ press: cmd.id || cmd.label ? { key: cmd.key || "Enter", target: cmd.id || cmd.label } : (cmd.key || "Enter") }); break;
+    case "open_url": {
+      if (cmd.url) {
+        let abs = String(cmd.url);
+        if (!/^https?:\/\//i.test(abs) && currentUrl && /^https?:\/\//i.test(currentUrl)) {
+          try { abs = new URL(abs, currentUrl).href; } catch { /* keep raw */ }
+        }
+        recording.push({ open_url: abs });
+      }
+      break;
+    }
+    case "login": recording.push({ login: { email: "$TEST_EMAIL", password: "$TEST_PASSWORD" } }); break;
+    case "swipe": recording.push({ swipe: cmd.direction || "up" }); break;
+    case "back": recording.push({ back: true }); break;
+    default: break;
+  }
+}
+
+export function saveCliSessionFlow({ home, projectDir = process.cwd(), name, stepsOverride = null, replace = false, keepRecording = false, url = "" }) {
+  const session = readSession(home);
+  if (!session) throw new Error("No session is running. Start one with `tapp session start <url>`.");
+  const flowName = String(name || "").trim();
+  if (!flowName) throw new Error("Flow name is required");
+  const root = path.resolve(projectDir);
+  const slug = flowName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "flow";
+  const dir = path.join(root, ".tapp", "flows");
+  const outPath = path.join(dir, `${slug}.yml`);
+  if (fs.existsSync(outPath) && !replace) throw new Error(`Flow '${path.relative(root, outPath)}' already exists (use --replace to overwrite).`);
+  const steps = Array.isArray(stepsOverride) ? [...stepsOverride] : [...(session.recording || [])];
+  if (!steps.length) throw new Error("Nothing recorded yet — perform some session actions first.");
+  const resolvedUrl = String(url || session.startUrl || session.url || "").trim();
+  const flow = { name: flowName, platform: "web", ...(resolvedUrl ? { url: resolvedUrl } : {}), steps };
+  const errors = validateFlowSteps(flow, "web");
+  if (errors.length) throw new Error(`Recorded flow has invalid steps: ${errors.join("; ")}`);
+  const yaml = flowToYaml(flow);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(outPath, `${yaml}\n`, { flag: replace ? "w" : "wx" });
+  if (!keepRecording && !Array.isArray(stepsOverride)) {
+    writeSession(home, { ...session, recording: [], startUrl: session.url || session.startUrl });
+  }
+  return { status: "ok", path: path.relative(root, outPath), flow, yaml };
+}
+
 /** One step against the running session. The browser is left running afterwards. */
-export async function actInSession({ home, cmd, loadPlaywright = null }) {
+export async function actInSession({ home, cmd, projectDir = process.cwd(), loadPlaywright = null }) {
   const session = readSession(home);
   if (!session) throw new Error("No session is running. Start one with `tapp session start <url>`.");
   if (!sessionAlive(session)) { clearSession(home); throw new Error("The session browser is gone. Start a new one with `tapp session start <url>`."); }
+  if (cmd.action === "reset_recording") {
+    const cleared = (session.recording || []).length;
+    writeSession(home, { ...session, recording: [], startUrl: session.url || session.startUrl });
+    return { status: "ok", data: `Cleared ${cleared} recorded step(s).`, cleared };
+  }
+  if (cmd.action === "save_flow") {
+    const saved = saveCliSessionFlow({ home, projectDir, name: cmd.name, replace: cmd.replace === true, keepRecording: cmd.keepRecording === true, url: cmd.url || "" });
+    return { ...saved, data: `Saved flow ${saved.path} (${saved.flow.steps.length} steps)` };
+  }
+  const recording = Array.isArray(session.recording) ? [...session.recording] : [];
   const { browser, page } = await attach(session, { loadPlaywright });
   try {
-    const outcome = cmd.action === "tree" || cmd.action === "screenshot"
-      ? { status: "ok", detail: null, typedInto: null }
-      : await actOnWebPage(page, cmd, { creds: {} });
+    let outcome;
+    if (cmd.action === "steps") {
+      const steps = Array.isArray(cmd.steps) ? cmd.steps : [];
+      const errors = validateFlowSteps({ platform: "web", url: page.url(), steps });
+      if (errors.length) outcome = { status: "usage", detail: errors.join("; "), data: null };
+      else {
+        const { executeWebFlowStep } = await import("./web-flow.js");
+        const vars = flowVariables({}, {});
+        const log = [];
+        let status = "ok";
+        for (const [i, step] of steps.entries()) {
+          const before = page.url();
+          const res = await executeWebFlowStep({ page, step, vars, defaultTimeout: 6000, flowDir: projectDir });
+          const moved = page.url() !== before ? ` → ${page.url()}` : "";
+          const name = normalizeFlowStep(step).action;
+          log.push(`${i + 1}. ${res.status === "pass" ? "✅" : res.status === "skip" ? "⚪️" : "❌"} ${name} ${res.target || ""}${res.detail ? ` — ${res.detail}` : ""}${moved}`);
+          if (res.status !== "fail") recording.push(step);
+          else { status = "failed"; break; }
+        }
+        outcome = { status, detail: null, data: log.join("\n") };
+      }
+    } else if (cmd.action === "screenshot") {
+      const shotsDir = path.join(home, "shots");
+      fs.mkdirSync(shotsDir, { recursive: true });
+      const shotPath = path.join(shotsDir, `session-${Date.now()}.jpg`);
+      await page.screenshot({ path: shotPath, type: "jpeg", quality: 70 });
+      outcome = { status: "ok", detail: null, data: `Screenshot saved: ${shotPath}`, screenshotPath: shotPath };
+    } else if (cmd.action === "tree") {
+      outcome = { status: "ok", detail: null, typedInto: null };
+    } else {
+      const scriptStartUrl = page.url() || session.startUrl || session.url || "";
+      let clearedDuringScript = false;
+      const runSteps = async (stepList) => {
+        const steps = Array.isArray(stepList) ? stepList : [];
+        const errors = validateFlowSteps({ platform: "web", url: page.url(), steps });
+        if (errors.length) return { status: "usage", detail: errors.join("; "), data: null };
+        const { executeWebFlowStep } = await import("./web-flow.js");
+        const vars = flowVariables({}, {});
+        const log = [];
+        let status = "ok";
+        for (const [i, step] of steps.entries()) {
+          const before = page.url();
+          const res = await executeWebFlowStep({ page, step, vars, defaultTimeout: 6000, flowDir: projectDir });
+          const moved = page.url() !== before ? ` → ${page.url()}` : "";
+          const name = normalizeFlowStep(step).action;
+          log.push(`${i + 1}. ${res.status === "pass" ? "✅" : res.status === "skip" ? "⚪️" : "❌"} ${name} ${res.target || ""}${res.detail ? ` — ${res.detail}` : ""}${moved}`);
+          if (res.status !== "fail") recording.push(step);
+          else { status = "failed"; break; }
+        }
+        return { status, detail: null, data: log.join("\n"), recordedSteps: recording.length };
+      };
+      const scriptHelpers = {
+        steps: runSteps,
+        saveFlow: (name, stepList, opts = {}) => {
+          // Persist in-memory steps recorded during this script before saving implicit recordings.
+          if (!Array.isArray(stepList)) {
+            writeSession(home, { ...session, url: page.url() || session.url, recording });
+          }
+          const saved = saveCliSessionFlow({
+            home, projectDir, name,
+            stepsOverride: Array.isArray(stepList) ? stepList : null,
+            replace: opts.replace === true,
+            keepRecording: opts.keepRecording === true,
+            url: opts.url || (Array.isArray(stepList) ? scriptStartUrl : (session.startUrl || scriptStartUrl)),
+          });
+          if (!Array.isArray(stepList) && opts.keepRecording !== true) {
+            recording.length = 0;
+            clearedDuringScript = true;
+          }
+          return saved;
+        },
+        personas: async () => {
+          const { derivePersonas } = await import("./personas.js");
+          let actors = {};
+          try {
+            const { readProjectConfig } = await import("./project-config.js");
+            actors = readProjectConfig(projectDir)?.config?.actors || {};
+          } catch {}
+          let uiMap = null;
+          try {
+            const mapPath = path.join(projectDir, ".tapp", "ui-map.json");
+            if (fs.existsSync(mapPath)) uiMap = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+          } catch {}
+          return derivePersonas({ actors, uiMap, surfaceKind: "web" });
+        },
+        checkpointFinding: async (item, opts = {}) => {
+          const { appendFeedbackCheckpoint } = await import("./personas.js");
+          const dir = opts.dir
+            ? path.resolve(projectDir, String(opts.dir))
+            : path.join(home, "checkpoints", (new URL(session.url).origin || "session").replace(/[^a-z0-9.-]/gi, "_"));
+          return appendFeedbackCheckpoint(dir, item, { target: session.startUrl || page.url() || "" });
+        },
+      };
+      const onRecord = (recCmd) => {
+        recordCliStep(recording, recCmd, { isSecure: recCmd.isSecure === true, currentUrl: page.url() || session.url });
+      };
+      outcome = await actOnWebPage(page, cmd, { creds: {}, origin: new URL(session.url).origin, scriptHelpers, onRecord });
+      if (outcome.status === "ok" && !WEB_INSPECT_ACTIONS.includes(cmd.action)) {
+        recordCliStep(recording, cmd, { typedInto: outcome.typedInto, isSecure: outcome.isSecure === true, currentUrl: page.url() || session.url });
+      }
+      if (clearedDuringScript) {
+        session.startUrl = page.url() || session.startUrl;
+      }
+    }
     const snapshot = await webSessionSnapshot(page);
-    writeSession(home, { ...session, url: snapshot.url || session.url, screenTitle: snapshot.screenTitle });
-    return { ...outcome, ...snapshot };
+    writeSession(home, { ...session, url: snapshot.url || session.url, screenTitle: snapshot.screenTitle, recording });
+    return { ...outcome, ...snapshot, recordedSteps: recording.length };
   } finally { await browser.close().catch(() => {}); }
 }
 

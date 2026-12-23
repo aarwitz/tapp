@@ -46,7 +46,8 @@ test("browser journey: target, exploration, live session, saved Flow, gate, and 
 
     await operate("#explore");
     assert.match(await page.locator("#chat-transcript").innerText(), /Starting a release check/);
-    assert.match(await page.locator("#chat-transcript").innerText(), /[👆📍🧭⌨️🌐📱]/u, "the chat narrates with emoji-led lines");
+    assert.equal(await page.locator("#chat-transcript details.chat-activity").count() > 0, true, "the chat groups tool/action steps into expandable activity rows");
+    assert.match(await page.locator("#chat-transcript").innerText(), /Opened|Tapped/i, "the chat narrates explored actions");
     assert.equal(await page.locator("#chat-float").isVisible(), true);
     assert.match(await page.locator("#chat-transcript").innerText(), /not a release decision/, "exploration ends with an observation, never a verdict");
     assert.match(await page.locator("#chat-transcript").innerText(), /report\.html/, "the report is attached");

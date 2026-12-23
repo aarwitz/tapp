@@ -20,6 +20,7 @@ import path from "path";
 import { createRequire } from "module";
 import { execFileSync } from "child_process";
 import { submitSignIn } from "./sign-in.js";
+import { acquireBrowserSlot } from "./browser-slots.js";
 
 const CLICK_SETTLE_MS = 700;
 export const NAV_TIMEOUT_MS = 15_000;
@@ -218,7 +219,11 @@ async function captureWebControlState(page, locator) {
       return style.visibility !== "hidden" && style.display !== "none" && candidate.getClientRects().length > 0;
     };
     let wired = false;
-    for (let candidate = element; candidate && candidate !== document.body; candidate = candidate.parentElement) {
+    // Stop before framework root containers (#root, #__next, #app, or direct children of <body>):
+    // React 17/18 attaches delegated click listeners to #root, which otherwise marks every dead
+    // button in a React/Next.js SPA as "wired" and skips before-vs-after state comparison.
+    for (let candidate = element; candidate && candidate !== document.body && candidate.parentElement !== document.body; candidate = candidate.parentElement) {
+      if (candidate.matches && candidate.matches("#root,#__next,#app,[data-reactroot]")) break;
       if ((candidate[key] && candidate[key].size > 0) || typeof candidate.onclick === "function" || candidate.hasAttribute("onclick")) {
         wired = true;
         break;
@@ -425,6 +430,23 @@ const OVERLAY_DISMISSALS = [
 ];
 // Never press these to get past an overlay: each one grants something on the person's behalf.
 const OVERLAY_NEVER = /allow|accept|enable|agree|subscribe|sign ?up|turn on|share (my )?location|grant/i;
+// Narrow consent filter for general app buttons: avoids granting cookie/location/notification
+// permissions without skipping real product flows like "Sign up", "Accept invite", or "Subscribe".
+const CONSENT_BUTTON_NEVER = /accept (all )?cookies|allow (device )?location|share (my )?location|(enable|turn on) notifications|subscribe to (our )?newsletter/i;
+
+// TM-1500: a link that signs you out — by its path (/logout, /signout, ?action=logout) or its words.
+export function isSignOutLink(url, label = "") {
+  const where = `${url.pathname} ${url.search}`.toLowerCase();
+  return /log[-_ ]?out|sign[-_ ]?out|log[-_ ]?off/.test(where) || /^\s*(log ?out|sign ?out|log ?off)\b/i.test(String(label));
+}
+
+// The same screen with a different sort, order, direction or page: drop those parameters.
+const LIST_VIEW_PARAMS = /^(sort|sort_?by|order|order_?by|direction|dir|asc|desc|page|p|limit|offset|per_?page|start)$/i;
+export function linkVariantBase(url) {
+  const kept = [...url.searchParams].filter(([name]) => !LIST_VIEW_PARAMS.test(name));
+  const search = kept.length ? `?${new URLSearchParams(kept).toString()}` : "";
+  return (url.pathname.replace(/\/+$/, "") || "/") + search;
+}
 
 export function chooseOverlayDismissal(labels = []) {
   const cleaned = labels.map((label) => String(label || "").replace(/\s+/g, " ").trim()).filter(Boolean);
@@ -585,9 +607,23 @@ export function missingBrowserMessage(message = "") {
   ].join(" ");
 }
 
-export async function launchWebBrowser(chromium, options, environment = process.env) {
+export async function launchWebBrowser(chromium, options, environment = process.env, { onWait } = {}) {
   const endpoint = approvedBrowserEndpoint(environment);
   if (endpoint) return await chromium.connectOverCDP(endpoint);
+  // TM-1553: a hosted Studio caps how many Chromiums run at once; see browser-slots.js.
+  const release = await acquireBrowserSlot(environment, { onWait });
+  try {
+    const browser = await startChromium(chromium, options);
+    // A browser that cannot say when it closed cannot hold a slot; let it go rather than leak it.
+    if (typeof browser?.once === "function") browser.once("disconnected", release); else release();
+    return browser;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function startChromium(chromium, options) {
   const lines = [];
   const logger = {
     isEnabled: (name) => name === "browser",
@@ -619,8 +655,15 @@ export function webBrowserLaunchOptions(environment = process.env, { watch = fal
     throw new Error("public egress policy proxy is required");
   }
   const executable = String(environment.TAPP_BROWSER_EXECUTABLE || "").trim();
+  // Chromium's own sandbox puts each renderer — where a visited site's JavaScript runs — in Linux
+  // namespaces (no filesystem, no network of its own) under a seccomp filter. Playwright turns it
+  // off unless asked. A hosted Studio (the one that enforces public egress) opens pages strangers
+  // choose, so it must have it on; a person's own machine keeps Playwright's default, because the
+  // sandbox needs kernel support some Linux CI hosts and containers lack (TM-1553 follow-up).
+  const sandbox = environment.TAPP_ENFORCE_PUBLIC_EGRESS === "1" || environment.TAPP_CHROMIUM_SANDBOX === "1";
   return {
     headless: !watch,
+    ...(sandbox ? { chromiumSandbox: true } : {}),
     ...(executable ? { executablePath: executable } : {}),
     ...(watch ? { slowMo: 200 } : {}),
     ...(browserProxy ? { proxy: { server: browserProxy, bypass: "<-loopback>" } } : {}),
@@ -669,12 +712,28 @@ export function webUnavailableShellPhrase(html) {
   return match ? match[1] : null;
 }
 
+const DEFAULT_CUSTOMER_AVATAR_SVG = "data:image/svg+xml;utf8," + encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect width="96" height="96" rx="48" fill="url(#bg)"/><circle cx="48" cy="37" r="17" fill="#fde6d2"/><path d="M22 86c3-17 14-26 26-26s23 9 26 26" fill="#0f172a"/><path d="M31 35c1-12 8-18 17-18 10 0 17 7 18 19-4-6-10-8-18-8-7 0-13 2-17 7z" fill="#1e293b"/></svg>`
+);
+
 // A headed Playwright browser does not move the host OS pointer when locator.click() runs. In
-// explicit watch mode, draw a pointer inside the controlled page so a human can follow Tapp's
-// real actions. The UI lives in a closed shadow root, ignores pointer events, and is hidden from
-// evidence screenshots; it therefore cannot become an app control or alter detector input.
-async function installWebWatchUi(context) {
-  await context.addInitScript(() => {
+// explicit watch mode (or live customer-visit recordings), draw a crisp pointer with the
+// visiting customer's profile picture hovering above it and a tap ripple on every click.
+// The UI lives in a closed shadow root, ignores pointer events, and is hidden from evidence
+// screenshots; it therefore cannot become an app control or alter detector input.
+export async function installWebWatchUi(context, { customer = null } = {}) {
+  const initialCustomer = customer ? {
+    name: String(customer.name || "Tapp"),
+    role: String(customer.role || ""),
+    avatarUrl: String(customer.avatarUrl || DEFAULT_CUSTOMER_AVATAR_SVG),
+    accent: String(customer.accent || "#3b82f6"),
+  } : {
+    name: "Tapp",
+    role: "",
+    avatarUrl: DEFAULT_CUSTOMER_AVATAR_SVG,
+    accent: "#3b82f6",
+  };
+  await context.addInitScript((initCustomer) => {
     const stateKey = Symbol.for("tapp.watchUi");
     const ensure = () => {
       if (window[stateKey]?.host?.isConnected) return window[stateKey];
@@ -690,43 +749,122 @@ async function installWebWatchUi(context) {
       const shadow = host.attachShadow({ mode: "closed" });
       const style = document.createElement("style");
       style.textContent = `
-        .cursor { position: fixed; left: 24px; top: 72px; width: 22px; height: 28px;
-          filter: drop-shadow(0 2px 2px rgba(0,0,0,.45)); transition: left 260ms ease, top 260ms ease;
-          transform: rotate(-8deg); }
-        .cursor::before { content: ""; display: block; width: 100%; height: 100%; background: #111827;
+        .rig { position: fixed; left: 60px; top: 90px; pointer-events: none;
+          transition: left 420ms cubic-bezier(.22,1,.36,1), top 420ms cubic-bezier(.22,1,.36,1); }
+        .cursor { position: relative; width: 28px; height: 34px;
+          filter: drop-shadow(0 4px 6px rgba(0,0,0,.45));
+          transform: rotate(-6deg); transform-origin: 2px 2px;
+          transition: transform 110ms ease; }
+        .rig.clicking .cursor { transform: rotate(-6deg) scale(0.84); }
+        .cursor::before { content: ""; display: block; width: 100%; height: 100%; background: #0b1120;
           clip-path: polygon(0 0, 0 88%, 25% 67%, 39% 100%, 53% 93%, 39% 61%, 70% 61%); }
-        .cursor::after { content: ""; position: absolute; inset: 2px 3px 4px 2px; background: white;
+        .cursor::after { content: ""; position: absolute; inset: 2.5px 3.5px 4.5px 2.5px; background: #ffffff;
           clip-path: polygon(0 0, 0 79%, 25% 59%, 40% 91%, 46% 88%, 32% 55%, 60% 55%); }
+        .avatar-wrap { position: absolute; left: 18px; top: -54px; display: flex; align-items: center; gap: 9px;
+          padding: 4px 12px 4px 4px; border-radius: 999px;
+          background: rgba(15, 23, 42, .94); color: #f8fafc;
+          border: 2px solid var(--accent, #3b82f6);
+          box-shadow: 0 10px 26px rgba(0,0,0,.38);
+          white-space: nowrap;
+          font: 600 13px/1.25 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+        .avatar-img { width: 42px; height: 42px; border-radius: 50%; object-fit: cover; flex: none;
+          border: 2px solid rgba(255,255,255,.92); background: #1e293b; }
+        .avatar-meta { display: flex; flex-direction: column; gap: 1px; }
+        .avatar-name { font-size: 13px; font-weight: 700; color: #fff; }
+        .avatar-act { font-size: 11.5px; font-weight: 500; color: #93c5fd; max-width: 220px;
+          overflow: hidden; text-overflow: ellipsis; }
+        .ripple { position: fixed; width: 22px; height: 22px; margin-left: -11px; margin-top: -11px;
+          border-radius: 50%; border: 3px solid var(--accent, #3b82f6);
+          background: rgba(59, 130, 246, .24);
+          pointer-events: none; animation: tappRipple 520ms cubic-bezier(.16,1,.3,1) forwards; }
+        @keyframes tappRipple {
+          0% { transform: scale(0.45); opacity: 1; }
+          100% { transform: scale(3.1); opacity: 0; }
+        }
         .hud { position: fixed; top: 14px; right: 14px; max-width: min(420px, calc(100vw - 28px));
-          box-sizing: border-box; padding: 9px 12px; border-radius: 10px; color: white;
-          background: rgba(17,24,39,.92); box-shadow: 0 5px 18px rgba(0,0,0,.24);
-          font: 600 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-        .brand { color: #93c5fd; margin-right: 6px; }
+          box-sizing: border-box; padding: 8px 13px; border-radius: 999px; color: white;
+          background: rgba(15,23,42,.9); border: 1px solid rgba(255,255,255,.14);
+          box-shadow: 0 5px 18px rgba(0,0,0,.24); display: flex; align-items: center; gap: 8px;
+          font: 600 12.5px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: #34d399; flex: none; }
+        .brand { color: #93c5fd; }
       `;
+      const rig = document.createElement("div");
+      rig.className = "rig";
+      rig.style.setProperty("--accent", initCustomer.accent || "#3b82f6");
       const cursor = document.createElement("div");
       cursor.className = "cursor";
+      const avatarWrap = document.createElement("div");
+      avatarWrap.className = "avatar-wrap";
+      const avatarImg = document.createElement("img");
+      avatarImg.className = "avatar-img";
+      avatarImg.src = initCustomer.avatarUrl;
+      avatarImg.alt = initCustomer.name;
+      const avatarMeta = document.createElement("div");
+      avatarMeta.className = "avatar-meta";
+      const avatarName = document.createElement("span");
+      avatarName.className = "avatar-name";
+      avatarName.textContent = initCustomer.role ? `${initCustomer.name} · ${initCustomer.role}` : initCustomer.name;
+      const avatarAct = document.createElement("span");
+      avatarAct.className = "avatar-act";
+      avatarAct.textContent = "Browsing…";
+      avatarMeta.append(avatarName, avatarAct);
+      avatarWrap.append(avatarImg, avatarMeta);
+      rig.append(avatarWrap, cursor);
+
       const hud = document.createElement("div");
       hud.className = "hud";
-      shadow.append(style, cursor, hud);
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const hudText = document.createElement("span");
+      hud.append(dot, hudText);
+
+      shadow.append(style, rig, hud);
       (document.documentElement || document).appendChild(host);
-      const state = { host, cursor, hud };
+      const state = { host, shadow, rig, cursor, avatarWrap, avatarImg, avatarName, avatarAct, hud, hudText, customer: { ...initCustomer } };
       Object.defineProperty(window, stateKey, { value: state, configurable: true });
       return state;
     };
     Object.defineProperty(window, "__tappShowWatchAction", {
       configurable: true,
-      value: ({ x, y, action, target }) => {
+      value: ({ x, y, action, target, click = false, customer = null }) => {
         const state = ensure();
         state.host.style.display = "block";
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          state.cursor.style.left = `${Math.max(4, Math.min(window.innerWidth - 26, x))}px`;
-          state.cursor.style.top = `${Math.max(4, Math.min(window.innerHeight - 32, y))}px`;
+        if (customer) {
+          state.customer = { ...state.customer, ...customer };
+          if (customer.avatarUrl) state.avatarImg.src = customer.avatarUrl;
+          if (customer.accent) state.rig.style.setProperty("--accent", customer.accent);
+          state.avatarName.textContent = state.customer.role ? `${state.customer.name} · ${state.customer.role}` : state.customer.name;
         }
-        state.hud.replaceChildren();
+        let cx = null;
+        let cy = null;
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          cx = Math.max(8, Math.min(window.innerWidth - 28, x));
+          cy = Math.max(64, Math.min(window.innerHeight - 34, y));
+          state.rig.style.left = `${cx}px`;
+          state.rig.style.top = `${cy}px`;
+          // Keep the floating avatar pill inside the viewport near the right/top edges
+          state.avatarWrap.style.left = cx > window.innerWidth - 310 ? "-250px" : "18px";
+          state.avatarWrap.style.top = cy < 90 ? "32px" : "-54px";
+        }
+        const summary = `${action}${target ? ` · ${target}` : ""}`;
+        state.avatarAct.textContent = summary;
+        state.hudText.replaceChildren();
         const brand = document.createElement("span");
         brand.className = "brand";
-        brand.textContent = "Tapp";
-        state.hud.append(brand, document.createTextNode(`${action}${target ? ` · ${target}` : ""}`));
+        brand.textContent = `${state.customer.name} `;
+        state.hudText.append(brand, document.createTextNode(summary));
+        if (click && cx !== null && cy !== null) {
+          state.rig.classList.add("clicking");
+          setTimeout(() => state.rig.classList.remove("clicking"), 200);
+          const rip = document.createElement("div");
+          rip.className = "ripple";
+          rip.style.left = `${cx}px`;
+          rip.style.top = `${cy}px`;
+          rip.style.setProperty("--accent", state.customer.accent || "#3b82f6");
+          state.shadow.appendChild(rip);
+          setTimeout(() => rip.remove(), 560);
+        }
       },
     });
     Object.defineProperty(window, "__tappSetWatchUiVisible", {
@@ -735,12 +873,12 @@ async function installWebWatchUi(context) {
         if (window[stateKey]?.host) window[stateKey].host.style.display = visible ? "block" : "none";
       },
     });
-  });
+  }, initialCustomer);
 }
 
-async function showWebWatchAction(page, { locator = null, action = "Exploring", target = "" } = {}) {
-  let x = 28;
-  let y = 76;
+export async function showWebWatchAction(page, { locator = null, x: explicitX = null, y: explicitY = null, action = "Exploring", target = "", click = false, customer = null, moveMs = 440, clickMs = 240 } = {}) {
+  let x = Number.isFinite(explicitX) ? explicitX : 64;
+  let y = Number.isFinite(explicitY) ? explicitY : 96;
   if (locator) {
     await locator.scrollIntoViewIfNeeded().catch(() => {});
     const box = await locator.boundingBox().catch(() => null);
@@ -749,10 +887,16 @@ async function showWebWatchAction(page, { locator = null, action = "Exploring", 
       y = box.y + box.height / 2;
     }
   }
-  await page.evaluate(({ x, y, action, target }) => {
-    window.__tappShowWatchAction?.({ x, y, action, target });
-  }, { x, y, action, target }).catch(() => {});
-  await page.waitForTimeout(WATCH_ACTION_DELAY_MS).catch(() => {});
+  await page.evaluate(({ x, y, action, target, customer }) => {
+    window.__tappShowWatchAction?.({ x, y, action, target, click: false, customer });
+  }, { x, y, action, target, customer }).catch(() => {});
+  await page.waitForTimeout(moveMs).catch(() => {});
+  if (click || /^(tap|click)$/i.test(action)) {
+    await page.evaluate(({ x, y, action, target, customer }) => {
+      window.__tappShowWatchAction?.({ x, y, action, target, click: true, customer });
+    }, { x, y, action, target, customer }).catch(() => {});
+    await page.waitForTimeout(clickMs).catch(() => {});
+  }
 }
 
 async function screenshotWithoutWebWatchUi(page, options, watch) {
@@ -1069,13 +1213,24 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
   let currentScreen = start.pathname;
   let lastActionTarget = "";
   page.on("pageerror", (err) => issue("js_exception", "high", `Uncaught JS exception: ${String(err.message || err).slice(0, 120)}`, currentScreen));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") {
+      const txt = String(msg.text() || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      if (txt && !/Failed to load resource|status of 4\d\d|status of 5\d\d/i.test(txt)) {
+        issue("console_error", "medium", `Console error: ${txt}`, currentScreen);
+      }
+    }
+  });
   page.on("response", (res) => {
     try {
       const u = new URL(res.url());
       if (u.origin !== start.origin) return;
+      const method = res.request().method();
       if (res.status() >= 500) issue("network_error", "high", `${res.status()} from ${u.pathname.slice(0, 80)}`, currentScreen);
       else if (res.status() === 404 && res.request().resourceType() !== "document") {
         issue("missing_asset", "medium", `404 asset: ${u.pathname.slice(0, 80)}`, currentScreen, u.pathname);
+      } else if (res.status() >= 400 && res.status() < 500 && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+        issue("api_error", "medium", `${method} ${u.pathname.slice(0, 80)} → ${res.status()}`, currentScreen, u.pathname);
       }
     } catch {}
   });
@@ -1118,6 +1273,17 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
   let lastScreen = null;
   let pendingNavigation = null;
   let loginTried = false;
+  // TM-1500: sign back in when the session is lost mid-run, a few times at most. A crawler that
+  // followed /logout (or met a session timeout) used to spend the rest of its budget on the empty
+  // login form: 71 presses of "Sign in", 6 screens in 150 actions, on a project-board app.
+  let signedInOnce = false;
+  let reSignIns = 0;
+  const MAX_RE_SIGN_INS = 3;
+  // A control already pressed on a screen with this name. Many URLs that all redirect to the same
+  // login page are one screen, not seventy.
+  const pressedOnScreen = new Set();
+  // How many links differing only in sort/order/page parameters have been queued per base URL.
+  const variantsQueued = new Map();
 
   const screenKey = () => {
     const u = new URL(page.url());
@@ -1347,9 +1513,13 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
   }
 
   async function tryLogin(screen) {
-    if (loginTried) return null;
+    if (loginTried && !(signedInOnce && testPassword && reSignIns < MAX_RE_SIGN_INS)) return null;
     const pw = page.locator("input[type=password]").first();
     if (!(await pw.isVisible().catch(() => false))) return null;
+    if (loginTried) {
+      reSignIns += 1;
+      narrate("The session was lost — signing back in with the test account", { screen });
+    }
     if (!testPassword) {
       // No credentials. Ask, if someone is there to answer; otherwise this is where the run ends
       // its view of the application, and the report says so.
@@ -1396,6 +1566,7 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
         "login form"
       );
     } else {
+      signedInOnce = true;
       await keepSession("signed-in");
       // SPAs commonly replace the login view without changing URL. Capture the
       // authenticated state immediately so coverage does not remain stuck at 1.
@@ -1532,10 +1703,90 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
             continue;
           }
           const key = u.pathname.replace(/\/+$/, "") + u.search || "/";
-          if (!visited.has(key) && !frontier.some((item) => item.target === key)) {
+          // TM-1500: never follow a sign-out link. It ends the session the run is exploring with,
+          // and every later page is the login form.
+          if (isSignOutLink(u, link.label)) continue;
+          if (visited.has(key) || frontier.some((item) => item.target === key)) continue;
+          // Links that differ only in how a list is sorted or paged are one screen; a dashboard
+          // offered 31 of them and the crawl took every one. Keep two per base.
+          const base = linkVariantBase(u);
+          if (base !== key) {
+            const seen = variantsQueued.get(base) || 0;
+            if (seen >= 2) continue;
+            variantsQueued.set(base, seen + 1);
+          }
+          {
             frontier.push({ target: key, action: webNavigationAction(link.label, key), fromScreen: ob.screen });
           }
         } catch {}
+      }
+
+/**
+ * Safely populate visible, empty, non-authentication form fields before probing buttons on a page.
+ * Strictly skips any form containing a password field or payment/secret inputs so credential walls
+ * remain catalogue-only when no credentials are supplied.
+ */
+async function fillSafeNonAuthForms(page, { maxFields = 6 } = {}) {
+  const filled = [];
+  const fields = page.locator("input:visible, textarea:visible, select:visible");
+  const total = Math.min(await fields.count().catch(() => 0), 24);
+  const SENSITIVE = /pass(word|code)?|otp|2fa|token|secret|card|cvc|cvv|expir|ssn|social.?sec|routing|iban/i;
+  for (let i = 0; i < total && filled.length < maxFields; i++) {
+    const el = fields.nth(i);
+    const meta = await el.evaluate((node) => {
+      if (node.disabled || node.readOnly) return null;
+      const form = node.closest("form");
+      if (form && form.querySelector("input[type=password]")) return null;
+      const tag = node.tagName.toLowerCase();
+      const type = tag === "input" ? String(node.type || "text").toLowerCase() : tag;
+      if (["hidden", "submit", "button", "reset", "image", "file", "password", "checkbox", "radio"].includes(type)) return null;
+      const current = String(node.value || "").trim();
+      const name = String(node.getAttribute("name") || node.id || node.getAttribute("aria-label") || node.getAttribute("placeholder") || "").trim();
+      const autocomplete = String(node.getAttribute("autocomplete") || "").trim();
+      if (tag === "select") {
+        const opts = [...(node.options || [])].filter((o) => !o.disabled && String(o.value || "").trim());
+        const needsChoice = !current || node.selectedIndex <= 0;
+        return needsChoice && opts.length ? { tag, type, name, autocomplete, optionValue: opts[0].value, optionLabel: opts[0].textContent.trim() } : null;
+      }
+      if (current) return null;
+      return { tag, type, name, autocomplete, min: node.min || "", max: node.max || "" };
+    }).catch(() => null);
+    if (!meta) continue;
+    if (SENSITIVE.test(`${meta.name} ${meta.autocomplete}`)) continue;
+    try {
+      if (meta.tag === "select") {
+        await el.selectOption(meta.optionValue, { timeout: 1_000 });
+        filled.push({ action: "select", target: meta.name || "select", value: meta.optionLabel || meta.optionValue });
+      } else {
+        let value = "Sample test input";
+        if (meta.type === "email" || /email/i.test(meta.name)) value = "tester@example.test";
+        else if (meta.type === "search" || /search|query|filter/i.test(meta.name)) value = "test";
+        else if (meta.type === "number" || /qty|quantity|count|price|amount/i.test(meta.name)) {
+          const min = Number(meta.min);
+          const max = Number(meta.max);
+          let n = Number.isFinite(min) && min > 0 ? min : 2;
+          if (Number.isFinite(max) && max > 0 && n > max) n = max;
+          value = String(n);
+        } else if (meta.type === "tel" || /phone|tel/i.test(meta.name)) value = "5550100";
+        else if (meta.type === "url") value = "https://example.test";
+        else if (meta.type === "date") value = "2026-06-15";
+        await el.fill(value, { timeout: 1_000 });
+        filled.push({ action: "type", target: meta.name || meta.type, value });
+      }
+    } catch { /* non-fillable or detached input — skip safely */ }
+  }
+  return filled;
+}
+
+      // Populate safe non-auth form inputs before probing buttons so submit/search/filter
+      // controls actually exercise backend mutations instead of bouncing off empty validation.
+      const hasPasswordInput = (await page.locator("input[type=password]:visible").count().catch(() => 0)) > 0;
+      if (!hasPasswordInput && actions < maxActions && Date.now() < deadline) {
+        const filled = await fillSafeNonAuthForms(page, { maxFields: 6 });
+        for (const item of filled) {
+          actions += 1;
+          emitAction({ type: item.action, target: item.target, value: item.value, screen: webActionScreen(ob), narrative: `${item.action === "select" ? "Selected" : "Typed into"} "${item.target}"` });
+        }
       }
 
       // Bounded button pass: click, watch for effect, flag dead controls (the web analog
@@ -1563,12 +1814,11 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
           id: await b.getAttribute("id", READ).catch(() => ""),
         }).slice(0, 40);
         if (/log ?out|sign ?out|delete|remove/i.test(label)) continue; // don't destroy test state
-        // Nor consent on anyone's behalf. Probing clicks every button it can reach, which on a
-        // real site means pressing "Allow Device Location", "Accept all cookies" or "Subscribe"
-        // — granting a permission, accepting tracking, or signing someone up, none of which an
-        // observation should do. Dismissals ("Not now", "Reject all") stay clickable, so an
-        // overlay can still be got past; see chooseOverlayDismissal.
-        if (OVERLAY_NEVER.test(label)) continue;
+        const routePath = (() => { try { return new URL(page.url()).pathname; } catch { return ""; } })();
+        const pressKey = `${routePath}\u0000${webActionScreen(ob)}\u0000${label}`;
+        if (label && pressedOnScreen.has(pressKey)) continue;
+        if (label) pressedOnScreen.add(pressKey);
+        if (CONSENT_BUTTON_NEVER.test(label)) continue;
         // Capture only durable, user-visible semantics around this control. A global
         // MutationObserver is intentionally avoided: carousels, chat launchers, and live
         // counters can mutate while an unrelated dead button is clicked, creating verdict jitter.
@@ -1627,6 +1877,14 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
         await waitForWebStability(page);
         if (page.url() !== beforeState.url) {
           await observe();
+          // Enqueue button-reached same-origin SPA routes into the BFS frontier instead of abandoning them.
+          try {
+            const reached = new URL(page.url());
+            const reachedKey = reached.pathname + reached.search;
+            if (reached.origin === start.origin && !visited.has(reachedKey) && !frontier.some((f) => f.target === reachedKey)) {
+              frontier.push({ target: reachedKey, action: label || reachedKey, fromScreen: webActionScreen(ob) });
+            }
+          } catch {}
           if (watch) await showWebWatchAction(page, { action: "Back", target: ob.screen });
           await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
           await waitForWebStability(page);
@@ -1929,7 +2187,11 @@ export async function auditStructuralControls(page) {
       }
       // A button with nothing behind it: no listener on itself or an ancestor, no inline
       // handler, not a submit inside a form, not CSS-, delegation- or jQuery-wired.
-      if (!isWired(el)) dead.push({ element: el, kind: "unwired_control", label, identifier, tag, selector: identifier });
+      // Below-the-fold buttons on scripted pages are often wired lazily via IntersectionObserver
+      // when scrolled into view, so a read-only audit that never scrolls must not flag them dead.
+      const rect = el.getBoundingClientRect();
+      const belowFoldLazy = loadsScripts && rect.top > (window.innerHeight || 900);
+      if (!isWired(el) && !belowFoldLazy) dead.push({ element: el, kind: "unwired_control", label, identifier, tag, selector: identifier });
     }
 
     for (let i = 0; i < dead.length; i += 1) {

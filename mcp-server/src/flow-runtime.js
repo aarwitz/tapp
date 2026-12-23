@@ -41,8 +41,9 @@ export function normalizeFlowStep(raw) {
 // a Flow that validates can actually replay (feedback #2: coordinate taps and `click:` used to
 // validate and then fail at runtime).
 export const FLOW_ACTIONS = Object.freeze([
-  { action: "tap", target: "a visible label / accessibility id", passes: "the control was found and tapped; coordinates are not accepted — use the session's tap-by-point to learn the label" },
+  { action: "tap", target: "a visible label / accessibility id", passes: "the control was found and tapped; coordinates are not accepted — use the session's tap-by-point to learn the label. On web every acting step waits for its target (up to the step timeout; 2 s for an optional step), so a slow page needs no wait_for first" },
   { action: "type", target: "{field, value}", passes: "the field was found and now holds the value ($TEST_EMAIL/$TEST_PASSWORD substitute)" },
+  { action: "select", target: "{field, value} — value is the option's visible text (or its value)", passes: "that option is now chosen in the dropdown; web only (`type` into a dropdown does the same)" },
   { action: "login", target: "{email, password} (defaults to $TEST_EMAIL/$TEST_PASSWORD)", passes: "credentials were entered and submitted and the login form went away" },
   { action: "swipe", target: "up | down | left | right (web: + {within} to scroll a drawer or modal)", passes: "the gesture was performed, and on web the thing actually moved" },
   { action: "press", target: "a key (`press: ArrowRight`), or {key, target} to focus a control first (+ {times}); not `on:`, which YAML reads as true", passes: "the key was pressed; web only — this is what drives a slider or a shortcut" },
@@ -57,10 +58,12 @@ export const FLOW_ACTIONS = Object.freeze([
   { action: "assert_exists", target: "label / text", passes: "an element with that text or id is present" },
   { action: "assert_absent", target: "label / text", passes: "no element with that text or id is present" },
   { action: "assert_text", target: "{of, contains}", passes: "the element's text contains the substring (a text box: what it currently holds)" },
+  { action: "remember", target: "{as: NAME, of?: label/text, pattern?: regex} — no `of` reads the whole page", passes: "the text (or the pattern's first group) was read and later steps can use $NAME; web only" },
+  { action: "assert_number", target: "{of?: label/text, pattern?: regex, equals: arithmetic over numbers and $NAMEs, e.g. \"$SUBTOTAL * 0.9\"}", passes: "the number read there equals the expression to the cent; web only — this is how a journey guards a total, a discount or a count" },
   { action: "assert_ai", target: "a natural-language expectation", passes: "the vision judge agrees (needs ANTHROPIC_API_KEY; advisory)" },
 ]);
 const FLOW_ACTION_NAMES = new Set(FLOW_ACTIONS.map((a) => a.action));
-const ALIASES = { click: "tap", press: "tap", fill: "type", input: "type", sleep: "wait", wait_for_text: "wait_for", assert_visible: "assert_exists", expect: "assert_exists" };
+const ALIASES = { choose: "select", dropdown: "select", click: "tap", press: "tap", fill: "type", input: "type", sleep: "wait", wait_for_text: "wait_for", assert_visible: "assert_exists", expect: "assert_exists" };
 
 // Static checks a Flow must pass before any runtime is launched. Returns human-readable errors;
 // an empty array means every step is in the vocabulary and shaped so a driver can execute it.
@@ -111,11 +114,28 @@ export function validateFlowSteps(flow, platform = inferFlowPlatform(flow)) {
     if (step.action === "type" && (!step.target.trim() || !("value" in (step.params || {})))) {
       errors.push(`step ${n}: type needs {field, value}`);
     }
+    if (step.action === "select" && (!step.target.trim() || !("value" in (step.params || {})))) {
+      errors.push(`step ${n}: select needs {field, value}`);
+    }
+    // Only when the flow says it is native: a web flow may leave its url to the gate, and then
+    // inferFlowPlatform guesses ios.
+    if (step.action === "select" && platform !== "web" && (flow?.platform || flow?.app)) {
+      errors.push(`step ${n}: select is web only (this flow is ${platform})`);
+    }
     if (step.action === "upload" && (!step.target.trim() || !String(step.params.file ?? "").trim())) {
       errors.push(`step ${n}: upload needs {field, file}`);
     }
     if (step.action === "assert_text" && (!step.target.trim() || !step.value)) {
       errors.push(`step ${n}: assert_text needs {of, contains}`);
+    }
+    if (step.action === "remember" && !/^[A-Z_][A-Z0-9_]*$/i.test(String(step.params?.as ?? ""))) {
+      errors.push(`step ${n}: remember needs {as: NAME} (letters, digits, _)`);
+    }
+    if (step.action === "assert_number" && !String(step.params?.equals ?? "").trim()) {
+      errors.push(`step ${n}: assert_number needs {equals: <number or expression>}`);
+    }
+    if (["remember", "assert_number"].includes(step.action) && platform !== "web" && (flow?.platform || flow?.app)) {
+      errors.push(`step ${n}: ${step.action} is web only (this flow is ${platform})`);
     }
     if (step.action === "swipe" && step.target && !["up", "down", "left", "right"].includes(step.target.trim().toLowerCase())) {
       errors.push(`step ${n}: swipe direction must be up|down|left|right`);
@@ -221,6 +241,8 @@ export class FlowLog {
   step({ index, action, target, status, detail = "", actor = "", task = "" }) {
     this.executed += 1;
     if (status === "fail") this.failed += 1;
+    // TM-1487: a step a bot check stopped is neither a pass nor a fault in the app.
+    if (status === "blocked") this.blocked = true;
     const startMs = this.cursorMs - this.startedAtMs;
     const endMs = this.now() - this.startedAtMs;
     this.cursorMs = this.startedAtMs + endMs;
@@ -238,7 +260,7 @@ export class FlowLog {
   }
 
   finish(extra = {}) {
-    const passed = this.failed === 0 && this.executed > 0;
+    const passed = this.failed === 0 && this.executed > 0 && !this.blocked;
     extra = { startedAt: new Date(this.startedAtMs).toISOString(), durationMs: this.now() - this.startedAtMs, ...extra };
     // Keep `passed` first for marker consumers that stream-match the payload. `extra` carries
     // run context worth diagnosing from the log alone (e.g. the URL the flow actually opened —

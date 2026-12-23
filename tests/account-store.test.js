@@ -158,3 +158,62 @@ test("an account from before plans existed gets its trial from the day it is nex
   assert.equal(plan.daysLeft, 14, "a change in the rules never locks out someone already here");
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).plan.kind, "trial", "and it is written down once");
 });
+
+test("Free, Pro, and Premium tiers track AI exploration quota and parallel concurrency while keeping Flow reruns unlimited", () => {
+  const { store } = fresh();
+  const { account } = store.signIn("tier@example.test");
+  let ent = store.entitlement(account.id);
+  assert.equal(ent.tier, "free");
+  assert.equal(ent.explorationsUsed, 0);
+  assert.equal(ent.explorationsLimit, 1);
+  assert.equal(ent.maxParallelCustomers, 1);
+  assert.equal(ent.unlimitedFlowReruns, true);
+
+  ent = store.recordExploration(account.id);
+  assert.equal(ent.explorationsUsed, 1);
+
+  ent = store.setPlan(account.id, { kind: "pro" });
+  assert.equal(ent.tier, "pro");
+  assert.equal(ent.explorationsLimit, 30);
+  assert.equal(ent.maxParallelCustomers, 1);
+
+  ent = store.setPlan(account.id, { kind: "premium" });
+  assert.equal(ent.tier, "premium");
+  assert.equal(ent.explorationsLimit, 150);
+  assert.equal(ent.maxParallelCustomers, 10);
+});
+
+test("email + password registration, sign-in, salted scrypt storage, duplicate refusal, and rate limit", () => {
+  const { store } = fresh();
+  assert.throws(() => store.registerWithPassword("user@example.test", "123"), /at least 6 characters/);
+  const created = store.registerWithPassword("  User@Example.TEST ", "correct-horse-battery");
+  assert.equal(created.account.email, "user@example.test");
+  assert.ok(store.sessionAccount(created.session));
+
+  // Password is never written in the clear anywhere under store.root.
+  const everything = fs.readdirSync(store.root, { recursive: true })
+    .map((entry) => path.join(store.root, String(entry)))
+    .filter((file) => fs.statSync(file).isFile())
+    .map((file) => fs.readFileSync(file, "utf8"))
+    .join("\n");
+  assert.doesNotMatch(everything, /correct-horse-battery/, "password is only ever stored as salted scrypt");
+
+  // Duplicate registration is refused with 409.
+  assert.throws(() => store.registerWithPassword("user@example.test", "other-password-1"), (err) => err.statusCode === 409);
+
+  // Valid password signs in; wrong password returns 401.
+  const signedIn = store.signInWithPassword("user@example.test", "correct-horse-battery");
+  assert.equal(signedIn.account.id, created.account.id);
+  assert.throws(() => store.signInWithPassword("user@example.test", "wrong-password"), (err) => err.statusCode === 401);
+
+  // setPassword updates the hash and invalidates the old password.
+  store.setPassword("user@example.test", "new-strong-secret");
+  assert.throws(() => store.signInWithPassword("user@example.test", "correct-horse-battery"), (err) => err.statusCode === 401);
+  assert.equal(store.signInWithPassword("user@example.test", "new-strong-secret").account.id, created.account.id);
+
+  // 10 consecutive bad attempts trigger 429 rate limit.
+  for (let i = 0; i < 10; i += 1) {
+    assert.throws(() => store.signInWithPassword("user@example.test", "bad-guess"), (err) => err.statusCode === 401);
+  }
+  assert.throws(() => store.signInWithPassword("user@example.test", "new-strong-secret"), (err) => err.statusCode === 429);
+});

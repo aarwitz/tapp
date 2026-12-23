@@ -3,12 +3,15 @@ import https from "node:https";
 import net from "node:net";
 import dns from "node:dns/promises";
 
-function publicIPv4(value) {
+// Reserved ranges only. 192.0.0.0/24 and 192.0.2.0/24 are reserved, the rest of 192.0.x.x is
+// ordinary internet: WordPress.com serves from 192.0.78.x, and blocking all of 192.0/16 failed
+// every WordPress.com site in hosted runs with ERR_TUNNEL_CONNECTION_FAILED (2026-12-20).
+export function publicIPv4(value) {
   if (net.isIP(value) !== 4) return false;
   const [a,b,c] = value.split('.').map(Number);
   return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
     (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99))) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) ||
     (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) || (a === 203 && b === 0 && c === 113));
 }
 export async function resolvePublicHost(host) {

@@ -56,6 +56,8 @@ export const SETUP_STEPS = Object.freeze([
     why: "iOS simulators live inside Xcode. Apple allows no program to install it: tapp opens the App Store page and you press Get." },
   { id: "accessibility", label: "Accessibility permission", automatic: false, platforms: ["darwin"], target: "macos",
     why: "How tapp drives a Mac app. Only a person may grant it: tapp opens the pane and you turn tapp on." },
+  { id: "iphone", label: "iPhone test runner", automatic: true, platforms: ["darwin"], target: "iphone",
+    why: "tapp builds its test runner, signs it with your Apple ID's team, installs it on your iPhone and starts it once — the proof that the phone's own steps are done." },
 ]);
 
 /** Is this step meaningful on this kind of machine? */
@@ -78,10 +80,13 @@ export function setupPlan({ report = null, engines = [], platform = process.plat
       case "xcode-clt": return p.ios?.xcode ? "done" : "needs-you";
       case "xcode": return p.ios?.xcode ? "done" : "needs-you";
       case "accessibility": return p.macos?.accessibility ? "done" : "needs-you";
+      // Ready only when everything before it is done (the phone's own steps are the person's,
+      // and the card lists them under the iPhone target); otherwise there is nothing to press.
+      case "iphone": return p.iphone?.ready ? "done" : p.iphone?.next?.id === "runner" && p.iphone.next.who === "tapp" ? "ready" : "blocked";
       default: return "ready";
     }
   };
-  return SETUP_STEPS.filter((step) => stepApplies(step, platform)).map((step) => ({
+  return SETUP_STEPS.filter((step) => stepApplies(step, platform) && !(step.id === "iphone" && state(step.id) === "blocked")).map((step) => ({
     id: step.id, label: step.label, why: step.why, target: step.target, automatic: step.automatic, state: state(step.id),
   }));
 }
@@ -121,6 +126,35 @@ export function childEnv(env = process.env, { execPath = process.execPath, delim
   const current = String(env.PATH || env.Path || "");
   const already = current.split(delimiter).some((entry) => entry && path.resolve(entry) === path.resolve(nodeDir));
   return { ...env, PATH: already || !nodeDir ? current : `${nodeDir}${current ? delimiter + current : ""}` };
+}
+
+/**
+ * Install one npm package into tapp's own folder (TAPP_HOME/tools): no administrator, nothing
+ * outside that folder, npm's cache inside it too. Used for tapp's own tools and for the CLIs of
+ * the services a project runs on (project-services.js).
+ */
+export async function installNpmTool(spec, { home, env = process.env, onProgress = () => {}, npm = null, platform = process.platform, execPath = process.execPath, runImpl = run } = {}) {
+  const root = toolsRoot(home);
+  fs.mkdirSync(root, { recursive: true });
+  const packageJson = path.join(root, "package.json");
+  if (!fs.existsSync(packageJson)) fs.writeFileSync(packageJson, JSON.stringify({ name: "tapp-tools", private: true, description: "What tapp installed for you. Safe to delete." }, null, 2));
+  // `--cache` inside TAPP_HOME too: npm otherwise writes to $HOME/.npm, and an install must
+  // not depend on a home directory tapp does not own being writable (found live 2026-12-06).
+  const result = await runImpl(npm || findNpm({ platform, execPath }), ["install", "--prefix", root, "--cache", path.join(root, ".npm-cache"),
+    "--no-audit", "--no-fund", "--loglevel", "error", spec], { cwd: root, env: childEnv(env, { execPath }), onProgress });
+  if (result.code !== 0) throw new Error(`npm could not install ${spec}${result.tail ? `: ${result.tail}` : ""}`);
+}
+
+/**
+ * The PATH a child of tapp should see: what tapp installed comes first (the agents, a project's
+ * service CLIs, adb), then node, then whatever the machine had. Without this an agent with hands
+ * could not run the `railway` tapp just installed for it.
+ */
+export function toolsPath(home, env = process.env, { delimiter = path.delimiter, platform = process.platform } = {}) {
+  const extra = [toolsBin(home), path.join(androidRoot(home), "platform-tools")];
+  const current = String(childEnv(env, { delimiter }).PATH || "");
+  const have = new Set(current.split(delimiter).filter(Boolean));
+  return [...extra.filter((dir) => !have.has(dir)), current].filter(Boolean).join(delimiter);
 }
 
 /** npm, found beside the node running this — a bundled runtime has its own and no PATH entry. */
@@ -187,7 +221,7 @@ export function openExternally(target, { platform = process.platform, spawnImpl 
  */
 export async function runSetupStep(id, {
   home, packageRoot, platform = process.platform, env = process.env, onProgress = () => {},
-  npm = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, runImpl = run, extractImpl = extractZip,
+  npm = null, execPath = process.execPath, fetchImpl = globalThis.fetch, spawnImpl = spawn, runImpl = run, extractImpl = extractZip,
 } = {}) {
   const step = SETUP_STEPS.find((candidate) => candidate.id === id);
   if (!step) throw new Error(`tapp does not know how to set up “${id}”`);
@@ -196,18 +230,10 @@ export async function runSetupStep(id, {
   const root = toolsRoot(home);
   // Every child runs with this as its working directory, so it has to exist before any of them.
   fs.mkdirSync(root, { recursive: true });
-  const npmPath = npm || findNpm({ platform });
-  const childEnvironment = childEnv(env);
+  const npmPath = npm || findNpm({ platform, execPath });
+  const childEnvironment = childEnv(env, { execPath });
   // Installs land in TAPP_HOME, so nothing here needs an administrator and nothing escapes it.
-  const npmInstall = async (spec) => {
-    const packageJson = path.join(root, "package.json");
-    if (!fs.existsSync(packageJson)) fs.writeFileSync(packageJson, JSON.stringify({ name: "tapp-tools", private: true, description: "What tapp installed for you. Safe to delete." }, null, 2));
-    // `--cache` inside TAPP_HOME too: npm otherwise writes to $HOME/.npm, and an install must
-    // not depend on a home directory tapp does not own being writable (found live 2026-12-06).
-    const result = await runImpl(npmPath, ["install", "--prefix", root, "--cache", path.join(root, ".npm-cache"),
-      "--no-audit", "--no-fund", "--loglevel", "error", spec], { cwd: root, env: childEnvironment, onProgress });
-    if (result.code !== 0) throw new Error(`npm could not install ${spec}${result.tail ? `: ${result.tail}` : ""}`);
-  };
+  const npmInstall = (spec) => installNpmTool(spec, { home, env, onProgress, npm: npmPath, platform, execPath, runImpl });
 
   if (id === "claude" || id === "codex") {
     const spec = id === "claude" ? "@anthropic-ai/claude-code@latest" : "@openai/codex@latest";
@@ -253,6 +279,20 @@ export async function runSetupStep(id, {
     if (platform !== "win32") { try { fs.chmodSync(adb, 0o755); } catch { /* already executable */ } }
     onProgress("adb is ready. Plug in a phone with USB debugging on, or start an emulator.");
     return { done: true };
+  }
+
+  if (id === "iphone") {
+    const dev = await import("./ios-device.js");
+    const xcodeVersion = await runImpl("xcodebuild", ["-version"], { env: childEnvironment, onProgress: () => {} });
+    let readiness = await dev.iphoneReadiness({ home, platform, xcode: xcodeVersion.code === 0 ? (String(xcodeVersion.tail || "").split("\n")[0] || "Xcode") : "", env });
+    let next = dev.nextIphoneStep(readiness.steps);
+    if (!next) return { done: true };
+    if (next.id !== "runner" || next.who !== "tapp") return { waiting: `${next.text}. ${next.fix}` };
+    const check = await dev.checkRunner({ phone: readiness.phone, team: readiness.team, home, packageRoot, onProgress });
+    if (check.locked) return { waiting: dev.lockedMessage(readiness.phone) };
+    readiness = await dev.iphoneReadiness({ home, platform, xcode: "Xcode", env });
+    next = dev.nextIphoneStep(readiness.steps);
+    return next ? { waiting: `${next.text}. ${next.fix}` } : { done: true };
   }
 
   // The three Apple will not let a program finish. tapp opens the right thing and says what to

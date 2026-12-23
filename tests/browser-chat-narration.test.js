@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 // Node 20 has no assert.partialDeepStrictEqual.
 const includes = (actual, expected) => { for (const [key, value] of Object.entries(expected)) assert.deepEqual(actual[key], value, key); };
-import { classifyPrompt, narrate, narrateFinding, summarize, parseConnectFragment, latestAuditFor, auditCountsLine } from "../browser/view-model.js";
+import { classifyPrompt, narrate, narrateFinding, latestSaid, summarize, parseConnectFragment, latestAuditFor, auditCountsLine } from "../browser/view-model.js";
 
 test.describe("prompt classification", () => {
   test("routes every kind of thing a person can point tapp at", () => {
@@ -19,6 +19,27 @@ test.describe("prompt classification", () => {
     assert.equal(classifyPrompt("~/Downloads/app-debug.apk").kind, "apk");
     assert.deepEqual(classifyPrompt("Acme Bakery"), { kind: "business", value: "Acme Bakery" });
     assert.equal(classifyPrompt("   ").kind, "empty");
+  });
+
+  test("extracts target URL, persona, device, and goal from natural-language prompts", () => {
+    const withDomain = classifyPrompt("Check checkout on yourshop.com as a first-time buyer on iPhone");
+    assert.equal(withDomain.kind, "url");
+    assert.equal(withDomain.value, "https://yourshop.com");
+    assert.equal(withDomain.naturalLanguage, true);
+    assert.equal(withDomain.device, "iPhone 13");
+    assert.equal(withDomain.customerName, "First-time buyer");
+    assert.match(withDomain.goal, /checkout/i);
+
+    const withFullUrl = classifyPrompt("Test https://example.com/pricing for broken signup buttons");
+    assert.equal(withFullUrl.kind, "url");
+    assert.equal(withFullUrl.value, "https://example.com/pricing");
+    assert.equal(withFullUrl.naturalLanguage, true);
+    assert.equal(withFullUrl.device, "desktop");
+
+    const withoutUrl = classifyPrompt("See if someone can buy bread at Acme Bakery on mobile");
+    assert.equal(withoutUrl.kind, "business");
+    assert.equal(withoutUrl.naturalLanguage, true);
+    assert.equal(withoutUrl.device, "iPhone 13");
   });
 });
 
@@ -54,8 +75,15 @@ test.describe("chat narration", () => {
 
 test("the person's own agent is told apart in the chat, and its turn is summarised without a verdict (ADR-0012)", () => {
   assert.deepEqual(narrate({ phase: "agent", text: "Looking at the sign-in page." }), { kind: "agent", icon: "🤖", text: "Looking at the sign-in page." });
-  assert.deepEqual(narrate({ phase: "agent-tool", text: "tapp_look — url: http://localhost:3000/" }), { kind: "step", icon: "🛠️", text: "tapp_look — url: http://localhost:3000/" });
-  assert.deepEqual(narrate({ phase: "agent-warning", text: "Tool error: No booted simulator" }), { kind: "warning", icon: "⚠️", text: "Tool error: No booted simulator" });
+  // How the agent got there stays behind the chat; a turn that could not finish is still said.
+  assert.deepEqual(narrate({ phase: "agent-tool", text: "tapp_look — url: http://localhost:3000/" }), { kind: "behind", icon: "🛠️", text: "tapp_look — url: http://localhost:3000/" });
+  assert.deepEqual(narrate({ phase: "agent-warning", text: "Tool error: No booted simulator" }), { kind: "behind", icon: "⚠️", text: "Tool error: No booted simulator" });
+  assert.deepEqual(narrate({ phase: "agent-warning", text: "Codex could not finish: rate limited" }), { kind: "warning", icon: "⚠️", text: "Codex could not finish: rate limited" });
+  // The banner shows the newest line meant for a person, not the command under it.
+  assert.equal(latestSaid([{ phase: "agent", text: "Looking at the project." }, { phase: "agent-tool", text: "$ ls -la" }, { phase: "agent-warning", text: "Tool error: Exit code 1" }]).text, "Looking at the project.");
+  assert.equal(latestSaid([{ phase: "agent-tool", text: "$ ls" }]), null);
+  // A picture a tapp tool showed the agent is shown to the owner in the chat.
+  assert.deepEqual(narrate({ phase: "agent-shot", text: "What tapp saw", shot: "/api/agent/shots/j1-1.jpg" }), { kind: "shots", icon: "📸", text: "What tapp saw", shots: [{ src: "/api/agent/shots/j1-1.jpg", href: "/api/agent/shots/j1-1.jpg", caption: "What tapp saw" }] });
   assert.deepEqual(narrate({ phase: "agent-done", text: "The sign-in works." }), { kind: "agent", icon: "✅", text: "The sign-in works." });
   assert.deepEqual(summarize("agent", { text: "The sign-in works.", turns: 3 }), { tone: "ready", pill: "✓ 3 turns", text: "The sign-in works." });
   assert.deepEqual(summarize("agent", { text: "", turns: 1, isError: true }), { tone: "caution", pill: "Stopped", text: "Done." });
@@ -97,4 +125,41 @@ test("a brand's website row carries the newest audit of that host, in the audit'
   assert.equal(auditCountsLine({ issueCount: 0, observationCount: 0, forAssistantsCount: 1 }), "nothing broken · 1 for assistants");
   assert.equal(auditCountsLine({ issues: [], observations: [{}], forAssistants: [] }), "nothing broken · 1 to notice");
   assert.equal(auditCountsLine(null), "");
+});
+
+test("the agent's line breaks survive, and a status bar never repeats its words", async () => {
+  const { narrate, statusLine } = await import("../browser/view-model.js");
+  const answer = "Two things are losing you bookings.\n\n- The **Book a groom** button does nothing.\n- The phone box refuses (617) 555-0123.";
+  assert.equal(narrate({ phase: "agent-done", text: answer }).text, answer, "lists stay lists");
+  assert.equal(narrate({ phase: "phase", text: "Exploring\n  the site" }).text, "Exploring the site", "a status stays one line");
+  const progress = [{ phase: "agent", text: answer }];
+  assert.equal(statusLine("agent", progress), "Working on it…");
+  assert.equal(statusLine("agent", [...progress, { phase: "setup-waiting", text: "Approve Railway" }]), "Waiting for you");
+  assert.ok(statusLine("explore", [{ phase: "phase", text: "x".repeat(200) }]).length <= 70);
+});
+
+test("explore recon summary drops read-only copy and persona-team surfaces failed visits honestly", () => {
+  const recon = summarize("audit", { purpose: "explore", pagesAudited: 4, suggestedCustomers: [{}, {}, {}] });
+  assert.doesNotMatch(recon.text, /read-only|nothing was clicked/i);
+  assert.match(recon.text, /3 customer tests/i);
+
+  const failed = summarize("persona-team", { runs: [{ name: "Maya", isError: true, error: "Anthropic API answered HTTP 429" }], report: { counts: { bugs: 0, friction: 0, taste: 0 } } });
+  assert.equal(failed.tone, "caution");
+  assert.equal(failed.pill, "Customer test interrupted");
+  assert.match(failed.text, /HTTP 429/);
+
+  const ok = summarize("persona-team", {
+    runs: [{ name: "Sarah", summary: "Pricing was clear, though booking required extra clicks." }],
+    report: {
+      counts: { bugs: 1, friction: 1, taste: 0 },
+      layers: {
+        bugs: [{ title: "Coach filter reset on mobile" }],
+        friction: [{ title: "Pricing hidden behind 3 clicks" }],
+        taste: [],
+      },
+    },
+  });
+  assert.match(ok.text, /Pricing was clear/);
+  assert.match(ok.text, /- Broken: Coach filter reset on mobile/);
+  assert.match(ok.text, /- Friction: Pricing hidden behind 3 clicks/);
 });

@@ -16,7 +16,7 @@ async function playwrightOrSkip(t) {
 
 // A small site: a healthy page that links to a dead one, a broken image, a 404 asset, a page
 // wider than its viewport. Everything the audit claims to find, in one fixture.
-async function serveSite() {
+async function serveSite({ homeExtra = "" } = {}) {
   const http = await import("node:http");
   const pages = {
     "/": `<!doctype html><title>Acme Plumbing</title><meta name="viewport" content="width=device-width"><body>
@@ -27,6 +27,7 @@ async function serveSite() {
       <link rel="stylesheet" href="/styles/missing.css">
       <button id="quote">Get a quote</button>
       <script>document.getElementById('quote').addEventListener('click', () => {});</script>
+      ${homeExtra}
     </body>`,
     "/services": `<!doctype html><title>Services</title><meta name="viewport" content="width=device-width"><body>
       <a href="/">Home</a><div style="width:3000px">wide</div><a href="#book">Book now</a>
@@ -319,7 +320,41 @@ test("the MCP look tool answers for a web page the same three ways the CLI does"
 
     const refused = await routePublicTool("tapp_look", { url: "not-a-url" });
     assert.match(refused.content[0].text, /valid http\(s\) URL|Web inspection/i);
+
+    // A live site passed in a field tapp_look does not have is refused with the right field named,
+    // never answered with a photograph of whatever simulator is booted (a real run, 2026-12-08).
+    const misnamed = await routePublicTool("tapp_look", { target: url, text: true });
+    assert.equal(misnamed.isError, true);
+    assert.match(misnamed.content[0].text, /as `url`, not `target`/);
   } finally { server.close(); }
+});
+
+// A session `screenshot` on the web returned the element list again, so an agent that walked a
+// broken booking form never saw it — and neither did the owner watching (a real run, 2026-12-08).
+test("a web session screenshot is a picture of the page", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const http = await import("node:http");
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end('<!doctype html><title>Acme</title><body><h1>Acme Shop</h1><button>Buy now</button></body>');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const { routePublicTool } = await import("../mcp-server/src/index.js");
+  try {
+    const started = await routePublicTool("tapp_session", { action: "start", url });
+    assert.notEqual(started.isError, true, started.content?.[0]?.text);
+    const shot = await routePublicTool("tapp_session", { action: "screenshot" });
+    const image = shot.content.find((part) => part.type === "image");
+    assert.ok(image, "the screenshot carries a picture");
+    assert.equal(image.mimeType, "image/jpeg");
+    assert.ok(Buffer.from(image.data, "base64").length > 1000);
+    const tree = await routePublicTool("tapp_session", { action: "tree" });
+    assert.equal(tree.content.some((part) => part.type === "image"), false, "only a screenshot carries a picture");
+  } finally {
+    await routePublicTool("tapp_session", { action: "end" }).catch(() => {});
+    server.close();
+  }
 });
 
 // A site audit's summary is read in five seconds. Thirty contrast ratios and one line of
@@ -346,4 +381,44 @@ test("splitObservations survives the shapes a caller can actually hand it", () =
   const { notable, lint } = splitObservations([null, { title: "no type" }]);
   assert.equal(notable.length, 2);
   assert.equal(lint.length, 0);
+});
+
+test("watching an audit reports each page as it happens and changes nothing about the result", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const { server, base } = await serveSite({ homeExtra: `
+    <h1 style="width: 100%">Plumbing</h1>
+    <div style="opacity: 0"><a href="/invisible">Hidden link</a></div>
+    <a href="/below" style="position:absolute;top:2000px">Below the viewport</a>
+  ` });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-audit-watched-"));
+  try {
+    const { auditWebSite } = await import("../mcp-server/src/web-explorer.js");
+    const run = (id, extra = {}) => auditWebSite({ url: `${base}/`, pages: 5, delayMs: 0, capturesDir: path.join(home, id), ...extra });
+    const seen = [];
+    const watched = await run("watched", { onLook: (event) => { seen.push(event); throw new Error("a broken watcher"); }, onPage: (_, n) => seen.push({ step: "done", page: n }) });
+    assert.equal(seen[0].step, "start");
+    const first = seen.filter((event) => event.page === 1).map((event) => event.step);
+    assert.equal(first[0], "open");
+    assert.ok(first.indexOf("see") < first.indexOf("controls") && first.indexOf("controls") < first.indexOf("done"), `the page is shown before it is finished: ${first}`);
+    const sight = seen.find((event) => event.step === "see" && event.boxes.length);
+    assert.ok(fs.statSync(sight.file).size > 0);
+    assert.equal(sight.boxes.length, 1);
+    assert.ok(sight.boxes[0].w < 0.3, "the heading outlines its text rather than its full-width container");
+    assert.ok(sight.boxes.every((box) => box.x >= 0 && box.y >= 0 && box.x + box.w <= 1.001 && box.y + box.h <= 1.001), "places are fractions of the picture");
+    const controls = seen.find((event) => event.step === "controls" && event.count);
+    assert.equal(controls.boxes.length, 5, "four visible links and a button");
+    const links = seen.filter((event) => event.step === "links" && event.page === 1);
+    assert.equal(links[0].done, 0);
+    assert.deepEqual(links[0].boxes, controls.boxes.slice(0, 1), "the link stage starts on the first target");
+    assert.equal(links.at(-1).done, links.at(-1).total);
+    assert.deepEqual(links.slice(1).flatMap((event) => event.boxes).sort((a, b) => a.x - b.x), controls.boxes.slice(0, 3), "only checked links with visible targets have outlines");
+    assert.deepEqual(seen.find((event) => event.step === "pictures").boxes, []);
+    const plain = await run("plain");
+    const gist = (result) => result.pages.map((page) => [new URL(page.url).pathname, page.findings.map((f) => `${f.type} ${f.title}`), page.controlsExamined]);
+    assert.deepEqual(gist(watched), gist(plain));
+    assert.ok(!fs.readdirSync(plain.capture.path).some((name) => name.startsWith("look_")), "nobody watching, nothing extra taken");
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

@@ -165,6 +165,7 @@ pbxproj = <<~PBX
         SDKROOT = iphoneos;
         SWIFT_VERSION = 5.0;
         TARGETED_DEVICE_FAMILY = "1,2";
+        TAPP_HARNESS_BUNDLE_PREFIX = io.github.aarwitz.tapp;
       };
       name = Debug;
     };
@@ -182,7 +183,7 @@ pbxproj = <<~PBX
         CODE_SIGN_STYLE = Automatic;
         DEVELOPMENT_TEAM = "";
         INFOPLIST_FILE = OCQAHarness/Info.plist;
-        PRODUCT_BUNDLE_IDENTIFIER = io.github.aarwitz.tapp.harness;
+        PRODUCT_BUNDLE_IDENTIFIER = "$(TAPP_HARNESS_BUNDLE_PREFIX).harness";
         PRODUCT_NAME = "$(TARGET_NAME)";
         SWIFT_VERSION = 5.0;
         TARGETED_DEVICE_FAMILY = "1,2";
@@ -202,7 +203,7 @@ pbxproj = <<~PBX
         CODE_SIGN_STYLE = Automatic;
         DEVELOPMENT_TEAM = "";
         INFOPLIST_FILE = OCQAHarnessUITests/Info.plist;
-        PRODUCT_BUNDLE_IDENTIFIER = io.github.aarwitz.tapp.harness.uitests;
+        PRODUCT_BUNDLE_IDENTIFIER = "$(TAPP_HARNESS_BUNDLE_PREFIX).harness.uitests";
         PRODUCT_NAME = "$(TARGET_NAME)";
         SWIFT_VERSION = 5.0;
         TARGETED_DEVICE_FAMILY = "1,2";

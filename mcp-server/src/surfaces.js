@@ -203,13 +203,60 @@ async function youtubeByApi(surface, { fetchPage, siteHost, youtubeKey }) {
   return result("ok", parts.join(" · "), { title: channel.snippet?.title || "", via: "youtube-data-api" });
 }
 
+export function extractYoutubeChannelId(html = "") {
+  const s = String(html || "");
+  return (
+    s.match(/"channelId"\s*:\s*"(UC[\w-]{20,})"/)?.[1] ||
+    s.match(/<meta\s+[^>]*itemprop=["']identifier["'][^>]*content=["'](UC[\w-]{20,})["']/i)?.[1] ||
+    s.match(/https:\/\/www\.youtube\.com\/channel\/(UC[\w-]{20,})/)?.[1] ||
+    ""
+  );
+}
+
+/** Parse YouTube's public keyless Atom feed into a structured content-graph list of recent uploads. */
+export function parseYoutubeFeed(xml = "") {
+  const entries = [];
+  const raw = String(xml || "");
+  const entryRe = /<entry>([\s\S]*?)<\/entry>/gi;
+  let m;
+  while ((m = entryRe.exec(raw)) && entries.length < 15) {
+    const block = m[1];
+    const videoId = block.match(/<yt:videoId>([^<]+)<\/yt:videoId>/i)?.[1]?.trim() || "";
+    const title = decode(block.match(/<title>([^<]+)<\/title>/i)?.[1] || "");
+    const published = block.match(/<published>([^<]+)<\/published>/i)?.[1]?.trim().slice(0, 10) || "";
+    const href = block.match(/<link[^>]+href=["']([^"']+)["']/i)?.[1]?.trim() || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "");
+    const description = decode(block.match(/<media:description>([\s\S]*?)<\/media:description>/i)?.[1] || "").slice(0, 500);
+    if (!title && !videoId) continue;
+    const isShort = /\/shorts\//i.test(href) || /#shorts\b/i.test(`${title} ${description}`);
+    const outboundLinks = [...new Set((description.match(/https?:\/\/[^\s<>"')]+/gi) || []).filter((u) => !/youtube\.com|youtu\.be/i.test(u)))].slice(0, 5);
+    entries.push({ videoId, title, published, url: href, kind: isShort ? "short" : "video", outboundLinks });
+  }
+  return entries;
+}
+
 async function youtubeByPage(surface, { fetchPage, siteHost }) {
-  const page = await fetchPage(surface.url);
+  // YouTube places og:title and channelId ~800-950 KB into its initial HTML shell.
+  const page = await fetchPage(surface.url, { maxBytes: 2 * 1024 * 1024 });
   if (page.status === 404) return result("warning", "No channel at that address.");
   if (page.status !== 200) return result("not-checked", `YouTube answered ${page.status}.`);
   const title = ogContent(page.text, "og:title");
   if (!title) return result("not-checked", "YouTube did not show the channel page to a visitor.");
-  return result("ok", `Channel: ${title}${linksBack(page.text, siteHost) ? " · links back to the site" : ""}`, { title });
+  const description = ogContent(page.text, "og:description");
+  const channelId = /^UC[\w-]{20,}$/.test(surface.handle) ? surface.handle : extractYoutubeChannelId(page.text);
+  let recentVideos = [];
+  if (channelId) {
+    try {
+      const feed = await fetchPage(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`);
+      if (feed.status === 200 && feed.text) recentVideos = parseYoutubeFeed(feed.text);
+    } catch { /* feed is optional enrichment */ }
+  }
+  const outboundFunnelLinks = [...new Set(recentVideos.flatMap((v) => v.outboundLinks || []))].slice(0, 10);
+  const back = linksBack(page.text, siteHost) || linksBack(outboundFunnelLinks.join(" "), siteHost);
+  const contentGraph = channelId || recentVideos.length
+    ? { channelId: channelId || null, title, description: description || "", recentCount: recentVideos.length, recentVideos, outboundFunnelLinks, linksBackToSite: back }
+    : undefined;
+  const recentNote = recentVideos.length ? ` · ${recentVideos.length} recent uploads` : "";
+  return result("ok", `Channel: ${title}${recentNote}${back ? " · links back to the site" : ""}`, { title, ...(contentGraph ? { contentGraph } : {}) });
 }
 
 async function visitorPage(surface, { fetchPage, siteHost }) {
@@ -237,7 +284,8 @@ export const SURFACE_CHECKERS = Object.freeze({
     return result("ok", `${app.trackName} by ${app.sellerName || "?"}${rating}${when}${linksBack(app.sellerUrl, siteHost) ? " · links back to the site" : ""}`, { title: app.trackName });
   },
   "play-store": async (surface, { fetchPage, siteHost }) => {
-    const page = await fetchPage(surface.url);
+    // Google Play places og:title ~900+ KB into its initial HTML shell.
+    const page = await fetchPage(surface.url, { maxBytes: 2 * 1024 * 1024 });
     if (page.status === 404) return result("warning", "No listing with that id on Google Play.");
     if (page.status !== 200) return result("not-checked", `Google Play answered ${page.status}.`);
     const title = ogContent(page.text, "og:title") || pageTitle(page.text);
@@ -251,8 +299,9 @@ export const SURFACE_CHECKERS = Object.freeze({
     return youtubeByPage(surface, options);
   },
   x: async () => result("not-checked", `X shows profiles only to signed-in users. ${NO_SIGN_IN}`),
+  instagram: async () => result("not-checked", "Coming soon."),
   "google-business": async () => result("not-checked", "Google Business listings are not checked yet."),
-  tiktok: visitorPage, instagram: visitorPage, facebook: visitorPage, threads: visitorPage, linkedin: visitorPage,
+  tiktok: visitorPage, facebook: visitorPage, threads: visitorPage, linkedin: visitorPage,
 });
 
 /**
@@ -266,12 +315,31 @@ export async function checkSurface(surface, { fetchPage = fetchPublicPage, siteH
   catch (error) { return result("unreachable", `Could not reach it: ${youtubeKey ? String(error.message).split(youtubeKey).join("…") : error.message}`); }
 }
 
-/** Find a brand's surfaces from its website and check each, a few at a time. */
-export async function mapBrand({ baseUrl, html, fetchPage = fetchPublicPage, concurrency = 4, onProgress = () => {}, youtubeKey = "" }) {
-  const { website, surfaces } = discoverSurfaces({ baseUrl, html });
-  const siteHost = new URL(website.url).host.replace(/^www\./, "");
-  const all = [website, ...surfaces];
-  onProgress(`Found ${surfaces.length} surface${surfaces.length === 1 ? "" : "s"} linked from ${siteHost}.`);
+/** Find a brand's surfaces from its website (plus any pre-known surfaces) and check each, a few at a time. */
+export async function mapBrand({ baseUrl = "", html = "", knownSurfaces = [], brandName = "", websiteCheck = null, fetchPage = fetchPublicPage, concurrency = 4, onProgress = () => {}, youtubeKey = "" }) {
+  const discovered = baseUrl ? discoverSurfaces({ baseUrl, html }) : { website: null, surfaces: [] };
+  const website = discovered.website;
+  const siteHost = website ? new URL(website.url).host.replace(/^www\./, "") : "";
+  const seen = new Map();
+  for (const s of discovered.surfaces) seen.set(`${s.kind}:${String(s.handle || "").toLowerCase()}`, s);
+  // Merge pre-known surfaces (for example an App Store listing found during search) so they are
+  // never dropped when the homepage omits the link or is currently returning 404/down.
+  for (const raw of Array.isArray(knownSurfaces) ? knownSurfaces : []) {
+    const href = typeof raw === "string" ? raw : raw?.url;
+    if (!href) continue;
+    const classified = classifySurface(href, { baseUrl });
+    if (!classified) continue;
+    const k = `${classified.kind}:${String(classified.handle || "").toLowerCase()}`;
+    if (!seen.has(k)) seen.set(k, { ...classified, source: "search" });
+  }
+  const order = Object.keys(SURFACE_KINDS);
+  const surfaces = [...seen.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.handle.localeCompare(b.handle));
+  const all = [...(website ? [website] : []), ...surfaces];
+  if (website) {
+    onProgress(`Found ${surfaces.length} surface${surfaces.length === 1 ? "" : "s"} linked from ${siteHost}.`);
+  } else {
+    onProgress(`Found ${surfaces.length} surface${surfaces.length === 1 ? "" : "s"}.`);
+  }
   const checked = new Array(all.length);
   let next = 0;
   const worker = async () => {
@@ -279,13 +347,20 @@ export async function mapBrand({ baseUrl, html, fetchPage = fetchPublicPage, con
       const index = next++;
       if (index >= all.length) return;
       const surface = all[index];
-      const check = await checkSurface(surface, { fetchPage, siteHost, youtubeKey });
+      const check = surface.kind === "website" && websiteCheck
+        ? websiteCheck
+        : await checkSurface(surface, { fetchPage, siteHost, youtubeKey });
       checked[index] = { ...surface, check };
       onProgress(`${surface.label}${surface.handle && surface.kind !== "website" ? ` ${surface.handle}` : ""}: ${check.note}`);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, all.length) }, worker));
-  return { name: website.title, website: checked[0], surfaces: checked.slice(1), mappedAt: new Date().toISOString() };
+  if (all.length) await Promise.all(Array.from({ length: Math.min(concurrency, all.length) }, worker));
+  const checkedWebsite = website ? checked[0] : null;
+  const checkedSurfaces = website ? checked.slice(1) : checked;
+  const resolvedName = (checkedWebsite?.title && checkedWebsite.title !== checkedWebsite.handle)
+    ? checkedWebsite.title
+    : (brandName || checkedSurfaces.find((s) => s.check?.title)?.check?.title || checkedWebsite?.title || siteHost || "Brand");
+  return { name: resolvedName, website: checkedWebsite, surfaces: checkedSurfaces, mappedAt: new Date().toISOString() };
 }
 
 /** For tests and the CLI: a brand map from a saved HTML file, without the network. */

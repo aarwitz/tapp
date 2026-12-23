@@ -49,6 +49,24 @@ export function normalizeEmail(value) {
 const sha = (value) => crypto.createHash("sha256").update(String(value)).digest("hex");
 const token = () => crypto.randomBytes(32).toString("base64url");
 
+function hashPassword(rawPassword) {
+  const password = String(rawPassword ?? "");
+  if (password.length < 6) throw Object.assign(new Error("Password must be at least 6 characters"), { statusCode: 400 });
+  if (password.length > 128) throw Object.assign(new Error("Password is too long"), { statusCode: 400 });
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
+  return { algo: "scrypt", salt, hash };
+}
+
+function verifyPassword(rawPassword, stored) {
+  if (!stored || stored.algo !== "scrypt" || !stored.salt || !stored.hash) return false;
+  const password = String(rawPassword ?? "");
+  if (!password || password.length > 128) return false;
+  const derived = crypto.scryptSync(password, stored.salt, 64);
+  const expected = Buffer.from(stored.hash, "hex");
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
 }
@@ -60,11 +78,45 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file);
 }
 
+export const PLAN_TIERS = Object.freeze({
+  free: {
+    id: "free",
+    label: "Free",
+    priceMonthly: 0,
+    explorationsLimit: 1,
+    maxParallelCustomers: 1,
+    unlimitedFlowReruns: true,
+    dailyMonitoring: false,
+    maxBrands: 1,
+  },
+  pro: {
+    id: "pro",
+    label: "Pro",
+    priceMonthly: 29,
+    explorationsLimit: 30,
+    maxParallelCustomers: 1,
+    unlimitedFlowReruns: true,
+    dailyMonitoring: true,
+    maxBrands: 5,
+  },
+  premium: {
+    id: "premium",
+    label: "Premium",
+    priceMonthly: 99,
+    explorationsLimit: 150,
+    maxParallelCustomers: 10,
+    unlimitedFlowReruns: true,
+    dailyMonitoring: true,
+    maxBrands: 50,
+  },
+});
+
 export class AccountStore {
   constructor({ root = accountStoreRoot(), now = () => Date.now() } = {}) {
     this.root = root;
     this.now = now;
     this.linkRequests = new Map();
+    this.passwordAttempts = new Map();
   }
 
   #file(kind, key) { return path.join(this.root, kind, `${key}.json`); }
@@ -101,6 +153,47 @@ export class AccountStore {
     const session = token();
     writeJson(this.#file("sessions", sha(session)), { accountId: account.id, createdAt: new Date(this.now()).toISOString(), expiresAt: new Date(this.now() + SESSION_TTL_MS).toISOString() });
     return { session, account };
+  }
+
+  /** Create an account (or attach a password to an existing passwordless account) and open a session. */
+  registerWithPassword(rawEmail, password) {
+    const email = normalizeEmail(rawEmail);
+    const hashed = hashPassword(password);
+    const existing = this.#findAccountByEmail(email);
+    if (existing?.passwordHash) {
+      throw Object.assign(new Error("An account with that email already exists. Sign in instead."), { statusCode: 409 });
+    }
+    const account = existing || this.#ensureAccount(email);
+    account.passwordHash = hashed;
+    writeJson(this.#file("accounts", account.id), account);
+    return this.signIn(email);
+  }
+
+  /** Verify email + password (salted scrypt, timing-safe) and open a session. */
+  signInWithPassword(rawEmail, password) {
+    const email = normalizeEmail(rawEmail);
+    const now = this.now();
+    const attempts = (this.passwordAttempts.get(email) || []).filter((at) => now - at < LINK_WINDOW_MS);
+    if (attempts.length >= 10) {
+      throw Object.assign(new Error("Too many sign-in attempts. Please wait a few minutes and try again."), { statusCode: 429 });
+    }
+    const account = this.#findAccountByEmail(email);
+    if (!account || !verifyPassword(password, account.passwordHash)) {
+      attempts.push(now);
+      this.passwordAttempts.set(email, attempts);
+      throw Object.assign(new Error("Email or password did not match."), { statusCode: 401 });
+    }
+    this.passwordAttempts.delete(email);
+    return this.signIn(email);
+  }
+
+  /** Set or update a salted password hash for an email (for owner bootstrap / password reset). */
+  setPassword(rawEmail, password) {
+    const email = normalizeEmail(rawEmail);
+    const account = this.#ensureAccount(email);
+    account.passwordHash = hashPassword(password);
+    writeJson(this.#file("accounts", account.id), account);
+    return account;
   }
 
   /** The account behind a session cookie, or null. */
@@ -182,35 +275,55 @@ export class AccountStore {
   }
 
   /**
-   * Whether this account may start a cloud run, and why. `paid` has no end; `trial` has one and
-   * is allowed until it; `lapsed` is a trial whose date has passed. An account from before plans
-   * existed has none on record — it is given a trial from the day it is next seen, not from the
-   * day it joined, so a change in the rules never locks out someone who was already here.
+   * Whether this account may start a cloud run, and its tier limits.
+   * Preserves legacy `kind` ("trial" | "paid" | "lapsed") alongside the coherent product tier
+   * ("free" | "pro" | "premium"):
+   *   - Free: 1 free AI exploration on account creation, unlimited $0 reruns of saved Flows
+   *   - Pro ($29/mo): 30 AI explorations/mo, 1 customer at a time, daily monitoring & alerts
+   *   - Premium ($99/mo): 150 AI explorations/mo, up to 10 parallel customers at once, teams/CI
    */
   entitlement(accountOrId) {
     const account = typeof accountOrId === "string" ? this.getAccount(accountOrId) : accountOrId;
-    if (!account) return { kind: "lapsed", allowed: false, endsAt: null, daysLeft: 0 };
+    if (!account) return { kind: "lapsed", tier: "free", allowed: false, endsAt: null, daysLeft: 0, explorationsUsed: 0, explorationsLimit: 1, maxParallelCustomers: 1, unlimitedFlowReruns: true };
     if (!account.plan || typeof account.plan !== "object") {
       account.plan = { kind: "trial", endsAt: new Date(this.now() + TRIAL_MS).toISOString() };
       writeJson(this.#file("accounts", account.id), account);
     }
-    if (account.plan.kind === "paid") return { kind: "paid", allowed: true, endsAt: null, daysLeft: null };
+    const used = Math.max(0, Number(account.explorationsUsed || 0));
+    if (account.plan.kind === "premium") {
+      return { kind: "paid", tier: "premium", allowed: true, endsAt: null, daysLeft: null, explorationsUsed: used, explorationsLimit: PLAN_TIERS.premium.explorationsLimit, maxParallelCustomers: PLAN_TIERS.premium.maxParallelCustomers, unlimitedFlowReruns: true };
+    }
+    if (account.plan.kind === "pro" || account.plan.kind === "paid") {
+      return { kind: "paid", tier: "pro", allowed: true, endsAt: null, daysLeft: null, explorationsUsed: used, explorationsLimit: PLAN_TIERS.pro.explorationsLimit, maxParallelCustomers: PLAN_TIERS.pro.maxParallelCustomers, unlimitedFlowReruns: true };
+    }
     const endsAt = Date.parse(account.plan.endsAt);
     const left = Number.isFinite(endsAt) ? endsAt - this.now() : -1;
-    if (left <= 0) return { kind: "lapsed", allowed: false, endsAt: account.plan.endsAt || null, daysLeft: 0 };
-    return { kind: "trial", allowed: true, endsAt: account.plan.endsAt, daysLeft: Math.ceil(left / 86_400_000) };
+    if (left <= 0) {
+      return { kind: "lapsed", tier: "free", allowed: false, endsAt: account.plan.endsAt || null, daysLeft: 0, explorationsUsed: used, explorationsLimit: PLAN_TIERS.free.explorationsLimit, maxParallelCustomers: 1, unlimitedFlowReruns: true };
+    }
+    return { kind: "trial", tier: "free", allowed: true, endsAt: account.plan.endsAt, daysLeft: Math.ceil(left / 86_400_000), explorationsUsed: used, explorationsLimit: PLAN_TIERS.free.explorationsLimit, maxParallelCustomers: 1, unlimitedFlowReruns: true };
   }
 
-  /** The owner of the deployment decides: mark an account paid, or give it a trial of so many days from now. */
+  /** Record one completed AI customer exploration against this account's tier quota. */
+  recordExploration(accountId) {
+    const account = this.getAccount(accountId);
+    if (!account) return null;
+    account.explorationsUsed = Math.max(0, Number(account.explorationsUsed || 0)) + 1;
+    account.lastExplorationAt = new Date(this.now()).toISOString();
+    writeJson(this.#file("accounts", account.id), account);
+    return this.entitlement(account);
+  }
+
+  /** The owner of the deployment decides: mark an account paid/pro/premium, or give it a trial. */
   setPlan(accountId, { kind, days } = {}) {
     const account = this.getAccount(accountId);
     if (!account) throw Object.assign(new Error("No such account"), { statusCode: 404 });
-    if (kind === "paid") account.plan = { kind: "paid" };
+    if (kind === "paid" || kind === "pro" || kind === "premium") account.plan = { kind };
     else if (kind === "trial") {
       const length = Number(days);
       if (!Number.isInteger(length) || length < 1 || length > 365) throw Object.assign(new Error("A trial is 1 to 365 days"), { statusCode: 400 });
       account.plan = { kind: "trial", endsAt: new Date(this.now() + length * 86_400_000).toISOString() };
-    } else throw Object.assign(new Error("A plan is 'paid' or 'trial'"), { statusCode: 400 });
+    } else throw Object.assign(new Error("A plan is 'pro', 'premium', 'paid' or 'trial'"), { statusCode: 400 });
     writeJson(this.#file("accounts", account.id), account);
     return this.entitlement(account);
   }
@@ -221,15 +334,18 @@ export class AccountStore {
     return path.join(this.root, "actors", accountId);
   }
 
-  #ensureAccount(email) {
+  #findAccountByEmail(email) {
     const indexFile = path.join(this.root, "by-email", sha(email));
     let id = null;
-    try { id = fs.readFileSync(indexFile, "utf8").trim(); } catch { /* new */ }
-    if (id) {
-      const existing = readJson(this.#file("accounts", id));
-      if (existing) return existing;
-    }
-    id = crypto.randomBytes(12).toString("hex");
+    try { id = fs.readFileSync(indexFile, "utf8").trim(); } catch { return null; }
+    return id ? readJson(this.#file("accounts", id)) : null;
+  }
+
+  #ensureAccount(email) {
+    const existing = this.#findAccountByEmail(email);
+    if (existing) return existing;
+    const indexFile = path.join(this.root, "by-email", sha(email));
+    const id = crypto.randomBytes(12).toString("hex");
     const account = { id, email, createdAt: new Date(this.now()).toISOString(), lastSeenAt: new Date(this.now()).toISOString(), plan: { kind: "trial", endsAt: new Date(this.now() + TRIAL_MS).toISOString() } };
     writeJson(this.#file("accounts", id), account);
     fs.mkdirSync(path.dirname(indexFile), { recursive: true, mode: 0o700 });

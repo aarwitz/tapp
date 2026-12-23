@@ -23,6 +23,44 @@ extension XCUIElementQuery {
     }
 }
 
+// MARK: - Real iPhone
+
+/// True when this runner is on a real iPhone rather than a simulator. The host sets it
+/// (TEST_RUNNER_OCQA_ON_DEVICE=1) because only the host knows which it chose.
+let ocqaOnDevice = ProcessInfo.processInfo.environment["OCQA_ON_DEVICE"] == "1"
+
+/// A simulator shares the Mac's disk, so host and harness pass files at the same path. A real
+/// iPhone does not: there every such file lives in the runner's own tmp/ under the same name,
+/// and the host copies it across with `xcrun devicectl device copy` (ios-device.js maps paths
+/// the same way). Unchanged on a simulator.
+func ocqaChannelPath(_ hostPath: String) -> String {
+    guard ocqaOnDevice, !hostPath.isEmpty else { return hostPath }
+    return NSTemporaryDirectory() + (hostPath as NSString).lastPathComponent
+}
+
+/// On someone's real phone a tap can spend money, message a real person, or lose their data,
+/// and nothing resets the phone afterwards the way a simulator is reset. tapp never presses a
+/// control whose words say it does one of those: the explorer leaves it out of its candidates
+/// and a session tap on it answers "refused". Keep in step with PHONE_REFUSED_CONTROL in
+/// mcp-server/src/ios-device.js (tests/ios-device.test.js compares the two).
+let phoneRefusedPattern = #"\b(buy|purchase|pay|checkout|check out|place order|order now|subscribe|start (free )?trial|donate|tip|send|post|publish|share|transfer|withdraw|deposit|call|dial|book|reserve|confirm|delete|remove|erase|wipe|reset|sign ?out|log ?out|deactivate|close account|unsubscribe|unfollow|block|report)\b"#
+private let phoneRefusedRegex = try! NSRegularExpression(pattern: phoneRefusedPattern, options: [.caseInsensitive])
+
+func refusedOnPhone(_ text: String) -> Bool {
+    guard ocqaOnDevice else { return false }
+    let range = NSRange(text.startIndex..., in: text)
+    return phoneRefusedRegex.firstMatch(in: text, options: [], range: range) != nil
+}
+
+/// Run by tapp before the first real-iPhone run, with no app under test: it proves the runner
+/// was signed, installed, trusted on the phone and allowed to start. Each of those fails with
+/// its own message from xcodebuild, which ios-device.js turns into the one step to take.
+final class DeviceCheckTests: XCTestCase {
+    func testRunnerStarts() {
+        print("OCQA_DEVICE_CHECK:ok onDevice=\(ocqaOnDevice)")
+    }
+}
+
 class ExplorerTests: XCTestCase {
 
     private struct InputDescriptor {
@@ -50,6 +88,8 @@ class ExplorerTests: XCTestCase {
     private var lastTypedSecure = false
     /// Screens already reported for a11y-invisible field content (one finding per screen).
     private var valueHiddenReported = Set<String>()
+    /// Controls already announced as refused on a real phone, so each is said once.
+    private var phoneRefusedReported = Set<String>()
 
     var targetBundleId: String { config["OCQA_BUNDLE_ID"] as? String ?? ProcessInfo.processInfo.environment["OCQA_BUNDLE_ID"] ?? "" }
     var maxActions: Int { Int(config["OCQA_MAX_ACTIONS"] as? String ?? ProcessInfo.processInfo.environment["OCQA_MAX_ACTIONS"] ?? "400") ?? 400 }
@@ -98,6 +138,9 @@ class ExplorerTests: XCTestCase {
     /// at this point, then acknowledges it. The wait is deliberately bounded: video/preview
     /// failure must never prevent the actual exploration from running.
     private func signalSettledVisualReady() {
+        // A real iPhone is not recorded (simctl's recorder is simulator-only), and the host could
+        // not see this file on the phone anyway: skip the handshake rather than wait it out.
+        if ocqaOnDevice { print("OCQA_STATE:visual_ready"); return }
         let readyPath = resolve("OCQA_VISUAL_READY_PATH")
         guard !readyPath.isEmpty else { return }
         let readyURL = URL(fileURLWithPath: readyPath)
@@ -119,6 +162,15 @@ class ExplorerTests: XCTestCase {
     }
 
     private func loadConfig() {
+        // On a real iPhone the Mac's files are out of reach, so the host sends the whole config
+        // in the environment instead (TEST_RUNNER_OCQA_CONFIG_JSON, base64 JSON).
+        if let encoded = ProcessInfo.processInfo.environment["OCQA_CONFIG_JSON"], !encoded.isEmpty,
+           let data = Data(base64Encoded: encoded),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            config = dict
+            print("OCQA_STATE:config_loaded path=environment overrides=\((dict["OCQA_INPUT_OVERRIDES"] as? [String: String])?.count ?? 0)")
+            return
+        }
         // OCQA_CONFIG_PATH (forwarded from the host via TEST_RUNNER_OCQA_CONFIG_PATH) is
         // authoritative and per-run — checked FIRST so each device reads its own config and
         // never picks up a stale /tmp file from a previous run.
@@ -163,6 +215,15 @@ class ExplorerTests: XCTestCase {
 
         // Handle system alerts (location, notifications, tracking, etc.)
         addUIInterruptionMonitor(withDescription: "System Alert") { alert in
+            // On someone's real phone a permission granted here stays granted to their real app
+            // (location, contacts, notifications), so decline instead of allowing.
+            if ocqaOnDevice {
+                for label in ["Don’t Allow", "Don't Allow", "Ask App Not to Track", "Not Now", "Cancel", "OK"] {
+                    let btn = alert.buttons.byText(label)
+                    if btn.exists { btn.tap(); return true }
+                }
+                return false
+            }
             let allowLabels = ["Allow", "Allow While Using App", "OK", "Continue", "Allow Full Access"]
             for label in allowLabels {
                 let btn = alert.buttons.byText(label)
@@ -369,13 +430,14 @@ class ExplorerTests: XCTestCase {
             lastCount = c
         }
 
-        let cmdPath = resolve("OCQA_SESSION_CMD_PATH", fallback: "/tmp/ocqa-session-cmd.json")
-        let resultPath = resolve("OCQA_SESSION_RESULT_PATH", fallback: "/tmp/ocqa-session-result.json")
+        let cmdPath = ocqaChannelPath(resolve("OCQA_SESSION_CMD_PATH", fallback: "/tmp/ocqa-session-cmd.json"))
+        let resultPath = ocqaChannelPath(resolve("OCQA_SESSION_RESULT_PATH", fallback: "/tmp/ocqa-session-result.json"))
         let sessionTimeout = Double(resolve("OCQA_SESSION_TIMEOUT", fallback: "1800")) ?? 1800
 
         try? FileManager.default.removeItem(atPath: cmdPath)
         print("OCQA_SESSION:ready")
         emitSessionTree()
+        writeDeviceFrame()
 
         let start = Date()
         var lastSeq = -1
@@ -401,6 +463,9 @@ class ExplorerTests: XCTestCase {
                     status = r.status
                     loginDetail = r.detail
                 }
+            case "tap" where ocqaOnDevice && sessionTapRefused(cmd):
+                status = "refused"
+                loginDetail = "tapp does not press this on a real phone: it could spend money, message someone or change their account, and nothing undoes it. Do this step yourself on the phone if it is meant to happen."
             case "tap":
                 if let id = cmd["id"] as? String, !id.isEmpty {
                     let beforeElements = readUITree(app)
@@ -453,7 +518,9 @@ class ExplorerTests: XCTestCase {
                 let a = XCTAttachment(screenshot: shot); a.name = cmd["label"] as? String ?? "session"; a.lifetime = .keepAlways; add(a)
             case "quit":
                 print("OCQA_SESSION:bye")
-                try? "{\"seq\":\(seq),\"status\":\"ok\",\"action\":\"quit\"}".write(toFile: resultPath, atomically: true, encoding: .utf8)
+                let bye = "{\"seq\":\(seq),\"status\":\"ok\",\"action\":\"quit\"}"
+                try? bye.write(toFile: resultPath, atomically: true, encoding: .utf8)
+                if ocqaOnDevice { print("OCQA_SESSION_ACK:\(bye)") }
                 return
             default:
                 status = "unknown_action"
@@ -466,16 +533,53 @@ class ExplorerTests: XCTestCase {
             var extraJson = (action == "type" && !lastTypedInto.isEmpty)
                 ? ",\"typedInto\":\"\(escapeJSON(lastTypedInto))\"" : ""
             if !loginDetail.isEmpty { extraJson += ",\"detail\":\"\(escapeJSON(loginDetail))\"" }
-            try? "{\"seq\":\(seq),\"status\":\"\(status)\",\"action\":\"\(escapeJSON(action))\"\(extraJson)}"
-                .write(toFile: resultPath, atomically: true, encoding: .utf8)
+            let ack = "{\"seq\":\(seq),\"status\":\"\(status)\",\"action\":\"\(escapeJSON(action))\"\(extraJson)}"
+            try? ack.write(toFile: resultPath, atomically: true, encoding: .utf8)
+            // The host cannot read the phone's files without a copy; the ack is small, so it
+            // travels on stdout, which xcodebuild already streams back.
+            if ocqaOnDevice { print("OCQA_SESSION_ACK:\(ack)") }
             waitForAnimationsToSettle()
             emitSessionTree()
+            writeDeviceFrame()
         }
         print("OCQA_SESSION:timeout")
     }
 
     private func emitSessionTree() {
         emitUITree(buildAppState(elements: readUITree(app)))
+    }
+
+    /// On a real iPhone the host has no `simctl screenshot`: after each session step the harness
+    /// leaves a JPEG of the screen in its tmp/, which the host copies off when it wants a frame.
+    private func writeDeviceFrame() {
+        guard ocqaOnDevice else { return }
+        let image = XCUIScreen.main.screenshot().image
+        let width: CGFloat = 700
+        let scale = min(1, width / max(image.size.width, 1))
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: size, format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
+        let small = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        guard let jpeg = small.jpegData(compressionQuality: 0.6) else { return }
+        let path = NSTemporaryDirectory() + "ocqa-frame.jpg"
+        try? jpeg.write(to: URL(fileURLWithPath: path), options: .atomic)
+        print("OCQA_SESSION_FRAME:\(jpeg.count)")
+    }
+
+    /// Whether a session tap would press a control on the phone-refused list: by identifier or
+    /// label, or for a tap at a point, the smallest control under that point.
+    private func sessionTapRefused(_ cmd: [String: Any]) -> Bool {
+        if let id = cmd["id"] as? String, !id.isEmpty {
+            if refusedOnPhone(id) { return true }
+            let element = app.descendants(matching: .any).byText(id)
+            return element.exists && refusedOnPhone(element.label)
+        }
+        guard let x = cmd["x"] as? Double, let y = cmd["y"] as? Double else { return false }
+        let point = CGPoint(x: x, y: y)
+        let under = readUITree(app)
+            .filter { $0.frame.contains(point) && !isTextField($0.type) }
+            .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+        guard let control = under else { return false }
+        return refusedOnPhone(control.label) || refusedOnPhone(control.identifier)
     }
 
     /// Returns "ok" if tapped, "not_hittable" if the element exists but couldn't be tapped (disabled,
@@ -1064,6 +1168,43 @@ class ExplorerTests: XCTestCase {
         return false
     }
 
+    /// TM-1464: iOS's "Save Password?" offer can arrive a second or two *after* a sign-in has
+    /// finished, once the step that signed in has already looked for it and moved on. It is a
+    /// sheet, not a SpringBoard alert, so `alerts: dismiss` never sees it; it then sits over the
+    /// tab bar and the next taps fail with "exists but could not be reached" (7 of 10 sign-in flows
+    /// on iOS 27.2, 12/8).
+    ///
+    /// Declines the offer when one is on screen, polling up to `seconds` for it to appear. Only an
+    /// offer about a password counts: SpringBoard hosts the sheet, so any of the decline labels there
+    /// beside text mentioning a password; inside the app only beside "Save Password" / "Update
+    /// Password" text, so an app's own "Not Now" button is never pressed by mistake.
+    /// Returns the label it pressed.
+    private func dismissPasswordSaveOffer(within seconds: TimeInterval = 0) -> String? {
+        let declineLabels = ["Not Now", "Not now", "Never", "Never for This Website", "Never for This App"]
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            let scopes: [(XCUIApplication, NSPredicate)] = [
+                (springboard, NSPredicate(format: "label CONTAINS[c] 'password'")),
+                (app, NSPredicate(format: "label BEGINSWITH[c] 'Save Password' OR label BEGINSWITH[c] 'Update Password' OR label CONTAINS[c] 'save this password'")),
+            ]
+            for (scope, offerText) in scopes {
+                guard scope.staticTexts.matching(offerText).firstMatch.exists else { continue }
+                for label in declineLabels {
+                    let button = scope.buttons.byText(label)
+                    if button.exists && button.isHittable {
+                        button.tap()
+                        waitForUIStability(timeout: 1.0)
+                        return label
+                    }
+                }
+            }
+            if Date() >= deadline { break }
+            Thread.sleep(forTimeInterval: 0.3)
+        } while true
+        return nil
+    }
+
     private func sessionBack() -> String {
         let beforeElements = readUITree(app)
         let beforeTitle = detectTitle(beforeElements) ?? "Unknown"
@@ -1250,6 +1391,9 @@ class ExplorerTests: XCTestCase {
         let flowStartedAt = Date()
         print("OCQA_FLOW_CLOCK:{\"startedAtEpochMs\":\(Int(flowStartedAt.timeIntervalSince1970 * 1000))}")
         var stepStartMs = 0
+        // TM-1464: when the last successful sign-in happened, so a "Save Password?" offer that
+        // arrives late is declined before the steps that follow it rather than failing them.
+        var lastLoginAt: Date? = nil
         for (i, raw) in steps.enumerated() {
             let idx = i + 1
             executed = idx
@@ -1267,7 +1411,16 @@ class ExplorerTests: XCTestCase {
             if alertMode == "allow" || alertMode == "dismiss", let pressed = handleSystemAlert(mode: alertMode) {
                 alertNote = "a system alert was \(alertMode == "dismiss" ? "dismissed" : "allowed") first: pressed ‘\(escapeJSON(pressed))’"
             }
+            if let at = lastLoginAt, Date().timeIntervalSince(at) < 20, let pressed = dismissPasswordSaveOffer() {
+                let note = "iOS's offer to save the password was declined first: pressed ‘\(escapeJSON(pressed))’"
+                alertNote = alertNote.isEmpty ? note : "\(alertNote); \(note)"
+            }
 
+            // A step that fails with iOS's "Save Password?" offer in front of it — whenever that
+            // offer turns up, not only in the moments after a sign-in — declines it and runs once
+            // more. Earlier fixes (TM-996, TM-1464) each watched one moment; this is the catch-all.
+            var retriedPastPasswordOffer = false
+            stepAttempt: while true {
             switch action {
             case "tap":
                 var tapStatus = sessionTapById(target)
@@ -1277,6 +1430,12 @@ class ExplorerTests: XCTestCase {
                     waitForUIStability(timeout: 1.5)
                     tapStatus = "ok"
                     detail = "‘\(escapeJSON(target))’ is a system alert's button, not the app's"
+                }
+                // TM-1464: a late "Save Password?" sheet over the control; decline it and tap again.
+                if tapStatus != "ok", let pressed = dismissPasswordSaveOffer() {
+                    let note = "iOS's offer to save the password was covering it and was declined: pressed ‘\(escapeJSON(pressed))’"
+                    alertNote = alertNote.isEmpty ? note : "\(alertNote); \(note)"
+                    tapStatus = sessionTapById(target)
                 }
                 status = tapStatus == "ok" ? "pass" : "fail"
                 if status == "fail" {
@@ -1311,14 +1470,16 @@ class ExplorerTests: XCTestCase {
                     if detail.lowercased().contains("accessing the keychain") {
                         detail += " — simulator keychain is stale; `xcrun simctl erase <udid>` (or Device ▸ Erase All Content and Settings) usually fixes Firebase keychain errors"
                     }
-                } else if let pressed = handleSystemAlert(mode: "dismiss") {
+                } else if let pressed = handleSystemAlert(mode: "dismiss") ?? dismissPasswordSaveOffer(within: 1.5) {
                     // TM-996: iOS's own "Save Password?" offer follows a real sign-in
                     // unpredictably — only some runs, regardless of the flow's own `alerts:`
-                    // setting, since no flow author expects it. Checked here, once, right
-                    // after login succeeds, rather than asking every flow to anticipate it.
+                    // setting, since no flow author expects it. Checked here right after login
+                    // succeeds, rather than asking every flow to anticipate it; TM-1464: and again
+                    // before each step of the next 20 seconds, because on iOS 27 it can come later.
                     let loginAlertNote = "a system alert was dismissed after signing in: pressed ‘\(escapeJSON(pressed))’"
                     alertNote = alertNote.isEmpty ? loginAlertNote : "\(alertNote); \(loginAlertNote)"
                 }
+                if status == "pass" { lastLoginAt = Date() }
             case "swipe":
                 switch target.lowercased() { case "down": app.swipeDown(); case "left": app.swipeLeft(); case "right": app.swipeRight(); default: app.swipeUp() }
             case "back":
@@ -1376,6 +1537,25 @@ class ExplorerTests: XCTestCase {
             default:
                 status = "fail"; detail = "unknown action ‘\(action)’"
             }
+            if status == "fail", !retriedPastPasswordOffer,
+               ["tap", "type", "wait_for", "assert_exists", "assert_screen", "assert_text"].contains(action),
+               let pressed = dismissPasswordSaveOffer() {
+                retriedPastPasswordOffer = true
+                let note = "iOS's offer to save the password was in the way and was declined: pressed ‘\(escapeJSON(pressed))’; the step ran again"
+                alertNote = alertNote.isEmpty ? note : "\(alertNote); \(note)"
+                status = "pass"; detail = ""
+                continue stepAttempt
+            }
+            break stepAttempt
+            }
+
+            // A step the author marked optional reports what it did not find, and the run carries
+            // on — as on web, Android and macOS (flow-runtime.js isOptionalStep). iOS ignored the
+            // key, so a flow could neither wait for a sometimes-there screen nor skip it (TM-1464).
+            if status == "fail" && isOptionalFlowStep(step) {
+                status = "skip"
+                detail = "optional — \(detail)"
+            }
 
             // App-death is a hard failure for any step (real crash during the flow).
             if app.state != .runningForeground && action != "assert_absent" {
@@ -1420,7 +1600,9 @@ class ExplorerTests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
         let evidenceDir = resolve("OCQA_FLOW_EVIDENCE_DIR")
-        guard !evidenceDir.isEmpty else { return }
+        // A real iPhone cannot write to the Mac; run-flow.sh copies the attachment above out of
+        // the result bundle into the same folder instead.
+        guard !evidenceDir.isEmpty, !ocqaOnDevice else { return }
         do {
             let directory = URL(fileURLWithPath: evidenceDir)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1431,6 +1613,13 @@ class ExplorerTests: XCTestCase {
     }
 
     /// Accepts both sugar (`{ tap: "Sign In" }`) and explicit (`{ action: "tap", target: "Sign In" }`).
+    /// `optional: true` (or the string "true"), the same reading as flow-runtime.js `isOptionalStep`.
+    private func isOptionalFlowStep(_ step: [String: Any]) -> Bool {
+        if let b = step["optional"] as? Bool { return b }
+        if let s = step["optional"] as? String { return s.lowercased() == "true" }
+        return false
+    }
+
     private func normalizeFlowStep(_ raw: [String: Any]) -> (String, [String: Any]) {
         if let action = raw["action"] as? String { return (action.lowercased(), raw) }
         // Sugar: the single key is the action; a string value is target, an object is the params.
@@ -1595,7 +1784,7 @@ class ExplorerTests: XCTestCase {
         var promptedScreens = Set<String>()
         var dontAskAgain = false
         var interactiveInputEnabled = resolve("OCQA_INTERACTIVE_INPUT") == "1"
-        let inputResponsePath = resolve("OCQA_INPUT_RESPONSE_PATH")
+        let inputResponsePath = ocqaChannelPath(resolve("OCQA_INPUT_RESPONSE_PATH"))
         let inputWaitTimeout = Double(resolve("OCQA_INPUT_WAIT_TIMEOUT", fallback: "30")) ?? 30
 
         // ---- In-loop vision escalation (opt-in, off by default) ----
@@ -2856,7 +3045,20 @@ class ExplorerTests: XCTestCase {
 
             // Sort and select best candidate
             let persistentThreshold = max(2, totalDistinctStates / 2)
-            var sorted = prioritizeElements(activeCandidates, actionCounts: actionCounts,
+            // A real phone: never choose a control that could spend money, message someone or
+            // change their account (phoneRefusedPattern). Fields are typed into, not pressed.
+            var phoneSafeCandidates = activeCandidates
+            if ocqaOnDevice {
+                let refused = activeCandidates.filter { !isTextField($0.type) && (refusedOnPhone($0.label) || refusedOnPhone($0.identifier)) }
+                if !refused.isEmpty {
+                    phoneSafeCandidates = activeCandidates.filter { candidate in !refused.contains { $0.frame == candidate.frame && $0.label == candidate.label } }
+                    for control in refused where phoneRefusedReported.insert("\(titleStr)|\(control.label)|\(control.identifier)").inserted {
+                        let name = control.label.isEmpty ? control.identifier : control.label
+                        print("OCQA_STATE:refused_on_phone screen=\(escapedTitle) control=\(escapeJSON(name))")
+                    }
+                }
+            }
+            var sorted = prioritizeElements(phoneSafeCandidates, actionCounts: actionCounts,
                                             elementScreenPresence: elementScreenPresence,
                                             persistentThreshold: persistentThreshold,
                                             screenBounds: screenBounds)
@@ -3550,10 +3752,9 @@ class ExplorerTests: XCTestCase {
                 print("OCQA_TRANSITION_RESOLVED:{\"from\":\"\(escapeJSON(preTitle ?? "Unknown"))\",\"to\":\"\(escapeJSON(postTitle ?? "Unknown"))\",\"action\":\"swipe down\",\"type\":\"swipe\"}")
             }
         }
-        // Then go back through navigation stack
+        // Then go back through navigation stack (only via verified back buttons, never toolbar actions)
         for _ in 0..<10 {
-            let navBack = app.navigationBars.buttons.firstMatch
-            if navBack.exists && navBack.isHittable {
+            if let navBack = safeNavBarBackButton() {
                 navBack.tap()
                 Thread.sleep(forTimeInterval: 0.5)
             } else {
@@ -4399,16 +4600,36 @@ class ExplorerTests: XCTestCase {
         return "edge_swipe_right"
     }
 
+    private static let nonBackNavActionLabels: Set<String> = [
+        "share", "delete", "remove", "add", "new", "create", "compose", "edit", "save",
+        "more", "sign out", "log out", "settings", "search", "filter", "menu", "info", "help",
+    ]
+
+    /// Find an actual navigation-bar back button without ever tapping an unrelated toolbar action
+    /// like Add, Share, or Delete.
+    private func safeNavBarBackButton() -> XCUIElement? {
+        let isBackAffordance = NSPredicate(format:
+            "label ==[c] 'Back' OR label BEGINSWITH[c] 'Back to' OR identifier ==[c] 'BackButton' OR identifier CONTAINS[c] 'back-button'")
+        if let explicit = app.navigationBars.buttons.matching(isBackAffordance).allElementsBoundByIndex.first(where: { $0.exists && $0.isHittable }) {
+            return explicit
+        }
+        guard let leading = app.navigationBars.buttons.allElementsBoundByIndex.first,
+              leading.exists, leading.isHittable else { return nil }
+        let frame = leading.frame
+        let onLeadingSide = screenBounds.width <= 0 || frame.midX < screenBounds.width * 0.4
+        let lowerLabel = leading.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if onLeadingSide && !Self.nonBackNavActionLabels.contains(lowerLabel) && !lowerLabel.hasPrefix("add ") && !lowerLabel.hasPrefix("delete ") {
+            return leading
+        }
+        return nil
+    }
+
     private func tryGoBack() -> Bool {
-        // Try navigation bar back button
-        let backButtons = app.navigationBars.buttons
-        if backButtons.count > 0 {
-            let first = backButtons.firstMatch
-            if first.exists && first.isHittable {
-                first.tap()
-                Thread.sleep(forTimeInterval: 0.5)
-                return true
-            }
+        // Try navigation bar back button (never blindly tap firstMatch, which can be Add/Share/Delete)
+        if let backBtn = safeNavBarBackButton() {
+            backBtn.tap()
+            Thread.sleep(forTimeInterval: 0.5)
+            return true
         }
         // Try common dismiss buttons (expanded set)
         for label in ["Close", "Cancel", "Done", "Dismiss", "Back", "X", "close"] {

@@ -9,6 +9,7 @@
 // day; what is news is "this used to pass and now it does not", and "it is working again".
 import fs from "node:fs";
 import path from "node:path";
+import { publicRequest } from "./public-network.js";
 
 export const ALERT_EVENTS = Object.freeze(["broke", "recovered"]);
 
@@ -52,29 +53,49 @@ export function alertMessage({ kind, journey, status, origin = "" }) {
  * Post one message. Slack and Discord both accept a JSON body with `text`/`content`, so send
  * both keys and let the receiver pick; anything else gets the whole thing as JSON anyway.
  */
-export async function deliverAlert({ webhook, message, fetchImpl = fetch, timeoutMs = 8000 }) {
+// The webhook is a URL an account types, and the server posts to it, so it is the one place a
+// signed-in stranger chooses where this machine connects. Checking the spelling of the hostname
+// is not enough: a name can resolve to 127.0.0.1, 172.16/12 or the Tailscale range, a numeric
+// form like 2130706433 is loopback, and a public URL can redirect inward. So the post goes through
+// publicRequest (public-network.js), the same guard every hosted outbound call uses: the name is
+// resolved once, refused unless every address is public, the socket is pinned to that address,
+// and a redirect is never followed (a 30x is reported as the answer). Alerts only exist on a
+// hosted Studio — accounts do — so there is no local case that needs the private network.
+let defaultSend = publicRequest;
+/** Tests swap the sender (the Studio's own tests cannot reach a real webhook); returns the undo. */
+export function useAlertSender(send) {
+  const previous = defaultSend;
+  defaultSend = send || publicRequest;
+  return () => { defaultSend = previous; };
+}
+
+export async function deliverAlert({ webhook, message, send = defaultSend, timeoutMs = 8000 }) {
   if (!webhook) return { delivered: false, reason: "no webhook configured" };
   let url;
   try { url = new URL(webhook); } catch { return { delivered: false, reason: "that is not a URL" }; }
   if (url.protocol !== "https:") return { delivered: false, reason: "a webhook must be https" };
-  // The Studio posts this from the server, so the same rule as every other outbound call applies:
-  // public addresses only. A webhook pointing at localhost would reach this machine's own services.
-  if (/^(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|\[?::1)/i.test(url.hostname) || /\.local$/i.test(url.hostname)) {
+  // Refused by spelling first only so the owner gets the plain reason without a DNS lookup;
+  // publicRequest is what actually enforces it.
+  if (/^(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|\[)/i.test(url.hostname) || /\.(local|localhost|internal)$/i.test(url.hostname)) {
     return { delivered: false, reason: "a webhook must be a public address" };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(url.href, {
+    const response = await send(url.href, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: message.text, content: message.text, ...message }),
-      signal: controller.signal,
+      timeout: timeoutMs,
     });
-    return response.ok ? { delivered: true, status: response.status } : { delivered: false, reason: `the webhook answered ${response.status}` };
+    const ok = response.status >= 200 && response.status < 300;
+    return ok ? { delivered: true, status: response.status } : { delivered: false, reason: `the webhook answered ${response.status}` };
   } catch (error) {
-    return { delivered: false, reason: String(error?.name === "AbortError" ? "the webhook did not answer in time" : error.message || error).slice(0, 120) };
-  } finally { clearTimeout(timer); }
+    const text = String(error?.message || error);
+    // Say "not public" in one fixed sentence: echoing the resolver's error would tell the account
+    // what the name resolved to, which is the thing this guard exists not to reveal.
+    if (/private|reserved|publicly reachable|public HTTPS|ENOTFOUND|EAI_AGAIN/i.test(text)) return { delivered: false, reason: "a webhook must be a public address" };
+    if (/timed out/i.test(text)) return { delivered: false, reason: "the webhook did not answer in time" };
+    return { delivered: false, reason: "the webhook could not be reached" };
+  }
 }
 
 /** Where an account's alert settings live: beside its journeys, 0600, no secret but its own URL. */

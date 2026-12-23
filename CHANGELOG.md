@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.35.17
+
+**Real iPhones.** tapp now drives an iPhone plugged into (or paired with) your Mac, not only the
+simulator: `explore`, `look`, `run` and hands-on sessions take `--device phone` (MCP
+`device: "phone"`). `tapp doctor` lists the setup steps — Xcode signed in to an Apple ID (a free
+one works), a signing team, the phone trusting this Mac with Developer Mode on, tapp's test runner
+signed and started, your developer certificate trusted — checks each one on this machine, and
+names the next; `doctor --fix` does the one that is tapp's, and `doctor --ios-team TEAMID` picks
+a team when the Mac has several. The Studio setup card and the chat agent show the same checked
+list. A locked phone is asked to unlock instead of hanging. Because it is someone's real phone,
+tapp declines permission prompts and never presses a control that could spend money, message
+someone or change the account (a session tap answers `refused`). No video on a phone; screenshots
+and crash reports are kept.
+
+- iOS's "Save Password?" offer no longer fails an iPhone check whenever it appears. It was closed
+  only right as a sign-in finished; on iOS 27 it often comes a second or two later and covered the
+  tab bar. Now any step that fails with the offer in front of it declines it and runs once more,
+  and the steps just after a sign-in look for it first. `optional: true` works on iOS steps, as on
+  web, Android and macOS.
+- Alert webhooks only reach public addresses: the host is resolved, private and reserved addresses
+  are refused, the connection is pinned to the address that was checked, and redirects are not
+  followed.
+- The hosted Studio caps how many Chromiums run at once across all jobs, and runs them with
+  Chromium's sandbox on.
+- Daily checks run at most once a day, even when a check fails.
+- Watching a site being read: the outline follows the picture as shown, boxes text rather than
+  whole sections, skips hidden controls, and sits on the link being checked. A signed-in Studio
+  survives one stray "signed out" answer, and a session that really ended offers "Sign in again".
+- The Studio can replay and download a run's video and lists saved checks.
+
+- A hands-on session's answers are a fraction of their old size. Claude Code gives the model a tool's structured result rather than its text, and each tap returned every element on the page with its position and six flags — about 14 KB on a real shop — which stayed in the conversation and was read again on every later turn. Elements now carry their label, role, id, and `disabled` or `secure` when true; positions come back with `full: true`, and tapping by position still works.
+
+- Experimental, off by default: with `TAPP_SESSION_SCRIPT=1`, a web session's `script` action runs an agent-written Playwright body (`page`, `context`, `log()`) against the live browser, so one call can walk several screens and report what it saw. It runs inside tapp's process, which is why the operator has to turn it on.
+
+- A hands-on session can run a whole list of journey steps in one call: `tapp_session {action: "steps", steps: [{tap: Checkout}, {remember: {of: Subtotal, as: SUB}}, {assert_number: {of: Discount, equals: "-($SUB * 0.10)"}}]}`. The steps run in the live browser — still signed in, mid-checkout — stop at the first failure, report what each did and what was remembered, and are recorded so `save_flow` keeps them. An agent driving one tap per call spent twice the turns of an agent writing scripts, re-reading its whole conversation each time, for half the coverage.
+
+- A journey can now carry a value from one screen to another and check arithmetic on it. `remember: {of: Subtotal, as: SUBTOTAL}` reads what the page shows (or `pattern:` picks a part, such as an order number) into `$SUBTOTAL`; `assert_number: {of: Discount, equals: "-($SUBTOTAL * 0.10)"}` fails when the number differs by more than half a cent, and says what it read and expected. Before this a journey could only check that some text contained other text, so a kept journey could not guard a total, a discount or an order number. Web only.
+
+- A web session can now look under the page, the way a tester with browser devtools does. `source` lists, searches and reads the site's own JavaScript (the original files, when the site ships a source map), so a price rule that is wrong in the code is a line the agent can quote. `network` shows what the page sent to the server and what came back. `request` calls the site's own server with the session's cookies — to check that the server, and not only the page, enforces a limit — and refuses any other site. `evaluate` runs JavaScript in the page. `text` returns the page's visible words, so a price or total in a table cell — which the control list leaves out — can be read without a screenshot. Passwords, card numbers and tokens in recorded traffic are hidden. Sessions also gained `select`, `press` and `open_url`, which journeys already had. All of these work from `tapp session` on the command line too.
+
+- A journey no longer fails because a slow page had not drawn the form yet. Every acting step on the web (tap, type, sign-in, upload, press, drag) now waits for its target, as long as `wait_for` would, so a sign-in form that a single-page app draws a moment after load, or a cookie panel that slides in late, is found without a `wait_for` in front of it. A step marked `optional: true` gives up after two seconds, so a popup that does not appear costs little. Hands-on sessions wait briefly too. A step that still cannot find its target says what was on screen.
+
+- A form with the site's own human check (a slider to drag, a button to press and hold, a home-made "I'm not a robot") is reported as not testable, never as broken, the same way as Cloudflare Turnstile, reCAPTCHA and hCaptcha. The advice is to check it once by hand or turn the check off for a staging copy.
+
+- Signing in works on the forms real sites have. The `login` step, and sign-in in a hands-on session, now get past a cookie wall or promo pop-up (always by declining, never "Accept all"), press a "Log in" button that opens the form in a modal, handle email first and password on the next screen, sign in inside an iframe, and recognise fields named only by placeholder. Before, it signed in on 4 of 9 common patterns; a wrong password still fails.
+
+- Exploring a signed-in app stays signed in. The crawler no longer follows Log out links, signs back in (up to three times) if the session is lost, presses a control once per screen rather than once per URL that leads there, and takes at most two links that differ only in sort order or page. On a project-board app it had followed Log out early and pressed the empty "Sign in" 71 times, reaching 6 screens in 150 actions.
+
+- Journeys can choose from a dropdown: `select: {field, value}` picks an option by its visible text (or value, any case), and typing into a dropdown does the same instead of failing. An unknown option lists the choices.
+
+- An agent writing a journey is told every step tapp has. `tapp_run` names them all, and `tapp_validate` says which steps are wrong and lists the valid ones with what each proves. Agents had been telling site owners that uploads and dropdowns could not be tested.
+
+- tapp reads what a website's chat assistant actually answered. A hands-on session's look now carries the open chat conversation, whole, including messages scrolled out of view and widgets inside a frame or a shadow root; after a tap that sends a message, tapp waits through the "typing…" indicator until the reply has finished arriving and says how long it took. A tap that has nothing to do with the chat does not wait, and a search box is not mistaken for a chat.
+
+- A form behind bot protection (Cloudflare Turnstile, reCAPTCHA, hCaptcha) is reported as not testable, never as broken. These checks refuse automated browsers by design while people pass without noticing, so a journey that runs into one while filling in the form ends 🛡️ "not testable" (exit 3, which the gate reads as inconclusive, never a failure), a hands-on session says so as soon as the page shows one, and the read-only audit lists the form first under what it could not check, with how to test it: the vendor's test keys on a staging copy. A reCAPTCHA badge elsewhere on a page never excuses an unrelated failure.
+
+- The chat reads like a chat. The agent's lists and paragraphs are kept instead of run together, it floats over what tapp sees as frosted glass so the app keeps the whole stage, with a button to expand it to full height for a long answer (opaque when the system asks for less transparency or more contrast), the box grows as you type (Enter sends, Shift+Enter is a new line), and the agent answers in a sentence and a few bullets. Its words appear in the chat only: the status bar says "Working on it…" and nothing more.
+
+- The front page is the question and the box, and nothing else. It fits one screen on a laptop and a phone, has no command to paste into a terminal, and signs in from a quiet "Sign in" in the corner; the same email link creates an account.
+
+**tapp signs in to the services your app runs on, with no connectors.** Give tapp a project and it
+finds what it runs on from the project itself — `railway.toml` means Railway, `firebase.json` means
+Firebase, `vercel.json` means Vercel — installs that vendor's own command line into tapp's folder,
+and runs the vendor's own sign-in on your machine: your browser, one "Authorize". The chat says that
+one thing and nothing else, and the agent can use `railway`, `firebase` and `vercel` from then on.
+`tapp doctor --fix` does the same in a terminal. tapp always uses its own copy of each command line,
+so an old one already on the machine cannot get in the way, and a sign-in nobody finishes is left
+waiting, never reported as done and never left running.
+
+**The chat does this by itself, before the agent needs it.** Ask the Studio "put my website online"
+and tapp gets the project's services ready first: already signed in costs you nothing and says
+nothing; not signed in opens the vendor's sign-in and the turn carries on without waiting for your
+click. Found in a first-time run, where the agent met a signed-out Railway and told the owner to
+"run `railway login` in your terminal" — it never asks that now.
+
+**The chat says what you need, not how the agent got there.** The commands it runs and the ones that
+fail on its way are kept on the run rather than shown to you; its answer is said once, with its bold
+and code marks rendered, instead of three times with the last copy cut short.
+
+**`tapp_look` no longer answers a different question.** A web address passed in a field it does not
+have (an agent once sent the live site as `target`) used to photograph whatever simulator was booted;
+it is now refused with the right field named.
+
+**Sign in with Claude, in the chat.** An owner who has never opened a terminal asks their first
+question and, if Claude is not signed in on the computer yet, the chat answers with one line and one
+button. tapp runs Claude Code's own sign-in on their machine, the browser opens Claude, and the
+question is sent the moment they approve. tapp never holds the account's token: Claude Code keeps it.
+
+**You see what tapp sees.** Every screenshot one of tapp's tools shows the agent is shown to you too —
+in the chat and large on the stage — so "I filled in your booking form and it refused my phone
+number" comes with the picture. A `tapp_session` screenshot on the web is now a picture of the page;
+it used to return the element list again.
+
+**The agent writes for an owner.** Plain words about customers and money, one line per problem, no
+jargon; it checks a fix on the app before putting it live and checks the live app after.
+
 ## 0.35.16
 
 **runtapp.com is one screen.** It was nearly a thousand words down seven stacked sections; it is

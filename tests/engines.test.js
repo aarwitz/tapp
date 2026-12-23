@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { findBinary, claudeStatus, codexStatus, geminiStatus, detectEngines, claudeArguments, tappMcpConfig, tappMcpServer, agentLines, runClaude, codexArguments, codexLines, runCodex, AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS } from "../mcp-server/src/engines.js";
+import { findBinary, claudeStatus, codexStatus, geminiStatus, detectEngines, claudeArguments, tappMcpConfig, tappMcpServer, agentLines, runClaude, codexArguments, codexLines, runCodex, AGENT_ALLOWED_TOOLS, AGENT_DISALLOWED_TOOLS, startClaudeSignIn } from "../mcp-server/src/engines.js";
 
 // A machine with a `claude` on it, as a stub: `auth status` answers like the real one (captured
 // 2026-11-22 from Claude Code 2.1.270 on a Max plan), and a prompt run prints the event stream.
@@ -193,4 +193,39 @@ test("with hands, the agent keeps its own tools under Claude Code's auto mode an
   assert.equal(codex.includes('sandbox_mode="read-only"'), false);
   const codexResumed = codexArguments({ prompt: "y", resume: "t1", hands: true });
   assert.ok(codexResumed.includes('sandbox_mode="workspace-write"'), "and the same on a resumed thread");
+});
+
+// What a tapp tool showed the agent is what the owner sees (a real run, 2026-12-08): a picture in a
+// tool result becomes its own line, carrying the image for the Studio to keep as a file.
+test("agentLines: a screenshot in a tool result becomes an agent-shot line", () => {
+  const event = { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: [
+    { type: "text", text: "📸 Captured" },
+    { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "AAAA" } },
+  ] }] } };
+  assert.deepEqual(agentLines(event), [{ phase: "agent-shot", text: "", image: { mediaType: "image/jpeg", data: "AAAA" } }]);
+  const failedWithPicture = { type: "user", message: { content: [{ type: "tool_result", is_error: true, content: [{ type: "text", text: "boom" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "BBBB" } }] }] } };
+  assert.deepEqual(agentLines(failedWithPicture).map((line) => line.phase), ["agent-warning", "agent-shot"]);
+});
+
+// "Sign in with Claude" runs Claude Code's own sign-in and hands back its link; a sign-in that never
+// offers one is stopped, not left waiting forever.
+test("startClaudeSignIn: returns Claude Code's sign-in link, or stops a sign-in that offers none", async () => {
+  const { EventEmitter } = await import("node:events");
+  const fake = (lines, { close = false } = {}) => (binary, args) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
+    child.killed = false; child.kill = () => { child.killed = true; };
+    child.args = args;
+    setImmediate(() => { for (const line of lines) child.stdout.emit("data", line); if (close) child.emit("close", 1); });
+    fake.last = child;
+    return child;
+  };
+  const offered = await startClaudeSignIn({ binary: "claude", spawnImpl: fake(["Opening browser to sign in…\nIf the browser didn't open, visit:\n", "https://claude.ai/oauth/authorize?z-abc123\nPaste code here if prompted > "]) });
+  assert.equal(offered.url, "https://claude.ai/oauth/authorize?z-abc123");
+  assert.deepEqual(fake.last.args, ["auth", "login", "--claudeai"]);
+  const silent = await startClaudeSignIn({ binary: "claude", spawnImpl: fake(["something else\n"], { close: true }) });
+  assert.equal(silent, null);
+  const stuck = await startClaudeSignIn({ binary: "claude", timeoutMs: 50, spawnImpl: fake(["still thinking\n"]) });
+  assert.equal(stuck, null);
+  assert.equal(fake.last.killed, true);
 });

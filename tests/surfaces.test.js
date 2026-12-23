@@ -86,7 +86,7 @@ test("each surface is checked the way it allows, and a profile shown only to sig
   const tt = await check({ kind: "tiktok", url: "https://www.tiktok.com/@acmebakery", label: "TikTok" });
   assert.equal(tt.status, "not-checked"); assert.match(tt.note, /TikTok did not show the page to a visitor/);
   const ig = await check({ kind: "instagram", url: "https://www.instagram.com/acmebakery/", label: "Instagram" });
-  assert.equal(ig.status, "ok"); assert.match(ig.note, /Found: Acme Bakery/);
+  assert.equal(ig.status, "not-checked"); assert.equal(ig.note, "Coming soon.");
   const fb = await check({ kind: "facebook", url: "https://www.facebook.com/AcmeBakery", label: "Facebook" });
   assert.equal(fb.status, "warning"); assert.match(fb.note, /no page at that address/);
   const gb = await check({ kind: "google-business", url: "https://g.page/acme-bakery" });
@@ -193,4 +193,32 @@ test("a kept brand remembers its last map and its last thirty checks, lists as a
   assert.deepEqual(dueBrands([{ slug: "a", mappedAt: "2026-11-25T00:00:00Z" }, { slug: "b", mappedAt: "2026-11-26T11:00:00Z" }, { slug: "c" }], { intervalMs: 24 * 3600_000, now: Date.parse("2026-11-26T12:00:00Z") }).map((r) => r.slug), ["a", "c"]);
   assert.equal(store.forget("acme-test"), true);
   assert.deepEqual(store.list(), []);
+});
+
+test("mapBrand preserves known surfaces (like an App Store listing) when the website is down (404)", async () => {
+  const fetchPage = async (url) => {
+    if (url.includes("itunes.apple.com/lookup?id=999111222")) {
+      return {
+        url,
+        status: 200,
+        text: JSON.stringify({ results: [{ trackName: "AcmeLife", sellerName: "Acme Wellness LLC", sellerUrl: "https://www.acmewellness.example" }] }),
+      };
+    }
+    return { url, status: 404, text: "Not found" };
+  };
+  const brand = await mapBrand({
+    baseUrl: "https://www.acmewellness.example/",
+    html: "",
+    brandName: "AcmeLife",
+    websiteCheck: { status: "unreachable", httpStatus: 404, note: "acmewellness.example returned HTTP 404 (website appears down).", checkedAt: new Date().toISOString() },
+    knownSurfaces: [{ kind: "app-store", url: "https://apps.apple.com/us/app/id999111222" }],
+    fetchPage,
+  });
+  assert.equal(brand.name, "AcmeLife");
+  assert.equal(brand.website.check.status, "unreachable");
+  assert.equal(brand.website.check.httpStatus, 404);
+  assert.equal(brand.surfaces.length, 1);
+  assert.equal(brand.surfaces[0].kind, "app-store");
+  assert.equal(brand.surfaces[0].check.status, "ok");
+  assert.match(brand.surfaces[0].check.note, /AcmeLife by Acme Wellness LLC/);
 });

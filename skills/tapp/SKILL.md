@@ -1,6 +1,6 @@
 ---
 name: tapp
-description: Use Tapp to see, drive, explore, and verify real application surfaces on iOS simulators, Android emulators/devices, or the web. Use when a user asks an agent to test an app or UI change, find bugs, inspect or screenshot a screen, exercise a journey, create a replayable flow, gather release evidence, run the deterministic Tapp gate, or check a live website, production, or a site they do not own without touching it (read-only audit). Also use when the user mentions Tapp, @aarwitz/tapp, tapp_* tools, .tapp artifacts, or asks whether agent-authored UI actually works.
+description: Use Tapp to see, drive, explore, and verify real application surfaces on iOS simulators, real iPhones, Android emulators/devices, or the web. Use when a user asks an agent to test an app or UI change, find bugs, inspect or screenshot a screen, exercise a journey, create a replayable flow, gather release evidence, run the deterministic Tapp gate, or check a live website, production, or a site they do not own without touching it (read-only audit). Also use when the user mentions Tapp, @aarwitz/tapp, tapp_* tools, .tapp artifacts, or asks whether agent-authored UI actually works.
 ---
 
 # Tapp
@@ -88,20 +88,20 @@ Evidence is the capture the command just returned. `~/.tapp/captures/` is shared
 the machine; `tapp_report` shows only this project's and labels each with its provenance. Never
 cite or reuse another project's capture, and never borrow one as a fixture — make a fresh one.
 
-If `inconclusive: true`, explain the blocker. A login wall or missing test data is not a pass. Ask for
-credentials or launch configuration instead of rerunning blindly. Do not infer content accuracy,
-privacy, brand consistency, or business guarantees from a generic crawl; those require a reviewed
-Flow, Scenario, contract, verifier, or human review.
+If `inconclusive: true`, explain the blocker. A login wall or missing test data is not a pass. Ask for credentials or
+launch configuration instead of rerunning blindly. Any human check you cannot pass (🛡️ `botProtection`, a slider, a hold
+button) refuses robots, not people: say it could not be tested, never broken. Word role checks as what each account sees. Do not infer content accuracy, privacy, brand
+or business guarantees from a generic crawl; those need a reviewed Flow, Scenario, contract, verifier, or human review.
 
-When a screenshot path is printed, open it with the client's image-reading tool before describing
-the screen. For web, use `--watch` when the human wants to follow Tapp's controlled browser. For iOS,
+When a screenshot path is printed, open it with the client's image-reading tool before describing the screen. For web, use `--watch` when the human wants to follow Tapp's controlled browser. For iOS,
 point the human to the report's exploration recording when available.
+
+## A real iPhone
+For someone's own iPhone, call `tapp_doctor` (CLI `doctor`): its iPhone steps are each checked on this machine and the first unchecked one says exactly what to do — tell them that one step in its words, wait, check again; never recite steps from memory or call one done the doctor has not checked. Only the person signs in to Xcode (a free Apple ID works), trusts this computer, turns on Developer Mode and trusts their developer certificate; tapp signs and starts its own runner (`doctor --fix`, or the first run). Several signing teams: ask which is theirs, then `doctor --ios-team TEAMID`. Run with `--device phone` (MCP `device:"phone"`). On a phone tapp declines permission prompts and answers `refused` for controls that could spend money, message someone or change their account — say so and leave that step to them. No video on a phone; screenshots are kept.
 
 ## Drive safely
 
-After the focused fast path, read returned `elements[]` before any remaining action, target accessibility
-ids or visible labels, check `hittable`, tap a field before typing, and wait for navigation or async
-content. Use coordinates only as a last resort. End the session when finished.
+After the focused fast path, prefer batched `steps` or `script` (local web: async Playwright body with `page`, `context`, `log`, and `tapp` helpers including `tapp.locate()`, `tapp.tap()`, `tapp.type()`, `tapp.saveFlow(name, steps)`) over one-tap-per-turn driving. Pass `id` directly to `type` (no separate `tap` needed); pass `actor` to hold concurrent multi-role web sessions (`admin`, `customer`). Read returned `elements[]` (or deltas on same-screen acts) before tapping, check `hittable`, wait for async content, and end the session when finished. On the web, look under the page with `source`, `network`, `request`, and `evaluate`; then prove each suspicion in the page before reporting it.
 
 Do not edit the app merely because testing found a defect unless the user also asked for a fix. State what the evidence proves and what remains untested.
 

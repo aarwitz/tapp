@@ -445,3 +445,252 @@ test("assert_text still reads innerText when an element cannot be scripted", asy
   const out = await executeWebFlowStep({ page, step: { assert_text: { of: "Settings", contains: "Settings" } } });
   assert.equal(out.status, "pass");
 });
+
+// TM-1504: tap/type/login looked for their target exactly once, so a sign-in form a slow
+// single-page app drew a moment after load failed at step 1 ("no field ‘Email’ to type into"),
+// and a cookie panel that slid in late could not be dismissed. These pages are slow on purpose.
+const SLOW_SIGN_IN_PAGE = `<!doctype html><body><div id="app">Loading…</div>
+  <script>
+    setTimeout(() => {
+      app.innerHTML = '<h1>Sign in</h1><form id="f"><label>Email<input type="email" id="em"></label>' +
+        '<label>Password<input type="password" id="pw"></label><button>Sign in</button></form>';
+      f.addEventListener('submit', (e) => { e.preventDefault();
+        app.innerHTML = '<h1>Your account</h1><p id="who">' + em.value + '</p>'; });
+    }, 1500);
+  </script></body>`;
+
+const LATE_COOKIE_PAGE = `<!doctype html><body style="margin:0">
+  <button id="buy" onclick="done.textContent='bought'">Buy now</button><span id="done"></span>
+  <script>
+    setTimeout(() => {
+      const d = document.createElement('div');
+      d.id = 'consent';
+      d.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5)';
+      d.innerHTML = '<div style="background:#fff;margin:40px;padding:20px"><p>We use cookies</p><button id="ok">Accept all</button></div>';
+      document.body.appendChild(d);
+      ok.onclick = () => d.remove();
+    }, 1000);
+  </script></body>`;
+
+const DROPDOWN_PAGE = `<!doctype html><body>
+  <label for="proj">Project</label><select id="proj"><option value="">Choose…</option>
+    <option value="1">Website launch</option><option value="7">Autumn makers market</option></select>
+  <label for="name">Name</label><input id="name">
+</body>`;
+
+test("acting steps wait for a sign-in form a slow page draws late, with no wait_for first", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const fresh = async () => {
+      const page = await (await browser.newContext()).newPage();
+      await page.setContent(SLOW_SIGN_IN_PAGE, { waitUntil: "domcontentloaded" });
+      return { page, step: (s) => executeWebFlowStep({ page, step: s, vars: { TEST_EMAIL: "mara@example.test", TEST_PASSWORD: "Paper123!" } }) };
+    };
+    let { page, step } = await fresh();
+    const typed = await step({ type: { field: "Email", value: "$TEST_EMAIL" } });
+    assert.equal(typed.status, "pass", typed.detail);
+    await page.context().close();
+
+    ({ page, step } = await fresh());
+    const signedIn = await step({ login: {} });
+    assert.equal(signedIn.status, "pass", signedIn.detail);
+    assert.equal((await page.locator("#who").innerText()).trim(), "mara@example.test");
+    await page.context().close();
+
+    // It still fails — with what it could see — when the field never comes.
+    ({ page, step } = await fresh());
+    const never = await step({ type: { field: "Phone", value: "1", timeoutMs: 2500 } });
+    assert.equal(never.status, "fail");
+    assert.match(never.detail, /no field ‘Phone’/);
+    await page.context().close();
+  } finally { await browser.close(); }
+});
+
+test("a cookie panel that slides in late is dismissed by an optional tap, and an absent one costs at most ~2 s", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext()).newPage();
+    await page.setContent(LATE_COOKIE_PAGE, { waitUntil: "domcontentloaded" });
+    const step = (s) => executeWebFlowStep({ page, step: s });
+    const accepted = await step({ tap: { target: "Accept all", optional: true } });
+    assert.equal(accepted.status, "pass", accepted.detail);
+    const bought = await step({ tap: "Buy now" });
+    assert.equal(bought.status, "pass", bought.detail);
+    assert.equal((await page.locator("#done").innerText()).trim(), "bought");
+
+    // No popup this time: the optional step skips, quickly, and says what it did not find.
+    const started = Date.now();
+    const absent = await step({ tap: { target: "Accept all", optional: true } });
+    assert.equal(absent.status, "skip");
+    assert.ok(Date.now() - started < 4000, `an absent optional popup took ${Date.now() - started} ms`);
+  } finally { await browser.close(); }
+});
+
+test("select chooses a dropdown option by its visible text, and type into a dropdown does the same", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext()).newPage();
+    await page.setContent(DROPDOWN_PAGE, { waitUntil: "domcontentloaded" });
+    const step = (s) => executeWebFlowStep({ page, step: s });
+    assert.equal((await step({ select: { field: "Project", value: "Autumn makers market" } })).status, "pass");
+    assert.equal(await page.locator("#proj").inputValue(), "7");
+    assert.equal((await step({ select: { field: "Project", value: "website LAUNCH" } })).status, "pass", "case-insensitive text");
+    assert.equal(await page.locator("#proj").inputValue(), "1");
+    assert.equal((await step({ type: { field: "Project", value: "Autumn makers market" } })).status, "pass");
+    assert.equal(await page.locator("#proj").inputValue(), "7");
+    const missing = await step({ select: { field: "Project", value: "Nope" } });
+    assert.equal(missing.status, "fail");
+    assert.match(missing.detail, /choices: .*Website launch/);
+    const notDropdown = await step({ select: { field: "Name", value: "x" } });
+    assert.match(notDropdown.detail, /not a dropdown/);
+  } finally { await browser.close(); }
+});
+
+// 2026-12-19 benchmark (Marigold): the session's screen read listed a third-party cookie panel's
+// "Accept all", but tap only searched the page's own frames, so no agent could press it; and a
+// header link named "Search" beat the shop's search box, so typing failed with "not an <input>".
+test("acting steps reach a third-party frame and typing prefers a real field over a same-named link", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const listen = (handler) => new Promise((resolve) => { const s = http.createServer(handler).listen(0, "127.0.0.1", () => resolve(s)); });
+  const vendor = await listen((req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end(`<!doctype html><body><button onclick="parent.postMessage('accepted','*')">Accept all</button>
+      <textarea placeholder="Type your question"></textarea></body>`);
+  });
+  const site = await listen((req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end(`<!doctype html><body><a aria-label="Search" href="/search">⌕</a>
+      <input placeholder="Search paper goods"><span id="consent">none</span>
+      <iframe title="Cookie choices" style="width:300px;height:200px" src="http://127.0.0.1:${vendor.address().port}/panel"></iframe>
+      <script>addEventListener('message', (e) => { consent.textContent = e.data; });</script></body>`);
+  });
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext()).newPage();
+    await page.goto(`http://127.0.0.1:${site.address().port}/`);
+    await page.frameLocator("iframe").locator("button").waitFor();
+    const step = (s) => executeWebFlowStep({ page, step: s });
+    const typed = await step({ type: { field: "Search", value: "notebook" } });
+    assert.equal(typed.status, "pass", typed.detail);
+    assert.equal(await page.locator("input").inputValue(), "notebook");
+    const accepted = await step({ tap: "Accept all" });
+    assert.equal(accepted.status, "pass", accepted.detail);
+    await page.waitForFunction(() => document.getElementById("consent").textContent === "accepted");
+
+    const { firstVisibleWebLocator } = await import("../mcp-server/src/web-session.js");
+    const field = await firstVisibleWebLocator(page, "Search", { input: true });
+    assert.equal(await field.evaluate((n) => n.tagName), "INPUT");
+    const link = await firstVisibleWebLocator(page, "Search");
+    assert.equal(await link.evaluate((n) => n.tagName), "A", "a tap still takes the link");
+    const chatBox = await firstVisibleWebLocator(page, "Type your question", { input: true });
+    assert.ok(chatBox, "a field inside a third-party frame is reachable for typing");
+
+    // Checks never read a third-party frame.
+    const { locateWebElement } = await import("../mcp-server/src/web-flow.js");
+    assert.equal(await locateWebElement(page, "Accept all"), null);
+  } finally { await browser.close(); vendor.close(); site.close(); }
+});
+
+// Same benchmark: saving a journey crashed on every machine without PyYAML (stock macOS python3),
+// so no run could keep its journeys. The Flow is written as JSON (valid YAML) and reads back.
+test("saving a Flow without PyYAML writes JSON that replays without PyYAML", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-noyaml-"));
+  fs.writeFileSync(path.join(dir, "yaml.py"), "raise ModuleNotFoundError('No module named yaml')\n");
+  const env = { ...process.env, PYTHONPATH: dir };
+  const lib = path.join(process.cwd(), "scripts", "flow_lib.py");
+  const flow = { name: "buy", platform: "web", url: "http://x.test", steps: [{ tap: "Shop — all" }, { type: { field: "Search", value: "a: b" } }] };
+  const saved = spawnSync("python3", [lib, "to-yaml", JSON.stringify(flow)], { env, encoding: "utf8" });
+  assert.equal(saved.status, 0, saved.stderr);
+  const file = path.join(dir, "buy.yml");
+  fs.writeFileSync(file, saved.stdout);
+  const back = spawnSync("python3", [lib, "to-json", file], { env, encoding: "utf8" });
+  assert.equal(back.status, 0, back.stderr);
+  assert.deepEqual(JSON.parse(back.stdout).steps, flow.steps);
+});
+
+// Real-web probe, 2026-12-20: patterns from real small-business sites where tapp listed a control
+// and then could not press it. Each is reproduced here in miniature.
+const REAL_WEB_PAGE = `<!doctype html><title>Shop</title><body style="margin:0">
+  <div style="display:none"><button onclick="hit('hidden')">Accept all</button></div>
+  <div id="banner" style="position:fixed;bottom:0;left:0;right:0;padding:10px;background:#eee;z-index:5"><button onclick="hit('accept');banner.remove()">Accept all</button></div>
+  <p style="position:relative;margin-top:80px"><a href="#faq" onclick="hit('faq')" style="display:inline-block;width:120px">FAQ's page</a>
+    <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" style="position:absolute;left:0;top:0;width:40px;height:20px"></p>
+  <ul id="nav" style="list-style:none;display:flex;gap:20px;margin:20px 0 0;padding:0;position:relative;z-index:1;background:#fff;height:60px">
+    <li class="top" style="position:relative;width:200px;height:60px"><a href="#menus">Menus</a>
+      <ul class="sub" style="list-style:none;padding:0;position:absolute;top:20px;left:0;z-index:-1"><li><a href="#brunch" onclick="hit('brunch')">Brunch Menu</a></li></ul></li>
+  </ul>
+  <style>.top:hover .sub{z-index:10!important;background:#fff}</style>
+  <nav style="position:fixed;right:0;top:200px"><a href="#side" onclick="hit('side')" style="display:block;width:6px;height:16px;overflow:hidden"><span style="visibility:hidden">Side Page</span></a></nav>
+  <div id="drawer" style="position:fixed;left:-300px;top:0;width:280px"><button aria-label="Open drawer item">Drawer item</button></div>
+  <div role="dialog" id="promo" style="position:fixed;inset:30% 30%;background:#fff;border:1px solid;z-index:9"><div class="close" style="width:24px;height:24px;cursor:pointer" onclick="hit('close');promo.remove()"></div><p>Sale!</p></div>
+  <pre id="log"></pre><script>function hit(x){ log.textContent += x + "\\n"; }</script></body>`;
+
+test("real-web patterns: hidden duplicates, covered edges, hover submenus, hidden-text links, icon closes, off-canvas drawers", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 1000, height: 700 } })).newPage();
+    await page.setContent(REAL_WEB_PAGE);
+    const { webSessionSnapshot, actOnWebPage } = await import("../mcp-server/src/web-session.js");
+    const log = async () => (await page.locator("#log").textContent()).trim().split("\n");
+    let snap = await webSessionSnapshot(page);
+    const listed = (name) => snap.elements.find((e) => (e.id || e.label) === name);
+
+    // An icon-only close button the read names "Close" can be pressed by that name.
+    assert.ok(listed("Close"), "the read names the icon close");
+    assert.equal((await actOnWebPage(page, { action: "tap", id: "Close" })).status, "ok");
+    // The visible "Accept all", not its hidden duplicate.
+    assert.equal((await actOnWebPage(page, { action: "tap", id: "Accept all" })).status, "ok");
+    snap = await webSessionSnapshot(page);
+    // A drawer parked off the left edge is not tappable.
+    assert.equal(listed("Open drawer item")?.hittable, false, "off-canvas control is not hittable");
+    // A link whose text is hidden until hover is pressed through the element the read listed.
+    assert.ok(listed("Side Page"));
+    assert.equal((await actOnWebPage(page, { action: "tap", id: "Side Page" })).status, "ok");
+
+    // In a Flow: a link with an image over its edge, and a submenu item under its menu.
+    const step = (s) => executeWebFlowStep({ page, step: s });
+    const faq = await step({ tap: "FAQ's page" });
+    assert.equal(faq.status, "pass", faq.detail);
+    const brunch = await step({ tap: "Brunch Menu" });
+    assert.equal(brunch.status, "pass", brunch.detail);
+    assert.deepEqual(await log(), ["close", "accept", "side", "faq", "brunch"]);
+  } finally { await browser.close(); }
+});
+
+// Real-web corpus, 2026-12-20: a sticky footer bar over a link, a carousel slide clipped by its
+// track, and input buttons that were listed as fields to type into.
+test("sticky bars, clipped carousel slides and input buttons are read and pressed the way a person would", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext({ viewport: { width: 900, height: 600 } })).newPage();
+    await page.setContent(`<!doctype html><body style="margin:0">
+      <a href="#main" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(1px,1px,1px,1px)">Skip to content</a>
+      <div style="height:1500px"></div><a href="#below" onclick="log.textContent+='below '">Below the fold</a><div style="height:900px"></div>
+      <div style="position:fixed;bottom:0;left:0;right:0;height:120px;background:#333;z-index:9">Follow this site</div>
+      <div style="width:300px;overflow:hidden"><div style="display:flex;width:900px"><a href="#s1" style="width:300px">Slide one</a><a href="#s2" style="width:300px">Slide two</a></div></div>
+      <form><input type="submit" value="Search now"><input name="q" placeholder="Search terms"></form><pre id="log"></pre></body>`);
+    const { webSessionSnapshot } = await import("../mcp-server/src/web-session.js");
+    const snap = await webSessionSnapshot(page);
+    const el = (name) => snap.elements.find((e) => (e.id || e.label) === name);
+    assert.equal(el("Slide one")?.hittable, true);
+    assert.equal(el("Slide two")?.hittable, false, "a slide cut off by its track is not tappable");
+    assert.equal(el("Search now")?.role, "button", "an input button is a button");
+    assert.equal(el("Skip to content")?.hittable, false, "a 1×1 screen-reader link is not tappable");
+    assert.equal(snap.elements.find((e) => e.label === "Search terms")?.role, "input");
+    const res = await executeWebFlowStep({ page, step: { tap: "Below the fold" } });
+    assert.equal(res.status, "pass", res.detail);
+    assert.match(await page.locator("#log").textContent(), /below/);
+  } finally { await browser.close(); }
+});

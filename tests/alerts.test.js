@@ -4,6 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import dns from "node:dns/promises";
+import { mock } from "node:test";
+
 import { alertForChange, alertMessage, deliverAlert, AlertStore, brandAlertMessage } from "../mcp-server/src/alerts.js";
 
 const passing = { passed: true, at: "2026-10-25T10:00:00Z", executed: 7, total: 7 };
@@ -34,8 +37,8 @@ test("the message says what happened in words a person can act on", () => {
 
 test("a webhook is posted once, as JSON both Slack and Discord understand", async () => {
   const sent = [];
-  const fetchImpl = async (url, options) => { sent.push({ url, body: JSON.parse(options.body) }); return new Response("ok", { status: 200 }); };
-  const result = await deliverAlert({ webhook: "https://hooks.slack.com/services/abc", message: alertMessage({ kind: "broke", journey: "J", status: failing }), fetchImpl });
+  const send = async (url, options) => { sent.push({ url, body: JSON.parse(options.body) }); return { status: 200, body: "ok" }; };
+  const result = await deliverAlert({ webhook: "https://hooks.slack.com/services/abc", message: alertMessage({ kind: "broke", journey: "J", status: failing }), send });
   assert.deepEqual(result, { delivered: true, status: 200 });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].body.text, sent[0].body.content, "Slack reads text, Discord reads content");
@@ -43,7 +46,7 @@ test("a webhook is posted once, as JSON both Slack and Discord understand", asyn
 });
 
 test("a webhook that cannot be posted to says why, and never reaches this machine", async () => {
-  const never = async () => { throw new Error("fetch should not have been called"); };
+  const never = async () => { throw new Error("send should not have been called"); };
   for (const [webhook, reason] of [
     ["", /no webhook/],
     ["not a url", /not a URL/],
@@ -53,11 +56,11 @@ test("a webhook that cannot be posted to says why, and never reaches this machin
     ["https://192.168.1.10/hook", /public address/],
     ["https://nas.local/hook", /public address/],
   ]) {
-    const result = await deliverAlert({ webhook, message: { text: "x" }, fetchImpl: never });
+    const result = await deliverAlert({ webhook, message: { text: "x" }, send: never });
     assert.equal(result.delivered, false, `${webhook || "(empty)"} must not be posted to`);
     assert.match(result.reason, reason);
   }
-  const refused = await deliverAlert({ webhook: "https://example.test/hook", message: { text: "x" }, fetchImpl: async () => new Response("no", { status: 404 }) });
+  const refused = await deliverAlert({ webhook: "https://example.test/hook", message: { text: "x" }, send: async () => ({ status: 404, body: "no" }) });
   assert.equal(refused.delivered, false);
   assert.match(refused.reason, /answered 404/);
 });
@@ -83,4 +86,38 @@ test("a brand's surface that stopped answering is told in plain words, with the 
   const back = brandAlertMessage({ kind: "recovered", brand: "Acme Bakery", surface: { kind: "website", label: "Website", handle: "acme.test", note: "Reachable: Acme Bakery" } });
   assert.equal(back.text, "✅ “Acme Bakery”: Website is answering again — Reachable: Acme Bakery.");
   assert.equal(back.surface, "Website", "the website is named without its handle");
+});
+
+// TM-1552: on runtapp.com the webhook is a URL a signed-in stranger chooses and the server posts
+// to. These go through the real publicRequest guard, not a stub, because the guard is the fix.
+test("a webhook never reaches this machine's private network, however the address is written (TM-1552)", async () => {
+  for (const webhook of [
+    "https://172.16.5.5/hook",        // private, missed by the old spelling check
+    "https://100.100.1.1/hook",       // the Tailscale range RSL's other machines sit on
+    "https://2130706433/hook",        // 127.0.0.1 written as one number
+    "https://0x7f.1/hook",            // 127.0.0.1 written in hex
+    "https://[::1]/hook",
+    "https://hooks.example.com:8443/hook", // public name, non-standard port
+  ]) {
+    const result = await deliverAlert({ webhook, message: { text: "x" }, timeoutMs: 2000 });
+    assert.equal(result.delivered, false, `${webhook} must not be posted to`);
+    assert.match(result.reason, /public address/, webhook);
+  }
+});
+
+test("a public-looking name that resolves inward is refused, and the reason does not say where it pointed (TM-1552)", async () => {
+  const lookup = mock.method(dns, "lookup", async () => [{ address: "10.0.0.7", family: 4 }]);
+  try {
+    const result = await deliverAlert({ webhook: "https://hooks.attacker.example/hook", message: { text: "x" }, timeoutMs: 2000 });
+    assert.equal(result.delivered, false);
+    assert.equal(result.reason, "a webhook must be a public address");
+    assert.doesNotMatch(result.reason, /10\.0\.0\.7/);
+    assert.equal(lookup.mock.callCount(), 1);
+  } finally { lookup.mock.restore(); }
+});
+
+test("a redirect is the answer, never followed (TM-1552)", async () => {
+  const result = await deliverAlert({ webhook: "https://hooks.example.com/hook", message: { text: "x" }, send: async () => ({ status: 302, body: "" }) });
+  assert.equal(result.delivered, false);
+  assert.match(result.reason, /answered 302/);
 });

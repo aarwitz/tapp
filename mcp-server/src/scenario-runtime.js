@@ -79,7 +79,10 @@ export async function runWebScenario({ scenario, url, variables = {}, logPath, s
   const sharedVars = resolveVarMap({ ...(scenario.vars || {}), ...variables }, flowVariables(scenario));
   const timeout = Number(scenario.timeoutMs) || DEFAULT_TIMEOUT;
   const pw = playwright || await loadPlaywright();
-  const browser = await pw.chromium.launch({ headless: true });
+  const { webBrowserLaunchOptions, launchWebBrowser } = await import("./web-explorer.js");
+  const browser = await launchWebBrowser(pw.chromium, webBrowserLaunchOptions());
+  const { ActorStore } = await import("./actor-store.js");
+  const actorStore = new ActorStore();
   const sessions = new Map();
   let index = 0;
   let failed = false;
@@ -105,17 +108,41 @@ export async function runWebScenario({ scenario, url, variables = {}, logPath, s
     await requestPhase(setup, "setup");
     if (!failed) {
       for (const [actor, config] of Object.entries(scenario.actors)) {
-        const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+        const actorUrl = config.url || startUrl;
+        const stored = actorStore.read(actorUrl, actor);
+        const context = await browser.newContext({
+          viewport: { width: 1280, height: 900 },
+          ...(stored?.session ? { storageState: stored.session } : {}),
+        });
         const page = await context.newPage();
         page.setDefaultTimeout(timeout);
-        await page.goto(config.url || startUrl, { waitUntil: "domcontentloaded" });
-        const vars = resolveVarMap(config.vars, sharedVars);
+        await page.goto(actorUrl, { waitUntil: "domcontentloaded" });
+        const storedVars = {
+          ...(stored?.credentials?.email ? { TEST_EMAIL: stored.credentials.email } : {}),
+          ...(stored?.credentials?.password ? { TEST_PASSWORD: stored.credentials.password } : {}),
+        };
+        const vars = resolveVarMap(config.vars, { ...sharedVars, ...storedVars });
         sessions.set(actor, { context, page, vars });
       }
 
       for (const step of scenario.steps) {
         const session = sessions.get(step.actor);
-        const outcome = await executeWebFlowStep({ page: session.page, step: actorStepBody(step), vars: session.vars, defaultTimeout: timeout });
+        const beforeKeys = new Set(Object.keys(session.vars));
+        const outcome = await executeWebFlowStep({
+          page: session.page,
+          step: actorStepBody(step),
+          vars: session.vars,
+          defaultTimeout: timeout,
+          stepScreenshotDir: screenshotDir,
+          flowDir: scenario.sourcePath ? path.dirname(scenario.sourcePath) : process.cwd(),
+        });
+        // Propagate dynamically remembered values (remember: { as: ... }) across all actors in the scenario.
+        for (const [k, v] of Object.entries(session.vars)) {
+          if (!beforeKeys.has(k) && !/^TEST_(EMAIL|PASSWORD)$/.test(k)) {
+            sharedVars[k] = v;
+            for (const other of sessions.values()) other.vars[k] = v;
+          }
+        }
         emit(step.actor, outcome);
         if (outcome.status === "fail" && screenshotDir) {
           fs.mkdirSync(screenshotDir, { recursive: true });

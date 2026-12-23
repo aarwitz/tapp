@@ -7,6 +7,7 @@
   <meta name="tapp-api-base" content="">
   <meta name="tapp-login-url" content="">
   <title>Tapp</title>
+  <link rel="icon" href="/assets/tapp-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./assets/tokens.css">
   <link rel="stylesheet" href="./assets/app.css">
 </head>
@@ -20,34 +21,96 @@
     <symbol id="i-branch" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="5" r="1.5"/><path d="M4 5v6M12 6.5c0 3-8 2-8 4.5"/></symbol>
     <symbol id="i-server" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></symbol>
     <symbol id="i-target" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2"/></symbol>
+    <symbol id="i-devices" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 12H3a1.2 1.2 0 0 1-1.2-1.2V4.2A1.2 1.2 0 0 1 3 3h8.5a1.2 1.2 0 0 1 1.2 1.2"/><rect x="10" y="6.6" width="4.4" height="7" rx="1.1"/></symbol>
+    <symbol id="i-admin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4.8h7M13 4.8h1M2 11.2h1M7 11.2h7"/><circle cx="11" cy="4.8" r="1.8"/><circle cx="5" cy="11.2" r="1.8"/></symbol>
     <symbol id="i-app" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="2" width="10" height="12" rx="2"/><path d="M6.5 12h3"/></symbol>
   </svg>
 
   <main class="prompt-screen hidden" id="source-onboarding">
     <header class="onboarding-topbar">
-      <button class="brand" data-brand-home aria-label="Tapp overview">tapp<span class="brand-mark"></span><small>ship with proof</small></button>
-      <span class="mode-pill" id="onboarding-mode-pill">Self-host · this machine</span>
-      <div class="account-slot hidden" id="account-slot"></div>
+      <div class="onboarding-left">
+        <button class="brand" data-brand-home aria-label="Tapp overview">tapp<span class="brand-mark"></span></button>
+        <nav class="onboarding-nav" aria-label="Resources">
+          <a href="https://github.com/aarwitz/tapp/blob/main/README.md" target="_blank" rel="noreferrer">Docs</a>
+          <a href="https://github.com/aarwitz/tapp" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://www.npmjs.com/package/@aarwitz/tapp" target="_blank" rel="noreferrer">npm</a>
+        </nav>
+      </div>
+      <div class="onboarding-right">
+        <span class="mode-pill" id="onboarding-mode-pill">Self-host · this machine</span>
+        <div class="account-slot hidden" id="account-slot"></div>
+      </div>
     </header>
 
+    <h1 class="prompt-title">Point tapp at your app.</h1>
+
     <section class="prompt-hero" aria-hidden="true">
-      <!-- A device being driven: a cursor moves across screens, each screen gets its check. The
-           loop is the product in eight seconds; it respects prefers-reduced-motion. -->
+      <!-- A device being driven: a cursor moves across realistic app screens while tapp checks
+           the result and schedules a weekly check on its own side. Respects prefers-reduced-motion. -->
       <div class="hero-stage">
         <div class="hero-device">
           <span class="hero-notch"></span>
           <div class="hero-screen">
-            <div class="hero-page hero-page-1"><span class="hero-bar"></span><span class="hero-line w60"></span><span class="hero-line w80"></span><span class="hero-tile"></span><span class="hero-btn">Add to cart</span></div>
-            <div class="hero-page hero-page-2"><span class="hero-bar"></span><span class="hero-line w40"></span><span class="hero-row"></span><span class="hero-row"></span><span class="hero-btn">Checkout</span></div>
-            <div class="hero-page hero-page-3"><span class="hero-bar"></span><span class="hero-check">✓</span><span class="hero-line w60 center"></span><span class="hero-line w40 center"></span></div>
+            <div class="hero-page hero-page-1">
+              <div class="hero-app-head"><span class="hero-brand-dot"></span><span class="hero-bar"></span><span class="hero-cart-badge">0</span></div>
+              <div class="hero-product-card">
+                <div class="hero-product-art">
+                  <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M13 18h18v11a9 9 0 0 1-9 9h0a9 9 0 0 1-9-9V18Z"/>
+                    <path d="M31 21h3.5a3.5 3.5 0 0 1 0 7H31"/>
+                    <path d="M11 41h22"/>
+                    <path d="M19 11c0 1.8 1.5 2 1.5 3.8M25 11c0 1.8 1.5 2 1.5 3.8" opacity=".45"/>
+                  </svg>
+                </div>
+                <div class="hero-product-info">
+                  <b>Ceramic Mug</b>
+                  <div class="hero-product-meta"><span class="hero-rating">Stone · 12 oz</span><em>$48</em></div>
+                </div>
+              </div>
+              <div class="hero-copy-lines">
+                <span class="hero-line w85"></span>
+                <span class="hero-line w60"></span>
+              </div>
+              <span class="hero-btn">Add to cart</span>
+            </div>
+            <div class="hero-page hero-page-2">
+              <div class="hero-app-head"><span class="hero-brand-dot"></span><span class="hero-bar"></span><span class="hero-cart-badge active">1</span></div>
+              <div class="hero-cart-row">
+                <span class="hero-mini-thumb">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 8h11v6a5.5 5.5 0 0 1-5.5 5.5h0A5.5 5.5 0 0 1 5 14V8Z"/>
+                    <path d="M16 10h2a2 2 0 0 1 0 4h-2"/>
+                  </svg>
+                </span>
+                <div class="hero-cart-meta"><b>Ceramic Mug</b><small>Qty 1 · $48.00</small></div>
+              </div>
+              <div class="hero-summary-card">
+                <div class="hero-summary-row"><span>Subtotal</span><span>$48.00</span></div>
+                <div class="hero-summary-row"><span>Shipping</span><em>Free</em></div>
+                <div class="hero-summary-row total"><span>Total</span><b>$48.00</b></div>
+              </div>
+              <span class="hero-btn">Checkout</span>
+            </div>
+            <div class="hero-page hero-page-3">
+              <div class="hero-app-head"><span class="hero-brand-dot"></span><span class="hero-bar"></span><span class="hero-cart-badge done">✓</span></div>
+              <span class="hero-check">✓</span>
+              <strong class="hero-done-title">Order confirmed</strong>
+              <span class="hero-done-sub">Receipt sent · #1042</span>
+              <div class="hero-receipt-card">
+                <b>Ceramic Mug</b>
+                <small>Arrives Thu · $48.00 paid</small>
+              </div>
+              <span class="hero-btn subtle">Continue shopping</span>
+            </div>
           </div>
           <span class="hero-cursor">👆</span>
         </div>
         <ul class="hero-log">
-          <li class="hero-log-1">📱 Launching the app</li>
+          <li class="hero-log-1">📱 Opening your app</li>
           <li class="hero-log-2">👆 Tapping “Add to cart”</li>
           <li class="hero-log-3">👆 Tapping “Checkout”</li>
-          <li class="hero-log-4">📸 Screenshotting · <b>✓ Order confirmed</b></li>
+          <li class="hero-log-4">📸 Checking the result · <b>✓ Order went through</b></li>
+          <li class="hero-log-5">🗓️ Scheduling weekly check · <em>Alerts ready</em></li>
         </ul>
       </div>
     </section>
@@ -63,69 +126,82 @@
       <ol class="setup-steps" id="setup-steps"><li class="empty">Checking this machine…</li></ol>
     </section>
     <section class="prompt-block">
+      <p class="prompt-lead">It uses your site or app the way a customer would, and shows you where they got stuck.</p>
       <!-- The hosted page reaching the runtime on this person's machine (ADR-0011 §4): said while
            it happens, because Chrome may be asking for permission and a blank page says nothing. -->
       <p class="prompt-note connecting-note hidden" id="connecting-note"></p>
-      <h1>What should tapp test?</h1>
       <form class="prompt-form" id="prompt-form" autocomplete="off">
-        <label class="prompt-field"><span class="sr-only">Website, repository, folder, or build</span><input id="prompt-input" name="input" placeholder="A website URL, a GitHub repo, a folder on this Mac, a bundle id, an .app or .apk…" spellcheck="false" required></label>
+        <label class="prompt-field"><span class="sr-only">Website, repository, folder, or build</span><input id="prompt-input" name="input" placeholder="Your website, or your project…" spellcheck="false" required></label>
         <button class="primary prompt-go" type="submit" id="prompt-start" aria-label="Start">→</button>
       </form>
-      <small id="business-hint" class="prompt-note hidden">Search this name in Apple’s US App Store, or enter the website directly.</small>
-      <section id="business-results" class="hidden" aria-live="polite" aria-label="Matching apps"></section>
-      <div class="platform-strip" id="platform-strip" hidden></div>
-      <ul class="prompt-suggestions" aria-label="Examples">
-        <li><button type="button" data-kind="url" data-prompt="https://example.com"><span>⌁</span><b>https://example.com</b><small>audit a website read-only — safe on production, nothing is clicked</small></button></li>
-        <li><button type="button" data-kind="path" data-prompt="~/code/my-app"><span>⌘</span><b>~/code/my-app</b><small>open a repo folder on this Mac — detects iOS, Android and web targets, builds locally</small></button></li>
-        <li><button type="button" data-kind="github" data-prompt="owner/repo"><span>🐙</span><b>owner/repo</b><small>clone from GitHub into an isolated workspace, then the same</small></button></li>
-        <li><button type="button" data-kind="build" data-prompt="com.company.app"><span>📱</span><b>com.company.app</b><small>explore a build already on the booted simulator (or give a .app / .apk)</small></button></li>
+      <small id="business-hint" class="prompt-note hidden">Press Enter to search websites and app stores, or type a website address directly.</small>
+      <section id="business-results" class="hidden" aria-live="polite" aria-label="Matching businesses"></section>
+      <ul class="platform-logos" aria-label="Supported platforms">
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg><span>Web</span></li>
+        <li><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.36 12.7c-.02-2.1 1.72-3.12 1.8-3.17-.98-1.44-2.51-1.63-3.05-1.66-1.29-.13-2.54.77-3.2.77-.67 0-1.68-.75-2.77-.73-1.42.02-2.74.83-3.47 2.11-1.49 2.58-.38 6.4 1.06 8.49.71 1.02 1.55 2.17 2.66 2.13 1.07-.04 1.48-.69 2.77-.69 1.29 0 1.66.69 2.78.67 1.15-.02 1.88-1.04 2.58-2.07.82-1.19 1.15-2.34 1.17-2.4-.03-.01-2.3-.88-2.33-3.45zM14.27 6.36c.59-.72.99-1.71.88-2.71-.85.03-1.88.57-2.49 1.28-.54.63-1.02 1.65-.89 2.62.95.07 1.91-.48 2.5-1.19z"/></svg><span>iOS</span></li>
+        <li><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.52 9.21l1.56-2.7a.38.38 0 0 0-.14-.52.38.38 0 0 0-.52.14l-1.59 2.75a9.7 9.7 0 0 0-9.66 0L5.58 6.13a.38.38 0 0 0-.52-.14.38.38 0 0 0-.14.52l1.56 2.7C3.83 10.67 2.08 13.38 2 16.5h20c-.08-3.12-1.83-5.83-4.48-7.29zM7.75 13.8a.95.95 0 1 1 0-1.9.95.95 0 0 1 0 1.9zm8.5 0a.95.95 0 1 1 0-1.9.95.95 0 0 1 0 1.9z"/></svg><span>Android</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>macOS</span></li>
+        <li><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.55L10.35 4.5v7.1H3V5.55zm0 12.9l7.35 1.05v-7.05H3v6zm8.25 1.18L21 21v-8.55h-9.75v7.18zm0-15.26v7.23H21V3l-9.75 1.37z"/></svg><span>Windows</span></li>
       </ul>
-      <!-- The front door (ADR-0011): on a hosted Studio, everything a website is not runs on the
-           person's own machine, and the page says so — with the command — before anyone types
-           one. Hidden on a local Studio, which is that machine. -->
-      <section class="selfhost-card hidden" id="selfhost-card">
-        <p class="selfhost-lead" id="selfhost-lead"><strong>Everything else runs on your own machine — connect it.</strong> Run this once in a terminal: it opens this page connected to your Mac or PC, and everything — your repositories, iOS and Android builds, macOS apps, staging and localhost — runs there. Nothing leaves it.</p>
-        <div class="selfhost-row"><code id="selfhost-command">npx -y @aarwitz/tapp@latest app --connect</code><button class="quiet" type="button" id="selfhost-copy">Copy</button></div>
-        <small id="selfhost-note">Needs Node.js 20 or newer. No account needed. If your browser refuses to reach your machine, the same Studio opens at the address the command prints.</small>
-      </section>
-      <!-- The cloud — tapp running it for you — is coming, not sold (ADR-0011 §3). An address to
-           tell, and a way in for an account that already exists. -->
-      <section class="selfhost-card hidden" id="cloud-card">
-        <p class="selfhost-lead"><strong>Cloud — tapp runs it for you — coming soon.</strong> Leave an address and we will tell you when it opens. <button type="button" class="linklike" data-signin>Have an account? Sign in</button></p>
-        <form class="selfhost-row" id="cloud-interest" autocomplete="email"><input name="email" type="email" placeholder="you@company.com" aria-label="Email" required><button class="quiet" type="submit">Tell me</button></form>
-        <p class="cloud-sent hidden" id="cloud-sent"></p>
-      </section>
-      <!-- Signing in to a public Studio: an email address and a link, nothing else. Hidden on a
-           local Studio, where the one person at the keyboard is the operator already. -->
-      <section class="signin-card hidden" id="signin-card" aria-live="polite">
-        <p class="signin-lead"><strong>Sign in to go inside a site from here.</strong> tapp can stop at a sign-in and ask you for a test account, then remember it — for that it needs to know it is you. The cloud is free for 14 days, no card; your own machine is never gated.</p>
+      <ul class="prompt-suggestions hidden" aria-label="Examples">
+        <li><button type="button" data-kind="url" data-prompt="https://example.com"><span>⌁</span><b>https://example.com</b><small>checks a live site the way a customer would — nothing is changed</small></button></li>
+        <li><button type="button" data-kind="path" data-prompt="~/code/my-app"><span>⌘</span><b>~/code/my-app</b><small>a project on this computer</small></button></li>
+      </ul>
+      <div class="owned-link hidden" id="owned-link"></div>
+    </section>
+
+    <footer class="front-footer">
+      <span>MIT licensed. <a href="https://github.com/aarwitz/tapp" target="_blank" rel="noreferrer">GitHub</a> · <a href="https://github.com/aarwitz/tapp/issues/new/choose" target="_blank" rel="noreferrer">Feedback</a> · <a href="https://github.com/aarwitz/tapp/security/policy" target="_blank" rel="noreferrer">Security</a> · <a href="/privacy.html">Privacy</a> · <a href="/terms.html">Terms</a></span>
+      <span><a href="mailto:hello@runtapp.com">hello@runtapp.com</a> · <a href="https://www.npmjs.com/package/@aarwitz/tapp" target="_blank" rel="noreferrer">npm</a> · <a href="https://marketplace.visualstudio.com/items?itemName=lidi-solutions.tapp" target="_blank" rel="noreferrer">VS Code</a> · <a href="https://github.com/aarwitz/tapp/releases/latest" target="_blank" rel="noreferrer">Latest release</a></span>
+    </footer>
+    <!-- Standard email + password sign-in and account creation modal. Never shown on a local Studio. -->
+    <div class="signin-overlay hidden" id="signin-card" aria-live="polite">
+      <section class="signin-card" role="dialog" aria-modal="true" aria-labelledby="signin-title">
+        <button type="button" class="signin-close" data-signin-close aria-label="Close"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+        <div class="signin-tabs" role="tablist" aria-label="Account mode">
+          <button type="button" role="tab" class="signin-tab active" data-auth-mode="signin" aria-selected="true">Sign in</button>
+          <button type="button" role="tab" class="signin-tab" data-auth-mode="register" aria-selected="false">Create account</button>
+        </div>
+        <h2 id="signin-title">Sign in to tapp</h2>
+        <p class="signin-sub" id="signin-subtitle">Welcome back. Pick up your customer tests and saved checks.</p>
         <div id="signin-providers"></div>
-        <form id="signin-form" autocomplete="email">
-          <div class="signin-row"><input id="signin-email" name="email" type="email" placeholder="you@company.com" required><button class="primary" type="submit" id="signin-send">Email me a link</button></div>
-          <small>No password. The link works once and expires in 15 minutes.</small>
+        <form id="signin-form" autocomplete="on">
+          <label class="signin-field">
+            <span>Email</span>
+            <input id="signin-email" name="email" type="email" autocomplete="email" placeholder="you@company.com" required>
+          </label>
+          <label class="signin-field">
+            <span>Password</span>
+            <input id="signin-password" name="password" type="password" autocomplete="current-password" minlength="6" maxlength="128" placeholder="At least 6 characters" required>
+          </label>
+          <div class="signin-hp" aria-hidden="true">
+            <label>Website <input id="signin-hp" name="companyUrl" type="text" tabindex="-1" autocomplete="off"></label>
+          </div>
+          <div class="signin-turnstile hidden" id="signin-turnstile"></div>
+          <p class="signin-error hidden" id="signin-error" role="alert"></p>
+          <button class="primary" type="submit" id="signin-send">Sign in</button>
         </form>
+        <p class="signin-switch" id="signin-switch">New to tapp? <button type="button" class="linklike" data-auth-mode="register">Create a free account</button></p>
         <p class="signin-sent hidden" id="signin-sent"></p>
       </section>
-      <div class="owned-link hidden" id="owned-link"></div>
-      <p class="prompt-note" id="privacy-note-detail">Everything runs on this machine. Exploration, replay and merge decisions are deterministic and need no API key.</p>
-      <span class="sr-only" id="privacy-note-title">Your code stays on this machine.</span>
-    </section>
+    </div>
   </main>
 
   <div class="product-shell hidden" id="product-shell">
     <aside class="sidebar">
       <button class="brand" data-brand-home aria-label="Tapp overview">tapp<span class="brand-mark"></span></button>
+      <button class="rail-toggle" id="rail-toggle" type="button" aria-expanded="false" aria-label="Open sidebar"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2"/><path d="M6.2 2.8v10.4"/></svg></button>
       <div class="project-menu">
         <span class="project-avatar" id="project-avatar">T</span>
         <select id="repository-switcher" class="repository-switcher hidden" aria-label="Current project"></select>
       </div>
       <nav class="primary-nav" aria-label="Product navigation">
-        <button data-view="overview" class="active"><span><svg><use href="#i-grid"/></svg></span>Overview</button>
-        <button data-view="runs"><span><svg><use href="#i-play"/></svg></span>Runs <i id="run-count" class="zero">0</i></button>
-        <button data-view="findings"><span><svg><use href="#i-alert"/></svg></span>Findings <i id="findings-count" class="zero">0</i></button>
-        <button data-view="coverage"><span><svg><use href="#i-map"/></svg></span>Coverage</button>
-        <button data-view="platforms"><span><svg><use href="#i-grid"/></svg></span>Platforms</button>
-        <button data-view="admin" id="admin-nav" class="hidden"><span><svg><use href="#i-grid"/></svg></span>Admin</button>
+        <button data-view="overview" class="active"><span><svg><use href="#i-grid"/></svg></span><b class="nav-label">Overview</b></button>
+        <button data-view="runs"><span><svg><use href="#i-play"/></svg></span><b class="nav-label">Runs</b> <i id="run-count" class="zero">0</i></button>
+        <button data-view="findings"><span><svg><use href="#i-alert"/></svg></span><b class="nav-label">Findings</b> <i id="findings-count" class="zero">0</i></button>
+        <button data-view="coverage"><span><svg><use href="#i-map"/></svg></span><b class="nav-label">Coverage</b></button>
+        <button data-view="platforms"><span><svg><use href="#i-devices"/></svg></span><b class="nav-label">Platforms</b></button>
+        <button data-view="admin" id="admin-nav" class="hidden"><span><svg><use href="#i-admin"/></svg></span><b class="nav-label">Admin</b></button>
       </nav>
       <div class="sidebar-project">
         <p class="eyebrow">Project</p>
@@ -138,7 +214,7 @@
         <div class="account-slot hidden" id="account-slot-side"></div>
       </div>
       <div class="sidebar-footer">
-        <button class="quiet" id="change-source">＋ Test something else</button>
+        <button class="quiet" id="change-source">＋ <span class="nav-label">Test something else</span></button>
         <button class="quiet hidden" id="refresh-project">Refresh</button>
       </div>
     </aside>
@@ -156,33 +232,30 @@
         <div class="run-progress hidden" id="run-progress"><span class="progress-track"><span id="run-progress-bar"></span></span><span id="run-progress-text">Starting…</span></div>
 
         <section class="stage" id="stage">
+          <div class="recon-stage hidden" id="recon-stage"></div>
+          <div class="customer-picker-stage hidden" id="customer-picker-stage" aria-live="polite"></div>
           <div class="device-stage">
             <div class="device-frame" id="device-frame">
               <span class="notch"></span>
               <div class="device-screen">
                 <img id="live-frame-image" alt="Current application screen">
+                <video id="live-replay-video" class="hidden" controls playsinline preload="metadata"></video>
+                <div class="live-cursor" id="live-cursor" aria-hidden="true">
+                  <span class="live-cursor-ripple" id="live-cursor-ripple"></span>
+                  <div class="live-cursor-actor" id="live-cursor-actor">
+                    <svg class="live-cursor-arrow" viewBox="0 0 24 24" width="22" height="22">
+                      <path d="M4.2 2.6L19.6 11.4L12.1 13.2L8.9 20.4L4.2 2.6Z" fill="#0f172a" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
+                    </svg>
+                    <span class="live-cursor-badge" id="live-cursor-badge"><img id="live-cursor-avatar" alt=""></span>
+                  </div>
+                </div>
                 <div id="live-frame-loading" class="hidden">Capturing live application…</div>
-                <div class="device-placeholder" id="device-placeholder"><div><strong id="device-placeholder-title">No live feed yet</strong><span id="device-placeholder-detail">Run a release check or open a live session to see the real application here.</span></div></div>
+                <div class="device-placeholder" id="device-placeholder"><div><strong id="device-placeholder-title">Nothing to show yet</strong><span id="device-placeholder-detail">When tapp looks at your app, you see what it sees here.</span></div></div>
               </div>
             </div>
-            <div class="device-meta"><span id="device-feed-label">Live feed</span><span id="device-meta-device">—</span><span id="live-screen-title">—</span></div>
+            <div class="visit-action-bar hidden" id="visit-action-bar" aria-live="polite"></div>
+            <div class="device-meta hidden"><span id="device-feed-label"></span><span id="device-meta-device"></span><span id="live-screen-title"></span></div>
           </div>
-
-          <aside class="chat-float" id="chat-float" aria-label="tapp chat">
-            <button class="chat-head" id="chat-toggle" aria-expanded="true" aria-controls="chat-transcript">
-              <span class="chat-avatar">💬</span>
-              <span class="chat-title">tapp<small id="chat-status">ready</small></span>
-              <span class="chat-caret" aria-hidden="true">▾</span>
-            </button>
-            <div class="chat-transcript" id="chat-transcript"></div>
-            <!-- The person's own agent, driving tapp from here (ADR-0012). Local only, and only when
-                 an engine on this machine is signed in. -->
-            <form class="chat-prompt hidden" id="chat-prompt" autocomplete="off">
-              <input id="chat-prompt-input" name="prompt" placeholder="Ask tapp to test something…" aria-label="Ask tapp" maxlength="4000" required>
-              <button class="primary" type="submit" id="chat-prompt-send">Send</button>
-              <button class="quiet hidden" type="button" id="chat-prompt-stop">Stop</button>
-            </form>
-          </aside>
         </section>
 
         <!-- A brand's surfaces (ADR-0013): the website, its listings, channels and handles, each
@@ -239,62 +312,116 @@
         <div id="admin-body"><div class="empty">Loading…</div></div>
       </section>
       <section class="workspace-view" data-view-panel="runs">
-        <div class="view-heading simple"><div><p class="eyebrow">Runs</p><h1>Every run, with its evidence</h1><p>Release checks, explorations and read-only website audits. Each opens the report page the engine wrote.</p></div><button class="primary" id="run-gate" data-repo-only>Run release gate</button></div>
-        <section class="panel section audit-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">Website</p><h2>Audit a website — read-only</h2><p>Up to twenty pages, nothing clicked. Safe on production or a site you do not own; no release verdict without source. Says what is broken, what a person would notice, and what an assistant acting for a customer meets — three lists, never one number.</p></div></div>
-          <form class="audit-form" id="runs-audit-form">
-            <label class="field"><span>Website URL</span><input id="audit-url" name="url" type="url" inputmode="url" placeholder="https://example.com" required autocomplete="off"></label>
-            <button class="primary" type="submit" id="audit-start">Audit read-only</button>
+        <div class="view-heading simple"><div><p class="eyebrow">Runs</p><h1>Every run, with its evidence</h1><p>Customer tests and site scans. Select any run to watch its video, read the breakdown, or open the full visual report.</p></div><button class="primary" id="run-gate" data-repo-only>Run release gate</button></div>
+
+        <section class="panel section scheduler-card hidden" id="alerts-panel">
+          <div class="scheduler-head">
+            <div>
+              <p class="eyebrow">Automated monitoring</p>
+              <h2>Tell me, don't make me look</h2>
+              <p>Schedule any website or saved check to re-run automatically for free. tapp alerts you only when something breaks — and again when it's fixed.</p>
+            </div>
+          </div>
+          <form class="scheduler-form" id="schedule-form" autocomplete="off">
+            <input id="schedule-target" name="target" type="text" list="schedule-suggestions" placeholder="Website URL or pick a saved check…" required>
+            <datalist id="schedule-suggestions"></datalist>
+            <select id="schedule-frequency" name="frequency" aria-label="Frequency">
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+            </select>
+            <button class="primary" type="submit" id="schedule-add">＋ Schedule</button>
           </form>
-        </section>
-        <!-- Brands kept to come back to (ADR-0013): each with its last map and what changed. -->
-        <section class="panel section hidden" id="brands-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">Brands</p><h2>What you keep an eye on <i id="brand-count" class="zero">0</i></h2><p id="brands-note">A brand you mapped is kept with its surfaces and how each looked. Check it again any time; what changed is the news.</p></div></div>
-          <div id="brands-list"><div class="empty">No brands yet. Map one from a name or a website.</div></div>
-        </section>
-        <section class="panel section hidden" id="actors-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">Test accounts</p><h2>What tapp can sign in as <i id="actor-count" class="zero">0</i></h2><p>Kept encrypted. Shown here is only the name and whether a password or a signed-in session is held — never the values. Forget one and tapp will ask again next time.</p></div></div>
-          <div id="actors-list"><div class="empty">None yet. Explore a site with a sign-in and tapp will ask.</div></div>
-        </section>
-        <section class="panel section hidden" id="alerts-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">When something breaks</p><h2>Tell me, don't make me look</h2><p>Paste a Slack or Discord webhook (anything that accepts a POST works). tapp posts when a journey <b>stops working</b>, and again when it <b>works again</b> — never on every check.</p></div></div>
-          <div id="alerts-body"></div>
-        </section>
-        <section class="panel section hidden" id="agent-panel">
-          <div class="section-heading compact">
-            <div><p class="eyebrow">Your coding agent</p><h2>Let your agent check these journeys <i id="token-count" class="zero">0</i></h2><p>A token lets your coding agent ask “is everything still passing?” and replay a journey — as you, without a browser. It is shown once and can be revoked at any time.</p></div>
-            <button class="quiet" id="create-token" type="button">＋ New token</button>
+          <div id="schedules-list" class="schedules-list"></div>
+          <div class="saved-checks-section hidden" id="saved-checks-section">
+            <div class="saved-checks-head">
+              <span class="scheduler-alerts-label">Saved checks</span>
+              <small>Re-run anytime for free — no AI needed</small>
+            </div>
+            <div id="saved-checks-list" class="saved-checks-list"></div>
           </div>
-          <div id="token-list"><div class="empty">No tokens yet.</div></div>
-        </section>
-        <!-- Results flow up, the browser never reaches down (ADR-0011 §4): a self-hosted Studio
-             reports journeys run here to an account on app.runtapp.com. Local only. -->
-        <section class="panel section hidden" id="link-panel">
-          <div class="section-heading compact">
-            <div><p class="eyebrow">Your tapp account</p><h2>Report what runs here to your account</h2><p id="link-note">Journeys you run on this machine — including against staging and localhost — show up on your account with how their last run went. Nothing else leaves this machine: not the journey, not a credential, not a screenshot.</p></div>
+          <div class="scheduler-alerts">
+            <span class="scheduler-alerts-label">Alert channel</span>
+            <div id="alerts-body"></div>
           </div>
-          <div id="link-body"></div>
         </section>
-        <!-- Which agent drives tapp from the chat, on whose plan (ADR-0012). Local only. -->
-        <section class="panel section hidden" id="engines-panel">
-          <div class="section-heading compact">
-            <div><p class="eyebrow">Your agent</p><h2>Who drives tapp from the chat</h2><p>tapp signs you in to nothing and holds no token: it finds the coding agent you already signed in to on this machine and drives it on your own plan. In the chat it gets tapp's tools and reading the project — never a shell, never an edit.</p></div>
-          </div>
-          <div id="engines-list"><div class="empty">Checking this machine…</div></div>
-        </section>
-        <section class="panel section" id="journeys-panel">
-          <div class="section-heading compact"><div><p class="eyebrow">Journeys</p><h2>What this app has proven <i id="journey-count" class="zero">0</i></h2><p id="journeys-note">Each replays exactly as written — no model, no key. Keep one from any run that got somewhere; run it any time to prove it still works.</p></div></div>
-          <div id="journeys-list"><div class="empty">No journeys yet.</div></div>
-        </section>
+
         <div class="split-view">
           <section class="panel list-panel" id="runs-list"><div class="empty">No runs yet.</div></section>
           <section class="panel detail-panel" id="run-detail"><div class="empty">Select a run to inspect its evidence.</div></section>
         </div>
       </section>
     </main>
+
+    <!-- Unified floating bottom-right expandable chat & live operation status card: scrolls with the page. -->
+    <aside class="chat-float" id="chat-float" aria-label="tapp chat">
+      <!-- While tapp reads a site this card unfolds into the page's right-hand column: the edge
+           drags, the list says what tapp made of each page, and folding it gives the card back. -->
+      <div class="read-resize" id="read-resize" role="separator" aria-orientation="vertical" aria-label="Resize what tapp is saying" tabindex="0"></div>
+      <div class="chat-head-row">
+        <button class="chat-head" id="chat-toggle" type="button" aria-expanded="true" aria-controls="chat-transcript">
+          <div class="operation-drawer hidden" id="operation-drawer" role="status" aria-live="polite">
+            <div class="spinner"></div>
+            <div class="operation-copy">
+              <strong id="operation-title">Working…</strong>
+              <p id="operation-progress">Starting operation</p>
+              <div class="progress-track"><span id="operation-progress-bar"></span></div>
+            </div>
+          </div>
+          <span class="chat-idle-head">
+            <span class="chat-avatar" aria-hidden="true">💬</span>
+            <span class="chat-title">tapp<small id="chat-status">ready</small></span>
+          </span>
+          <span class="chat-caret" aria-hidden="true">▾</span>
+        </button>
+        <button class="read-fold" id="read-fold" type="button" aria-label="Collapse to the corner" title="Collapse to the corner"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 3.5 8 8l-4.5 4.5M12.5 3v10"/></svg></button>
+        <button class="chat-size" id="chat-expand" type="button" aria-pressed="false" aria-label="Expand chat" title="Expand chat">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="grow" d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/><path class="shrink" d="M13 7H9V3M3 9h4v4M9 7l4.5-4.5M7 9l-4.5 4.5"/></svg>
+        </button>
+      </div>
+      <ol class="read-list" id="read-list" aria-label="Pages tapp is reading"></ol>
+      <details class="read-steps" id="read-steps">
+        <summary><b>Steps</b><span id="read-steps-latest"></span><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4.5 9.5 8 6 11.5"/></svg></summary>
+        <ol id="read-steps-log"></ol>
+      </details>
+      <div class="chat-transcript" id="chat-transcript"></div>
+      <form class="chat-prompt hidden" id="chat-prompt" autocomplete="off">
+        <textarea id="chat-prompt-input" name="prompt" rows="1" placeholder="Message tapp…" aria-label="Ask tapp" maxlength="4000" required></textarea>
+        <button class="primary" type="submit" id="chat-prompt-send">Send</button>
+        <button class="quiet hidden" type="button" id="chat-prompt-stop">Stop</button>
+      </form>
+    </aside>
   </div>
 
-  <div class="operation-drawer hidden" id="operation-drawer" role="status" aria-live="polite"><div class="spinner"></div><div class="operation-copy"><strong id="operation-title">Working…</strong><p id="operation-progress">Starting operation</p><div class="progress-track"><span id="operation-progress-bar"></span></div></div></div>
+  <div class="signin-overlay hidden" id="premium-modal" aria-live="polite">
+    <section class="signin-card premium-card" role="dialog" aria-modal="true" aria-labelledby="premium-title">
+      <button type="button" class="signin-close" data-premium-close aria-label="Close"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+      <span class="premium-badge">PREMIUM</span>
+      <h2 id="premium-title">Run all customers at once &amp; describe your own</h2>
+      <p class="signin-sub" id="premium-subtitle">Run up to 10 customers at the same time or describe any custom visitor in plain English.</p>
+      <ul class="premium-perks">
+        <li><span>⚡</span><div><strong>Run all customers in parallel</strong><small>Watch up to 10 realistic customers try your site at once and merge every finding into one report.</small></div></li>
+        <li><span>✨</span><div><strong>Describe your own customers</strong><small>Test any specific audience, device, or goal in plain English.</small></div></li>
+        <li><span>🔁</span><div><strong>150 AI customer tests / month</strong><small>Plus unlimited free saved check re-runs, daily schedules, and Slack or Discord alerts.</small></div></li>
+      </ul>
+      <div class="premium-price-strip">
+        <div class="premium-tier-pill"><span>Pro</span><b>$29<small>/mo</small></b></div>
+        <div class="premium-tier-pill featured"><span>Premium</span><b>$99<small>/mo</small></b></div>
+      </div>
+      <div class="premium-actions">
+        <button class="primary" type="button" id="premium-upgrade-btn">Upgrade to Premium — $99/mo</button>
+        <p class="premium-note hidden" id="premium-confirmed"></p>
+      </div>
+      <div class="premium-owner-wrap hidden" id="premium-owner-wrap">
+        <form class="premium-owner-custom hidden" id="premium-owner-custom-form">
+          <input type="text" name="who" placeholder="Who is visiting? (e.g., Busy parent on an iPhone)" autocomplete="off">
+          <input type="text" name="goal" placeholder="What are they trying to do? (e.g., Compare pricing and book)" autocomplete="off">
+          <button class="secondary" type="submit">Start custom customer test</button>
+        </form>
+        <button type="button" class="linklike premium-owner-bypass" id="premium-owner-bypass">Owner preview: run anyway →</button>
+      </div>
+    </section>
+  </div>
+
   <div class="toast hidden" id="toast"></div>
   <script type="module" src="./assets/app.js"></script>
 </body>

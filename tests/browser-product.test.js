@@ -4,8 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { normalizeInteractiveElements, startBrowserProduct, dueJourneys, journeySignInPlan, withAuditPageUrls, serveFile } from "../mcp-server/src/browser-product.js";
+import { normalizeInteractiveElements, startBrowserProduct, dueJourneys, claimCheck, journeySignInPlan, withAuditPageUrls, serveFile } from "../mcp-server/src/browser-product.js";
 import { discoverApps } from "../mcp-server/src/app-store-discovery.js";
+import { useAlertSender } from "../mcp-server/src/alerts.js";
 
 test("published video can be played, measured and seeked", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-film-"));
@@ -91,7 +92,7 @@ test("browser product is a loopback, authenticated, CSRF-protected adapter over 
     assert.doesNotMatch(cookie, /token=/i, "the bootstrap query name is not reused as a readable cookie name");
     const page = await fetch(product.origin, { headers: { cookie } });
     assert.equal(page.status, 200);
-    assert.match(await page.text(), /What should tapp test\?/);
+    assert.match(await page.text(), /Point tapp at your app\./);
 
     const sessionResponse = await fetch(`${product.origin}/api/session`, { headers: { cookie } });
     const session = await sessionResponse.json();
@@ -798,6 +799,13 @@ test("a kept journey is due for its daily check when its last result is older th
     { slug: "reported", platform: "web", status: null, source: "reported" },
   ];
   assert.deepEqual(dueJourneys(journeys, { intervalMs: day, now }).map((j) => j.slug), ["never", "stale"], "never-run and day-old journeys are due; a fresh one, a non-web one and one that runs on somebody's own machine are not");
+  // A check that fails, or a store that keeps reporting the same item as due, must not turn the
+  // daily look into an hourly one: the scheduler remembers its own attempts.
+  const ledger = new Map();
+  assert.equal(claimCheck(ledger, "acct:a|brand|claude.ai", { intervalMs: day, now }), true, "first look runs");
+  assert.equal(claimCheck(ledger, "acct:a|brand|claude.ai", { intervalMs: day, now: now + 3600_000 }), false, "an hour later the same site is not looked at again, whatever the store says");
+  assert.equal(claimCheck(ledger, "acct:b|brand|claude.ai", { intervalMs: day, now: now + 3600_000 }), true, "another account's look is its own");
+  assert.equal(claimCheck(ledger, "acct:a|brand|claude.ai", { intervalMs: day, now: now + day }), true, "a day later it is due again");
 });
 
 test("a journey that types its own credentials is never handed a saved session", () => {
@@ -1576,14 +1584,13 @@ test("an account is told where to be told, and tapp proves it can post before pr
   const origin = "https://app.runtapp.com";
   const accessVerifier = { verify: async () => ({ email: "owner@example.test" }) };
   const posted = [];
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url, options = {}) => {
+  // Alerts go through the public-only sender (TM-1552), not fetch; stand in for it here.
+  const restoreSender = useAlertSender(async (url, options = {}) => {
     const target = String(url);
-    // Only the webhook is stubbed; the test's own calls to the Studio go through.
-    if (target.startsWith("https://hooks.example.test/")) { posted.push(JSON.parse(options.body)); return new Response("ok", { status: 200 }); }
-    if (target.startsWith("https://broken.example.test/")) return new Response("nope", { status: 500 });
-    return realFetch(url, options);
-  };
+    if (target.startsWith("https://hooks.example.test/")) { posted.push(JSON.parse(options.body)); return { status: 200, body: "ok" }; }
+    if (target.startsWith("https://broken.example.test/")) return { status: 500, body: "nope" };
+    throw new Error(`unexpected webhook ${target}`);
+  });
   const product = await startBrowserProduct({ port: 0, publicOrigin: origin, publicAccess: true, workspaceRoot: fs.mkdtempSync(path.join(os.tmpdir(), "tapp-alertapi-ws-")), accessVerifier });
   try {
     const signedIn = await fetch(`${product.origin}/auth/cloudflare`, { redirect: "manual", headers: { "cf-access-jwt-assertion": "x" } });
@@ -1613,7 +1620,7 @@ test("an account is told where to be told, and tapp proves it can post before pr
     // And it can be turned off.
     assert.equal((await (await call("/api/alerts", { method: "POST", body: JSON.stringify({ webhook: "" }) })).json()).configured, false);
   } finally {
-    globalThis.fetch = realFetch;
+    restoreSender();
     await product.close();
     if (previous === undefined) delete process.env.TAPP_HOME; else process.env.TAPP_HOME = previous;
   }
@@ -1676,4 +1683,145 @@ test("a hosted Studio tells a visitor what tapp drives, and where the rest runs"
     assert.equal(answer.platform, "ios");
     assert.match(answer.command, /npx -y @aarwitz\/tapp@latest app/);
   } finally { await product.close(); }
+});
+
+test("hosted Studio supports standard email + password account creation and sign-in", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-pw-auth-home-"));
+  const priorHome = process.env.TAPP_HOME;
+  process.env.TAPP_HOME = home;
+  const origin = "https://app.runtapp.com";
+  const product = await startBrowserProduct({
+    port: 0,
+    publicOrigin: origin,
+    publicAccess: true,
+    workspaceRoot: fs.mkdtempSync(path.join(os.tmpdir(), "tapp-pw-auth-ws-")),
+  });
+  const jar = new Map();
+  const call = async (pathname, init = {}) => {
+    const response = await fetch(`${product.origin}${pathname}`, {
+      ...init,
+      redirect: "manual",
+      headers: { ...(init.headers || {}), cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; ") },
+    });
+    for (const set of response.headers.getSetCookie?.() || [response.headers.get("set-cookie")].filter(Boolean)) {
+      const [pair, ...attrs] = set.split(";");
+      const [name, value] = pair.split("=");
+      if (attrs.some((a) => /max-age=0/i.test(a))) jar.delete(name.trim()); else jar.set(name.trim(), value);
+    }
+    return response;
+  };
+  let csrf = "";
+  const mutate = (pathname, body) => call(pathname, {
+    method: "POST",
+    headers: { origin, "x-tapp-csrf": csrf, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  try {
+    csrf = (await (await call("/api/session")).json()).csrfToken;
+
+    // Register a brand-new account with email + password.
+    const reg = await mutate("/api/auth/register", { email: "Founder@Acme.test", password: "test-password-123" });
+    assert.equal(reg.status, 200);
+    assert.deepEqual(await reg.json(), { ok: true, email: "founder@acme.test", admin: false });
+    assert.ok(jar.has("tapp_account"), "registration sets the account session cookie");
+
+    const session = await (await call("/api/session")).json();
+    assert.equal(session.access, "account");
+    assert.equal(session.email, "founder@acme.test");
+    csrf = session.csrfToken;
+
+    // Sign out clears the cookie.
+    assert.equal((await mutate("/api/auth/signout", {})).status, 200);
+    assert.equal(jar.has("tapp_account"), false);
+    csrf = (await (await call("/api/session")).json()).csrfToken;
+
+    // Duplicate registration is rejected with 409.
+    assert.equal((await mutate("/api/auth/register", { email: "founder@acme.test", password: "another-password" })).status, 409);
+
+    // Wrong password returns 401; correct password signs back in.
+    assert.equal((await mutate("/api/auth/password", { email: "founder@acme.test", password: "wrong-password" })).status, 401);
+    const login = await mutate("/api/auth/password", { email: "founder@acme.test", password: "test-password-123" });
+    assert.equal(login.status, 200);
+    assert.equal((await login.json()).email, "founder@acme.test");
+    assert.equal((await (await call("/api/session")).json()).access, "account");
+  } finally {
+    await product.close();
+    if (priorHome === undefined) delete process.env.TAPP_HOME;
+    else process.env.TAPP_HOME = priorHome;
+  }
+});
+
+test("hosted Studio serves robots.txt & favicon cleanly and gates registration against bots", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-abuse-home-"));
+  const priorHome = process.env.TAPP_HOME;
+  const priorSiteKey = process.env.TAPP_TURNSTILE_SITE_KEY;
+  process.env.TAPP_HOME = home;
+  process.env.TAPP_TURNSTILE_SITE_KEY = "test-site-key";
+  const origin = "https://runtapp.com";
+  const product = await startBrowserProduct({
+    port: 0,
+    publicOrigin: origin,
+    publicAccess: true,
+    workspaceRoot: fs.mkdtempSync(path.join(os.tmpdir(), "tapp-abuse-ws-")),
+    turnstileVerifier: async (token) => token === "valid-token",
+  });
+  const jar = new Map();
+  const call = async (pathname, init = {}) => {
+    const response = await fetch(`${product.origin}${pathname}`, {
+      ...init,
+      redirect: "manual",
+      headers: { ...(init.headers || {}), cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; ") },
+    });
+    for (const set of response.headers.getSetCookie?.() || [response.headers.get("set-cookie")].filter(Boolean)) {
+      const [pair, ...attrs] = set.split(";");
+      const [name, value] = pair.split("=");
+      if (attrs.some((a) => /max-age=0/i.test(a))) jar.delete(name.trim()); else jar.set(name.trim(), value);
+    }
+    return response;
+  };
+  try {
+    const robots = await fetch(`${product.origin}/robots.txt`);
+    assert.equal(robots.status, 200);
+    assert.match(await robots.text(), /Disallow: \/api\//);
+    assert.equal((await fetch(`${product.origin}/favicon.ico`)).status, 200);
+    assert.equal((await fetch(`${product.origin}/assets/tapp-mark.svg`)).status, 200);
+
+    const sess = await (await call("/api/session")).json();
+    assert.equal(sess.turnstileSiteKey, "test-site-key");
+    const csrf = sess.csrfToken;
+    const reg = (body) => call("/api/auth/register", {
+      method: "POST",
+      headers: { origin, "x-tapp-csrf": csrf, "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+      body: JSON.stringify(body),
+    });
+
+    // Honeypot trips cleanly.
+    assert.equal((await reg({ email: "a@acme.test", password: "password123", companyUrl: "https://spam.example", turnstileToken: "valid-token" })).status, 400);
+    // Disposable email domain is refused.
+    assert.equal((await reg({ email: "bot@mailinator.com", password: "password123", turnstileToken: "valid-token" })).status, 400);
+    // Missing/bad Turnstile token is refused when configured.
+    assert.equal((await reg({ email: "a@acme.test", password: "password123", turnstileToken: "bad-token" })).status, 400);
+    // Up to 3 valid registrations succeed; 4th from same IP is rate-limited with 429.
+    assert.equal((await reg({ email: "u1@acme.test", password: "password123", turnstileToken: "valid-token" })).status, 200);
+    jar.delete("tapp_account");
+    assert.equal((await reg({ email: "u2@acme.test", password: "password123", turnstileToken: "valid-token" })).status, 200);
+    jar.delete("tapp_account");
+    assert.equal((await reg({ email: "u3@acme.test", password: "password123", turnstileToken: "valid-token" })).status, 200);
+    jar.delete("tapp_account");
+    assert.equal((await reg({ email: "u4@acme.test", password: "password123", turnstileToken: "valid-token" })).status, 429);
+  } finally {
+    await product.close();
+    if (priorHome === undefined) delete process.env.TAPP_HOME;
+    else process.env.TAPP_HOME = priorHome;
+    if (priorSiteKey === undefined) delete process.env.TAPP_TURNSTILE_SITE_KEY;
+    else process.env.TAPP_TURNSTILE_SITE_KEY = priorSiteKey;
+  }
+});
+
+// 2026-12-20: every WordPress.com site (192.0.78.x) failed hosted runs because all of 192.0/16
+// was treated as reserved. Only 192.0.0.0/24 and 192.0.2.0/24 are.
+test("the hosted egress guard allows ordinary 192.0.x.x hosts and still refuses reserved ones", async () => {
+  const { publicIPv4 } = await import("../mcp-server/src/public-network.js");
+  for (const ip of ["192.0.78.183", "192.0.78.218", "8.8.8.8", "104.16.1.1"]) assert.equal(publicIPv4(ip), true, ip);
+  for (const ip of ["192.0.0.9", "192.0.2.5", "192.168.1.1", "10.1.2.3", "127.0.0.1", "100.70.1.1", "169.254.1.1", "172.16.0.1"]) assert.equal(publicIPv4(ip), false, ip);
 });

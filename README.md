@@ -224,6 +224,13 @@ npx -y @aarwitz/tapp@latest doctor --install   # ~2 min, one time
 npx -y @aarwitz/tapp@latest doctor             # verify Xcode / simulators / toolchain
 ```
 
+**A real iPhone.** Plug it into the Mac and run `doctor`: it checks each step (Xcode signed in to
+an Apple ID — a free one works — the phone trusting this Mac with Developer Mode on, tapp's test
+runner signed and started) and names the next one. `doctor --fix` does the step that is tapp's;
+then add `--device phone` to `explore`, `look` or `run`. On a phone tapp declines permission
+prompts and never presses a control that could spend money, message someone or change the
+account. There is no video on a phone; screenshots and crash reports are kept.
+
 ### MCP hookup (optional)
 
 The MCP server adds the two things a CLI can't do: **screenshots inline in your agent's

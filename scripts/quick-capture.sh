@@ -35,6 +35,37 @@ fi
 HARNESS_PROJECT="$PROJECT_ROOT/Harness/OCQAHarness.xcodeproj"
 DEFAULT_BUNDLE="io.github.aarwitz.tapp.demoapp"
 
+# A real iPhone instead of a simulator (mcp-server/src/ios-device.js sets these): TAPP_UDID is the
+# phone's hardware UDID, TAPP_IOS_TEAM the team that signs the runner, TAPP_HARNESS_BUNDLE_PREFIX
+# the per-team bundle ids. The phone build is signed, so it gets its own derived-data folder.
+PHONE="${TAPP_PHONE:-}"
+if [[ -n "$PHONE" ]]; then
+  [[ -n "${TAPP_UDID:-}" && -n "${TAPP_IOS_TEAM:-}" ]] || { echo "ERROR: a real iPhone needs TAPP_UDID and TAPP_IOS_TEAM (tapp doctor lists the setup steps)" >&2; exit 2; }
+  HARNESS_DERIVED="$HARNESS_DERIVED-phone-$TAPP_IOS_TEAM"
+  # The runner cannot read this Mac's files; it is told so, and the config rides in its environment.
+  export TEST_RUNNER_OCQA_ON_DEVICE=1
+fi
+
+# -destination for xcodebuild: the simulator by UDID, or the phone by its hardware UDID.
+destination() {
+  if [[ -n "$PHONE" ]]; then echo "id=$UDID"; else echo "platform=iOS Simulator,id=$UDID"; fi
+}
+
+# Signing settings for a phone build: the person's own team, Xcode allowed to create the
+# certificate/profile and register the phone, and bundle ids nobody else's team has claimed.
+phone_signing_args() {
+  [[ -n "$PHONE" ]] || return 0
+  printf '%s\n' -allowProvisioningUpdates "DEVELOPMENT_TEAM=$TAPP_IOS_TEAM" CODE_SIGN_STYLE=Automatic \
+    "CODE_SIGN_IDENTITY=Apple Development" "TAPP_HARNESS_BUNDLE_PREFIX=${TAPP_HARNESS_BUNDLE_PREFIX:-dev.tapp.$(echo "$TAPP_IOS_TEAM" | tr 'A-Z' 'a-z')}"
+}
+
+# On a phone the harness cannot open /tmp/ocqa-run-config.json, so send the file itself.
+export_config_for_phone() {
+  [[ -n "$PHONE" ]] || return 0
+  TEST_RUNNER_OCQA_CONFIG_JSON="$(base64 < "$1" | tr -d '\n')"
+  export TEST_RUNNER_OCQA_CONFIG_JSON
+}
+
 # TAPP_UDID names the simulator the caller chose (issue #31); without it, the first booted one.
 get_booted_sim() {
   if [[ -n "${TAPP_UDID:-}" ]]; then echo "$TAPP_UDID"; return; fi
@@ -51,6 +82,7 @@ for runtime, devices in d.get('devices', {}).items():
 }
 
 get_sim_name() {
+  if [[ -n "$PHONE" ]]; then echo "${TAPP_PHONE_NAME:-iPhone}"; return; fi
   xcrun simctl list devices -j 2>/dev/null \
     | TAPP_UDID="${TAPP_UDID:-}" python3 -c "
 import os, sys, json
@@ -78,7 +110,12 @@ harness_fingerprint() {
       | sort -z | xargs -0 shasum
     xcode-select -p
     xcodebuild -version
-    xcrun --sdk iphonesimulator --show-sdk-version
+    if [[ -n "$PHONE" ]]; then
+      xcrun --sdk iphoneos --show-sdk-version
+      echo "team=$TAPP_IOS_TEAM prefix=${TAPP_HARNESS_BUNDLE_PREFIX:-}"
+    else
+      xcrun --sdk iphonesimulator --show-sdk-version
+    fi
   } | shasum | cut -c1-40
 }
 
@@ -99,7 +136,7 @@ ensure_harness_built() {
   local marker="$HARNESS_DERIVED/.last-sim-udid"
   local xctestrun
   if xctestrun=$(cached_harness_path); then
-    echo "Harness already built for this sim: $xctestrun" >&2
+    echo "Harness already built for ${1:-this device}: $xctestrun" >&2
     return 0
   fi
   echo "Preparing harness for $sim_name (source, simulator, or Xcode cache changed)..." >&2
@@ -121,11 +158,14 @@ ensure_harness_built() {
     find "$HARNESS_DERIVED/Build/Products" -maxdepth 1 -name '*.xctestrun' -type f -delete
     build_log="$log_dir/harness-build-attempt-$attempt.log"
     build_rc=0
+    local signing=()
+    while IFS= read -r arg; do [[ -n "$arg" ]] && signing+=("$arg"); done < <(phone_signing_args)
     xcodebuild build-for-testing \
       -project "$HARNESS_PROJECT" \
       -scheme OCQAHarnessUITests \
-      -destination "platform=iOS Simulator,id=$UDID" \
+      -destination "$(destination)" \
       -derivedDataPath "$HARNESS_DERIVED" \
+      ${signing[@]+"${signing[@]}"} \
       > "$build_log" 2>&1 || build_rc=$?
     tail -5 "$build_log" >&2
     products=()
@@ -235,10 +275,11 @@ CONF
   # Forward the config path explicitly so the harness reads exactly this file
   # (authoritative over any stale /tmp file), matching the app's delivery path.
   export TEST_RUNNER_OCQA_CONFIG_PATH=/tmp/ocqa-run-config.json
+  export_config_for_phone /tmp/ocqa-run-config.json
 
   xcodebuild test-without-building \
     -xctestrun "$xctestrun" \
-    -destination "platform=iOS Simulator,id=$UDID" \
+    -destination "$(destination)" \
     -only-testing:"OCQAHarnessUITests/ExplorerTests/$test_method" \
     -resultBundlePath "$CAPTURE_DIR/result.xcresult" \
     2>&1
@@ -267,6 +308,10 @@ UDID=$(get_booted_sim)
 RUN_START_TS=$(date +%s)
 SIM_NAME=$(get_sim_name)
 
+if [[ -n "$PHONE" ]] && [[ "$MODE" == "screenshot" || "$MODE" == "record" ]]; then
+  echo "ERROR: $MODE is simulator-only; on a real iPhone tapp takes screenshots through its harness (explore, session)." >&2
+  exit 2
+fi
 if [[ -z "$UDID" ]]; then
   echo "ERROR: No booted simulator found. Boot one first:" >&2
   echo "  xcrun simctl boot 'iPhone 16 Pro'" >&2
@@ -281,7 +326,7 @@ elif [[ "$MODE" == "prepare-harness" ]]; then
   exit $?
 fi
 mkdir -p "$CAPTURE_DIR"
-echo "Simulator: $SIM_NAME ($UDID)"
+if [[ -n "$PHONE" ]]; then echo "iPhone: $SIM_NAME ($UDID)"; else echo "Simulator: $SIM_NAME ($UDID)"; fi
 echo "Output: $CAPTURE_DIR"
 echo ""
 
@@ -331,7 +376,8 @@ case "$MODE" in
     # that launch contract.) The harness still performs its own fresh launch for healthy apps.
     PREFLIGHT_CRASH=0
     PREFLIGHT_OUTPUT=""
-    if [[ -z "${OCQA_APP_LAUNCH_ARGS_JSON:-}" && -z "${OCQA_APP_LAUNCH_ENV_JSON:-}" ]]; then
+    # simctl reaches simulators only; on a phone the harness's own crash net covers a launch death.
+    if [[ -z "$PHONE" && -z "${OCQA_APP_LAUNCH_ARGS_JSON:-}" && -z "${OCQA_APP_LAUNCH_ENV_JSON:-}" ]]; then
       xcrun simctl terminate "$UDID" "$APP_BUNDLE" >/dev/null 2>&1 || true
       PREFLIGHT_OUTPUT="$(xcrun simctl launch "$UDID" "$APP_BUNDLE" 2>&1 || true)"
       PREFLIGHT_PID="$(echo "$PREFLIGHT_OUTPUT" | sed -n 's/.*: \([0-9][0-9]*\)$/\1/p' | tail -1)"
@@ -356,7 +402,7 @@ OCQA_COMPLETE:{\"actions\":0,\"states\":0,\"issues\":1,\"screens\":\"\",\"outcom
       # only after that handshake; this excludes build/install/SpringBoard footage without using a
       # brittle fixed trim duration. A caller such as VS Code may provide its own ready path to
       # reveal a preview at the same authoritative boundary.
-      cleanup_stale_recorders "$UDID"
+      if [[ -z "$PHONE" ]]; then cleanup_stale_recorders "$UDID"; fi
       VISUAL_READY_PATH="${OCQA_VISUAL_READY_PATH:-$CAPTURE_DIR/visual-ready}"
       RECORDING_STARTED_PATH="$CAPTURE_DIR/recording-started"
       rm -f "$VISUAL_READY_PATH" "$RECORDING_STARTED_PATH"
@@ -369,6 +415,11 @@ OCQA_COMPLETE:{\"actions\":0,\"states\":0,\"issues\":1,\"screens\":\"\",\"outcom
 
       START_TS=$(date +%s)
       RECORDING_ATTEMPTED=0
+      if [[ -n "$PHONE" ]]; then
+        # simctl's recorder is simulator-only; the run's screenshots still come from the result bundle.
+        RECORDING_ATTEMPTED=1
+        echo "WARNING: No video on a real iPhone (simulator-only recorder); screenshots are kept." >&2
+      fi
       while kill -0 "$HARNESS_PID" 2>/dev/null; do
         if [[ "$RECORDING_ATTEMPTED" -eq 0 && -f "$VISUAL_READY_PATH" ]]; then
           RECORDING_ATTEMPTED=1
@@ -519,9 +570,10 @@ CONF
       exit 1
     fi
     export TEST_RUNNER_OCQA_CONFIG_PATH=/tmp/ocqa-run-config.json
+    export_config_for_phone /tmp/ocqa-run-config.json
     exec xcodebuild test-without-building \
       -xctestrun "$xctestrun" \
-      -destination "platform=iOS Simulator,id=$UDID" \
+      -destination "$(destination)" \
       -only-testing:"OCQAHarnessUITests/ExplorerTests/testInteractiveSession" \
       -resultBundlePath "$CAPTURE_DIR/session.xcresult" 2>&1
     ;;

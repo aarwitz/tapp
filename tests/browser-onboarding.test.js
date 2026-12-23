@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AccountStore } from "../mcp-server/src/account-store.js";
 import { startBrowserProduct } from "../mcp-server/src/browser-product.js";
 import { operationIsPending, productJourneyFlags } from "../browser/view-model.js";
 
@@ -51,7 +52,7 @@ async function fixtureSite() {
   const server = http.createServer((request, response) => {
     if (request.url === "/missing.css") { response.writeHead(404); response.end("nope"); return; }
     response.writeHead(200, { "content-type":"text/html" });
-    response.end('<!doctype html><title>Acme</title><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/missing.css"><body><h1>Acme</h1><a href="/">Home</a></body>');
+    response.end('<!doctype html><title>Acme</title><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/missing.css"><body><h1>Acme</h1><p>Lorem ipsum dolor sit amet.</p><a href="/">Home</a></body>');
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { server, url:`http://127.0.0.1:${server.address().port}/` };
@@ -69,14 +70,10 @@ test("without a repository the Studio explains how to open one, goes inside a we
     const page = await browser.newPage();
     await page.goto(product.launchUrl, { waitUntil:"networkidle" });
     const onboarding = await page.locator("#source-onboarding").innerText();
-    assert.match(onboarding, /What should tapp test\?/);
-    assert.match(onboarding, /folder on this Mac/, "a repository is opened from the machine, not uploaded");
+    assert.match(onboarding, /Point tapp at your app\./);
     assert.doesNotMatch(onboarding, /Upload a project folder|Connect to GitHub/);
-    assert.match(onboarding, /audit a website read-only/);
     assert.equal(await page.locator(".hero-device").count(), 1, "the empty state shows what tapp does");
-    // This IS the person's machine: nothing to install, every example is something to type here.
-    assert.equal(await page.locator("#selfhost-card").isVisible(), false, "a local Studio does not tell you to run it locally");
-    assert.equal(await page.locator(".prompt-suggestions li:visible").count(), 4, "every example is offered on a local Studio");
+    assert.equal(await page.locator(".platform-logos li").count(), 5, "all five supported platforms are shown");
 
     // On your own machine a URL from the prompt is a real exploration — it can stop at a sign-in
     // and ask (ADR-0009). This fixture has no sign-in, so it simply goes through.
@@ -89,34 +86,23 @@ test("without a repository the Studio explains how to open one, goes inside a we
     assert.doesNotMatch(chat, /tapp found a sign-in/, "no sign-in on this fixture, so nothing to ask");
     assert.equal(await page.locator("#device-frame.web").count(), 1, "the stage takes the browser's aspect ratio for a website");
 
-    // The read-only audit is still one click away, on the Runs view, and still reads only.
+    // The Runs view stays clean: only the "Tell me, don't make me look" scheduler/alerts card
+    // above the runs list and selected run report.
     await page.locator('.primary-nav [data-view="runs"]').click();
-    await page.locator("#audit-url").fill(site.url);
-    await page.locator("#audit-start").click();
-    await page.locator("#operation-drawer").waitFor({ state:"visible", timeout:5000 });
-    await page.locator("#operation-drawer").waitFor({ state:"hidden", timeout:60_000 });
-    const auditChat = await page.locator("#chat-transcript").innerText();
-    assert.match(auditChat, /read-only — nothing will be clicked/, "the audit says what it is about to do");
-    // Two numbers, never merged: what is broken, and what a person would notice and not like.
-    assert.match(auditChat, /1 issue/i, "the chat ends with a summary pill");
-    assert.match(auditChat, /Worth a look|would notice/i, "and says the polish pass ran too");
-    assert.match(auditChat, /For assistants/, "and what an assistant acting for a customer would meet, as a third thing");
-    assert.match(auditChat, /report\.html/, "the report is attached to the transcript");
-    await page.locator('.primary-nav [data-view="runs"]').click();
+    assert.equal(await page.locator("#journeys-panel").count(), 0);
+    assert.equal(await page.locator("#runs-audit-form").count(), 0);
+    await page.locator("#schedule-target").waitFor({ state:"visible", timeout:5000 });
+    await page.locator("#schedule-target").fill(site.url);
+    await page.locator("#schedule-add").click();
+    await page.locator("#schedules-list .schedule-row").first().waitFor({ state:"visible", timeout:5000 });
+    assert.match(await page.locator("#schedules-list").innerText(), /127\.0\.0\.1/);
+
     await page.locator("#runs-list .run-row").first().waitFor({ state:"visible" });
     const rows = await page.locator("#runs-list").innerText();
-    assert.match(rows, /Audit · 127\.0\.0\.1/, "the audit is listed");
-    assert.match(rows, /Explore · /, "and so is the exploration");
-    const auditRow = page.locator("#runs-list .run-row", { hasText: "Audit ·" }).first();
-    await auditRow.click();
+    assert.match(rows, /Explore · /, "the exploration is listed");
+    await page.locator("#runs-list .run-row").first().click();
     const detail = await page.locator("#run-detail").innerText();
-    assert.match(detail, /READ-ONLY AUDIT/);
-    assert.match(detail, /404 asset: \/missing\.css/);
-    assert.match(detail, /nothing was clicked/i);
     assert.match(detail, /Visual report/);
-    const captures = fs.readdirSync(path.join(home, "captures")).filter((name) => name.startsWith("web-audit-"));
-    assert.equal(captures.length, 1, "the audit wrote one capture in the explore layout");
-    assert.equal(fs.existsSync(path.join(home, "captures", captures[0], "report.html")), true);
   } finally {
     await browser?.close();
     await product.close();
@@ -136,41 +122,122 @@ test("a hosted Studio is the front door: a website here, everything else on your
     browser = await chromium.launch({ headless:true });
     const page = await browser.newPage();
     await page.goto(`${product.origin}/`, { waitUntil:"networkidle" });
-    await page.locator("#selfhost-card").waitFor({ state:"visible", timeout:10_000 });
-    const card = await page.locator("#selfhost-card").innerText();
-    assert.match(card, /runs on your own machine/);
-    assert.match(card, /staging and localhost/, "the private targets the cloud can never reach are named");
-    assert.equal((await page.locator("#selfhost-command").innerText()).trim(), "npx -y @aarwitz/tapp@latest app --connect", "the command connects this page to the machine");
-    assert.match(card, /No account needed/, "self-host never needs an account");
-    // Only the example this deployment can start is offered as something to type here.
-    const offered = await page.locator(".prompt-suggestions li:visible [data-kind]").evaluateAll((nodes) => nodes.map((node) => node.dataset.kind));
-    assert.deepEqual(offered, ["url"]);
-    assert.equal(await page.locator("#prompt-input").getAttribute("placeholder"), "A business name or website URL…");
+    await page.locator("#prompt-input").waitFor({ state:"visible", timeout:10_000 });
+    // The front page is the prompt and nothing else (owner, 2026-12-08): no command, no cards, and
+    // it never scrolls.
+    const front = await page.locator("#source-onboarding").innerText();
+    assert.doesNotMatch(front, /npx|terminal|coming soon/i, "nothing to copy into a terminal on the front page");
+    assert.equal(await page.evaluate(() => document.scrollingElement.scrollHeight <= innerHeight), true, "the front page fits one screen");
+    // Unified runtapp.com front door: "Point tapp at your app.", Docs/GitHub/npm, platform logo
+    // strip (Web, iOS, Android, macOS, Windows), and MIT footer — all fitting one screen.
+    assert.match(front, /Point tapp at your app\./);
+    assert.match(front, /Docs[\s\S]*GitHub[\s\S]*npm/);
+    assert.match(front, /MIT licensed\./);
+    const platforms = await page.locator(".platform-logos li").allInnerTexts();
+    assert.deepEqual(platforms.map((s) => s.trim()), ["Web", "iOS", "Android", "macOS", "Windows"]);
+    assert.equal(await page.locator("#prompt-input").getAttribute("placeholder"), "Business name, website, or what to test…");
     await page.route("**/api/operations/open", route => route.fulfill({ json: {
-      kind: "business", message: "Which business did you mean?", matches: [
-        { name: "Sample", publisher: "Sample Co.", listing: "https://apps.apple.com/us/app/id12", website: "https://sample.example/" },
+      kind: "business", message: "Choose the one you want to explore:", matches: [
+        {
+          name: "Sample",
+          publisher: "Sample Co.",
+          listing: "https://apps.apple.com/us/app/id12",
+          website: "https://sample.example/",
+          host: "sample.example",
+          surfaces: [
+            { kind: "website", label: "Website", url: "https://sample.example/" },
+            { kind: "app-store", label: "iOS App", url: "https://apps.apple.com/us/app/id12", appId: "12" },
+          ],
+        },
       ],
     } }));
     await page.locator("#prompt-input").fill("Sample");
     await page.locator("#prompt-start").click();
-    // A match offers the brand map first (ADR-0013), and the read-only audit beside it.
-    await page.getByRole("button", { name: "Map sample.example" }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "Audit it" }).count(), 1);
+    // Each search result is one clean clickable business entry (no separate Map + Audit button soup).
+    const matchBtn = page.locator("#business-results button[data-select-business='0']");
+    await matchBtn.waitFor();
+    assert.match(await matchBtn.innerText(), /Sample/);
+    assert.match(await matchBtn.innerText(), /Web/);
+    assert.match(await matchBtn.innerText(), /iOS App/);
+    assert.equal(await page.getByRole("button", { name: "Audit it" }).count(), 0);
     await page.locator("#prompt-input").fill("different.example");
     assert.equal(await page.locator("#business-results").isHidden(), true);
-    // What tapp drives is still all on the first screen (ADR-0010): chips for every platform.
-    const chips = await page.locator("#platform-strip .platform-chip").allInnerTexts();
-    assert.deepEqual(chips.map((text) => text.trim()), ["Web", "iOS", "Android", "macOS app"]);
-    // The cloud is coming soon, not sold: an address to tell, and a way in for an account that
-    // already exists — opened only when asked for.
-    const cloud = await page.locator("#cloud-card").innerText();
-    assert.match(cloud, /coming soon/i);
-    assert.equal(await page.locator("#account-slot [data-signin]").count(), 0, "no Sign in button up front for a visitor");
-    await page.locator("#cloud-card [data-signin]").click();
+    // Sign in and Create account buttons open the standard email + password modal; Escape closes it.
+    await page.locator("#account-slot [data-signin]").click();
     await page.locator("#signin-card").waitFor({ state:"visible", timeout:5000 });
+    assert.match(await page.locator("#signin-card").innerText(), /Sign in to tapp/);
+    await page.locator("#signin-card .signin-tab[data-auth-mode='register']").click();
+    assert.match(await page.locator("#signin-card").innerText(), /Create your tapp account/);
+    await page.keyboard.press("Escape");
+    await page.locator("#signin-card").waitFor({ state:"hidden", timeout:5000 });
   } finally {
     await browser?.close();
     await product.close();
+  }
+});
+
+test("Test something else keeps the account through a transient anonymous response", { skip:skipRealBrowser || !chromium, timeout:60_000 }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-session-home-"));
+  const previousHome = process.env.TAPP_HOME;
+  process.env.TAPP_HOME = home;
+  const accounts = new AccountStore();
+  const { session, account } = accounts.signIn("reader@example.test");
+  const product = await startBrowserProduct({ publicOrigin:"https://runtapp.com", publicAccess:true, workspaceRoot: home });
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.context().addCookies([{ name:"tapp_account", value:session, url:product.origin, httpOnly:true, sameSite:"Lax" }]);
+    const job = { id: "b".repeat(20), status: "completed", progress: [], result: { pagesAudited: 1, suggestedCustomers: [] } };
+    await page.route("**/api/operations/audit", (route) => route.fulfill({ status: 202, json: { job: { ...job, status: "running" } } }));
+    await page.route("**/api/jobs/**", (route) => route.fulfill({ json: job }));
+    await page.goto(product.origin, { waitUntil:"networkidle" });
+
+    const prompt = page.locator("#prompt-input");
+    const promptAccount = page.locator("#account-slot .account-email");
+    const returnToPrompt = page.locator("#change-source");
+    const openTest = async () => {
+      await prompt.fill("https://shop.test");
+      await page.locator("#prompt-start").click();
+      await page.locator("#app-summary").filter({ hasText: "Explored 1 page" }).waitFor();
+    };
+    await promptAccount.filter({ hasText: account.email }).waitFor();
+    await openTest();
+
+    let reportedAnonymous = false;
+    await page.route("**/api/session", async (route) => {
+      if (reportedAnonymous) return route.continue();
+      reportedAnonymous = true;
+      const response = await route.fetch();
+      const { email, ...data } = await response.json();
+      await route.fulfill({ response, json: { ...data, access: "anonymous" } });
+    });
+    const freshSession = page.waitForResponse(async (response) =>
+      response.url().endsWith("/api/session") && (await response.json()).access === "account");
+    await returnToPrompt.click();
+    await freshSession;
+    await promptAccount.filter({ hasText: account.email }).waitFor();
+    assert.equal(reportedAnonymous, true);
+    await page.reload({ waitUntil:"networkidle" });
+    await promptAccount.filter({ hasText: account.email }).waitFor();
+
+    reportedAnonymous = false;
+    await page.goto(`${product.origin}/?signin=done`, { waitUntil:"networkidle" });
+    await promptAccount.filter({ hasText: account.email }).waitFor();
+    assert.equal(reportedAnonymous, true, "sign-in returns also recover if the first session response is anonymous");
+    await page.locator("#toast").filter({ hasText: `Signed in as ${account.email}` }).waitFor();
+
+    await openTest();
+    accounts.signOut(session);
+    await returnToPrompt.click();
+    await page.locator("#toast").filter({ hasText: "Your Tapp session ended" }).waitFor();
+    await prompt.fill("https://another.test");
+    await page.locator("#prompt-start").click();
+    await page.locator("#signin-title").filter({ hasText: "Sign in again to explore" }).waitFor();
+  } finally {
+    await browser.close();
+    await product.close();
+    if (previousHome === undefined) delete process.env.TAPP_HOME; else process.env.TAPP_HOME = previousHome;
+    fs.rmSync(home, { recursive:true, force:true });
   }
 });
 
@@ -193,15 +260,14 @@ test("opened from the runtime's link, the hosted page drives this machine: the s
     // The runtime was started on a project, so the operator's Studio opens straight away.
     await page.locator("#product-shell").waitFor({ state:"visible", timeout:15_000 });
     assert.equal((await page.locator("#mode-pill").innerText()).trim(), "Connected · your machine");
-    assert.equal(await page.locator("#cloud-card").isVisible(), false);
     assert.equal(await page.locator("#account-slot [data-disconnect-machine], #account-slot-side [data-disconnect-machine]").count() > 0, true);
     // The project the runtime was started on is what the page shows: the operator's Studio.
     const sidebar = await page.locator("#sidebar-project-name").innerText().catch(() => "");
     assert.match(sidebar, /tapp-connected-proj-/);
     // Disconnecting forgets the machine in this browser and leaves the visitor's page.
     await page.locator("#account-slot-side [data-disconnect-machine]").click();
-    await page.locator("#selfhost-card").waitFor({ state:"visible", timeout:10_000 });
-    assert.equal((await page.locator("#onboarding-mode-pill").innerText()).trim(), "Cloud");
+    await page.locator("#prompt-input").waitFor({ state:"visible", timeout:10_000 });
+    assert.equal(await page.locator("#onboarding-mode-pill").isVisible(), false, "a visitor is not told where tapp runs");
   } finally {
     await browser?.close();
     await runtime.close();
@@ -237,4 +303,110 @@ test("multiple detected applications require an explicit polished target choice"
     await browser?.close();
     await product.close();
   }
+});
+
+// The page that shows a site being read is polled about twice a second. It used to be rebuilt on
+// every poll, which restarted every animation on it and read as flashing.
+test("reading a site: three parts, updated in place, with a column that drags and folds", { skip: !chromium || skipRealBrowser, timeout: 90_000 }, async () => {
+  const product = await startBrowserProduct({ launch:false });
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  const start = { phase: "recon-start", text: "Taking a first look", node: { host: "shop.test", total: 3 } };
+  const opened = (n, path) => ({ phase: "recon-node", text: `Studying ${path}`, current: n, total: 3, node: { id: `n${n}`, path, title: `Title ${n}`, shot: "", controls: 10 + n } });
+  const said = (n, path, thought) => ({ phase: "recon-thought", text: thought, node: { id: `n${n}`, path, thought } });
+  const job = { id: "a".repeat(20), status: "running", createdAt: new Date().toISOString(), progress: [start] };
+  const note = (text) => page.locator(".read-note.said").filter({ hasText: text });
+  const column = async () => Math.round((await page.locator("#chat-float").boundingBox()).width);
+  try {
+    await page.route("**/api/operations/audit", (route) => route.fulfill({ status: 202, json: { job } }));
+    await page.route("**/api/jobs/**", (route) => route.fulfill({ json: job }));
+    await page.goto(product.launchUrl, { waitUntil: "networkidle" });
+    await page.locator("#prompt-input").fill("https://shop.test");
+    await page.locator("#prompt-start").click();
+    await page.waitForFunction(() => document.querySelectorAll(".read-step").length === 2); // active step, dots, then customers
+    assert.equal(await page.locator(".read-dots-row:not(.hidden)").count(), 1, "dots sit between the active step and choosing customers");
+    assert.doesNotMatch(await page.locator("#read-list").innerText(), /Page \d/, "never reveals a fixed number of pages");
+    await page.evaluate(() => {
+      window.removed = 0;
+      const watch = new MutationObserver((list) => { for (const entry of list) window.removed += [...entry.removedNodes].filter((node) => node.nodeType === 1).length; });
+      for (const id of ["recon-stage", "read-list", "read-steps-log"]) watch.observe(document.getElementById(id), { childList: true, subtree: true });
+    });
+
+    // While a page is still being read the screen says what is being done to it, and where.
+    const look = (node, text = "") => ({ phase: "recon-look", text, node: { id: "n1", page: 1, path: "/", ...node } });
+    const now = page.locator("[data-read-now]");
+    const pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const boxes = [{ x: .1, y: .1, w: .2, h: .05 }, { x: .5, y: .4, w: .2, h: .05 }];
+    job.progress = [start, { phase: "recon-look", text: "Starting a browser", node: { step: "start" } }];
+    await now.filter({ hasText: "Starting a browser" }).waitFor();
+    job.progress = [...job.progress, look({ step: "open" }, "Opening the home page"), look({ step: "see", shot: pixel, boxes, ratio: 1.4 })];
+    await page.locator(".read-shot img.on").waitFor();
+    await page.locator(".read-eyes.on").waitFor();
+    const [frame, eyes] = await Promise.all([page.locator(".read-shot").boundingBox(), page.locator(".read-eyes").boundingBox()]);
+    assert.ok(Math.abs(eyes.height - frame.width) < 1, "a square screenshot is cropped, and the overlay follows its image coordinates");
+    assert.ok(eyes.height > frame.height);
+    await page.waitForFunction(() => document.querySelector(".read-eyes i").style.left === "50%");
+    job.progress = [...job.progress, look({ step: "controls", count: 11 }, "Looking at 11 links and buttons"), look({ step: "links", done: 4, total: 9, boxes: [boxes[1]] })];
+    await now.filter({ hasText: "Home · checking links · 4 of 9" }).waitFor();
+    await page.locator(".read-step.now").filter({ hasText: "Checking links · 4 of 9" }).waitFor();
+    assert.match(await page.locator(".read-eyes i").getAttribute("style"), /left: 50%/);
+    const clock = await page.locator("[data-read-time]").innerText();
+    await page.waitForFunction((before) => document.querySelector("[data-read-time]").textContent !== before, clock);
+    assert.match(await page.locator(".read-eyes i").getAttribute("style"), /left: 50%/, "a link check stays on its reported link");
+    job.progress = [...job.progress, look({ step: "links", done: 5, total: 9, boxes: [] })];
+    await now.filter({ hasText: "Checking links · 5 of 9" }).waitFor();
+    assert.equal(await page.locator(".read-eyes.on").count(), 0, "a link outside the screenshot has no outline");
+
+    job.progress = [...job.progress, opened(1, "/")];
+    await page.locator(".read-step.now").filter({ hasText: "Writing down what it makes of it" }).waitFor();
+    job.progress = [...job.progress, said(1, "/", "I can see *what* it sells, but not the price."), opened(2, "/how-it-works.html"), said(2, "/how-it-works.html", "Three steps. Clear.")];
+    await note("I can see what it sells, but not the price.").waitFor();
+    await note("Three steps. Clear.").waitFor();
+    assert.equal(await page.locator(".read-step.shown strong").innerText(), "How it works", "the view follows along");
+    // Every step can be opened while it is happening, and keeps filling in.
+    await page.locator("#read-steps > summary").click();
+    assert.deepEqual(await page.locator("#read-steps-log li span").allInnerTexts(), ["Taking a first look", "Starting a browser", "Opening the home page", "Looking at 11 links and buttons", "Studying /", "I can see what it sells, but not the price.", "Studying /how-it-works.html", "Three steps. Clear."]);
+    job.progress = [...job.progress, { phase: "explore", text: "Checking the links" }];
+    await page.locator("#read-steps-log li").filter({ hasText: "Checking the links" }).waitFor();
+    assert.equal(await page.locator("#read-steps").getAttribute("open"), "", "it stays open as steps arrive");
+    await page.waitForTimeout(1500);
+    assert.equal(await page.evaluate(() => window.removed), 0, "several polls later, nothing has been torn down");
+    await page.locator(".read-step").first().click();
+    await page.waitForTimeout(800);
+    assert.equal(await page.locator(".read-step.shown strong").innerText(), "Home", "a page the person picks stays picked");
+
+    // The sidebar starts as icons that still say what they are.
+    assert.ok((await page.locator(".sidebar").boundingBox()).width < 80);
+    assert.equal(await page.getByRole("button", { name: "Findings" }).count(), 1);
+    await page.locator("#rail-toggle").click();
+    assert.ok((await page.locator(".sidebar").boundingBox()).width > 180);
+    await page.locator("#rail-toggle").click();
+
+    const drag = async (x) => {
+      const edge = await page.locator("#read-resize").boundingBox();
+      await page.mouse.move(edge.x + 4, 450); await page.mouse.down(); await page.mouse.move(x, 450, { steps: 5 }); await page.mouse.up();
+    };
+    await drag(700); assert.equal(await column(), 700, "wide, to read what tapp is saying");
+    await drag(1120); assert.equal(await column(), 280, "narrow, to see the page");
+    await page.locator("#read-resize").focus(); await page.keyboard.press("ArrowLeft");
+    assert.equal(await column(), 304, "and from the keyboard");
+
+    await page.locator("#read-fold").click();
+    const card = await page.locator("#chat-float").boundingBox();
+    assert.ok(card.height < 80 && card.x + card.width > 1350 && card.y > 780, "folded, it is the small card in the corner");
+    assert.match(await page.locator("#chat-float").innerText(), /tapp\s*working/);
+    await page.locator("#chat-toggle").click();
+    assert.equal(await column(), 304, "and it opens at the width it had");
+
+    // Another view is its own page: the sidebar and the chat are as they always were there.
+    await page.locator('.primary-nav [data-view="runs"]').click();
+    assert.ok((await page.locator(".sidebar").boundingBox()).width > 180);
+    await page.locator('.primary-nav [data-view="overview"]').click();
+    assert.equal(await column(), 304);
+
+    // A two-page site: tapp moves on, and the line for a third page that does not exist goes.
+    job.progress = [...job.progress, { phase: "recon-design", text: "Designing realistic customer journeys…" }];
+    await page.locator(".read-step.now").filter({ hasText: "Choose customers to try it" }).waitFor();
+    assert.equal(await page.locator(".read-step").count(), 3);
+  } finally { await browser.close(); await product.close(); }
 });

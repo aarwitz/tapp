@@ -202,13 +202,16 @@ function mapScore(node, query, queryWords, sourceMatches) {
 }
 
 function readMap(projectDir, mapPath) {
+  const capturesRoot = path.join((process.env.TAPP_HOME || "").trim() || path.join(os.homedir(), ".tapp"), "captures");
   const resolved = path.resolve(projectDir, mapPath || existingProjectArtifactPath(projectDir, "ui-map.json"));
-  if (!resolved.startsWith(`${path.resolve(projectDir)}${path.sep}`) || !fs.existsSync(resolved)) return { path:resolved, map:null, error:"UI Map not found" };
+  const inProject = resolved.startsWith(`${path.resolve(projectDir)}${path.sep}`);
+  const inCaptures = resolved.startsWith(`${path.resolve(capturesRoot)}${path.sep}`);
+  if ((!inProject && !inCaptures) || !fs.existsSync(resolved)) return { path: resolved, map: null, error: "UI Map not found" };
   try {
     const map = JSON.parse(fs.readFileSync(resolved, "utf8"));
     const errors = validateUiMap(map);
-    return errors.length ? { path:resolved, map:null, error:`Invalid UI Map: ${errors.join("; ")}` } : { path:resolved, map };
-  } catch (error) { return { path:resolved, map:null, error:error.message || String(error) }; }
+    return errors.length ? { path: resolved, map: null, error: `Invalid UI Map: ${errors.join("; ")}` } : { path: resolved, map };
+  } catch (error) { return { path: resolved, map: null, error: error.message || String(error) }; }
 }
 
 export function locateFocusedTarget({ projectDir = process.cwd(), query, platform = "", mapPath = "", currentScreen = "" } = {}) {

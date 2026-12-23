@@ -221,7 +221,17 @@ export function agentLines(event) {
   if (event.type === "user") {
     const blocks = event.message?.content;
     if (!Array.isArray(blocks)) return [];
-    return blocks.filter((b) => b?.type === "tool_result" && b.is_error).map((b) => ({ phase: "agent-warning", text: `Tool error: ${textOf(b.content).trim().slice(0, 300)}` }));
+    const lines = [];
+    for (const b of blocks) {
+      if (b?.type !== "tool_result") continue;
+      if (b.is_error) lines.push({ phase: "agent-warning", text: `Tool error: ${textOf(b.content).trim().slice(0, 300)}` });
+      // What tapp's tools showed the agent — a screenshot of the owner's site — is what the owner
+      // should see too. The picture travels to the Studio, which keeps it as a file.
+      for (const part of Array.isArray(b.content) ? b.content : []) {
+        if (part?.type === "image" && part.source?.type === "base64" && part.source.data) lines.push({ phase: "agent-shot", text: "", image: { mediaType: String(part.source.media_type || "image/png"), data: String(part.source.data) } });
+      }
+    }
+    return lines;
   }
   if (event.type === "result") {
     const text = String(event.result || "").trim().slice(0, 1200);
@@ -334,4 +344,30 @@ export function runCodex({ binary, args, cwd, env = process.env, onEvent = () =>
     throw new Error(signal ? `Codex was stopped (${signal})` : `Codex ended (exit ${code}) without finishing the turn${reason ? `: ${reason}` : ""}`);
   });
   return { child: run.child, done, stop: run.stop };
+}
+
+/**
+ * "Sign in with Claude": Claude Code's own sign-in (`claude auth login --claudeai`), run on the
+ * person's machine and held by the Studio, because nothing an agent starts outlives its turn. tapp
+ * never sees the account's token: Claude Code keeps it, as it does when someone signs in from a
+ * terminal (ADR-0012). Resolves to { child, url } once Claude Code prints its sign-in link, or null
+ * if it never does — the child is then stopped. A sign-in nobody finishes is stopped by the caller.
+ */
+export async function startClaudeSignIn({ binary, env = process.env, spawnImpl = spawn, timeoutMs = 20_000 } = {}) {
+  const child = spawnImpl(binary, ["auth", "login", "--claudeai"], { env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
+  let text = "";
+  const url = await new Promise((resolve) => {
+    const onData = (chunk) => {
+      text += chunk;
+      const found = text.match(/https:\/\/claude\.(?:ai|com)\/oauth\/authorize\S*/);
+      if (found) resolve(found[0]);
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.on("close", () => resolve(null));
+    child.on("error", () => resolve(null));
+    setTimeout(() => resolve(null), timeoutMs);
+  });
+  if (!url) { try { child.kill("SIGTERM"); } catch { /* gone */ } return null; }
+  return { child, url };
 }

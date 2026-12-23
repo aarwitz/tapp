@@ -142,3 +142,13 @@ test("the alerts setting survives the parser that hands the flow to the harness"
   assert.match(flowLib, /"releaseContract", "alerts"/,
     "flow_lib.py must copy `alerts` through to the harness, or the setting never arrives");
 });
+
+test("select is in the vocabulary, needs {field, value}, and is refused on a flow that says it is native", () => {
+  const web = (steps) => validateFlowSteps({ url: "http://example.test", steps });
+  assert.deepEqual(web([{ select: { field: "Project", value: "Website launch" } }]), []);
+  assert.match(web([{ select: { field: "Project" } }])[0], /select needs \{field, value\}/);
+  assert.match(validateFlowSteps({ platform: "ios", steps: [{ select: { field: "A", value: "b" } }] })[0], /web only/);
+  // A web flow that leaves its url to the gate is not mistaken for iOS.
+  assert.deepEqual(validateFlowSteps({ steps: [{ select: { field: "A", value: "b" } }] }), []);
+  assert.match(web([{ choose: "x" }])[0], /did you mean 'select'/);
+});

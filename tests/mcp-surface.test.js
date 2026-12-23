@@ -75,3 +75,18 @@ test("public tools route by discriminator to the right engine handler", async ()
   assert.equal(unknown.isError, true);
   for (const result of [run, validate, audit, explore, pr, session]) assert.equal(result.structuredContent?.deprecated, undefined, "public tools carry no deprecation note");
 });
+
+// TM-1502/1504: an agent writing a Flow over MCP has only the tool descriptions and results to go
+// on. In the realistic benchmark it read tapp's source instead, and told owners uploads and
+// dropdowns were untestable. The vocabulary has to be where it looks.
+test("tapp_run names every Flow step, and tapp_validate says which steps are wrong and lists the valid ones", async () => {
+  const { FLOW_ACTIONS } = await import("../mcp-server/src/flow-runtime.js");
+  const run = TOOLS.find((t) => t.name === "tapp_run");
+  for (const { action } of FLOW_ACTIONS) assert.match(run.description, new RegExp(`\\b${action}\\b`), `tapp_run omits ${action}`);
+  const bad = await dispatchTool("tapp_validate", { flow: { name: "x", url: "http://example.test", steps: [{ click: "Go" }] } });
+  assert.equal(bad.isError, true);
+  const text = bad.content[0].text;
+  assert.match(text, /unknown action 'click'/);
+  assert.match(text, /- select: \{field, value\}/);
+  assert.match(text, /- upload: /);
+});

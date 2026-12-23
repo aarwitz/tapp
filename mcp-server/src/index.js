@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { FLOW_ACTIONS, validateFlowSteps, flowVariables, normalizeFlowStep } from "./flow-runtime.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -31,7 +32,9 @@ const workspaceRoot = (() => {
 const scriptsDir = path.join(repoRoot, "scripts");
 import { writeCaptureProvenance, readCaptureProvenance, captureBelongsToProject, provenanceLabel } from "./capture-provenance.js";
 import { chooseSignInSubmit, findSignInSubmit } from "./sign-in.js";
-import { webSessionSnapshot, firstVisibleWebLocator, actOnWebPage } from "./web-session.js";
+import { webSessionSnapshot, firstVisibleWebLocator, actOnWebPage, WEB_INSPECT_ACTIONS } from "./web-session.js";
+import { attachNetworkLog, attachSessionDiagnostics, drainSessionDiagnostics } from "./web-inspect.js";
+import { derivePersonas, appendFeedbackCheckpoint } from "./personas.js";
 import { ChatGPTPlan } from "./chatgpt-plan.js";
 // TAPP_HOME (set by the `tapp` CLI when installed) redirects writable output to a user directory.
 // Unset (a source checkout), evidence still goes to ~/.tapp/captures (TM-651): never into the
@@ -282,14 +285,56 @@ export function selectSimulator(sims, device = "") {
 // The simulator the current engine process has chosen. Every simctl call and every spawned
 // harness script must address it by UDID: the `booted` alias means "whichever is first".
 let selectedSimUdid = null;
+// …or a real iPhone (ios-device.js): { phone, team, env }. `env` is what the iOS scripts read to
+// build a signed runner and address the phone instead of a simulator.
+let selectedPhone = null;
 function simTarget() { return selectedSimUdid || "booted"; }
-function simEnv() { return selectedSimUdid ? { TAPP_UDID: selectedSimUdid } : {}; }
+function simEnv() { return selectedPhone ? selectedPhone.env : selectedSimUdid ? { TAPP_UDID: selectedSimUdid } : {}; }
+/** The real iPhone the current run drives, or null when it is a simulator. */
+export function selectedIphone() { return selectedPhone ? { ...selectedPhone.phone, team: selectedPhone.team.id } : null; }
+function phoneHome() { return tappHome || path.join(os.homedir(), ".tapp"); }
+
+// `--device phone`, or a phone's name or UDID, picks a real iPhone. It must be ready — every step
+// in `tapp doctor`'s iPhone list done — except the one tapp does itself (sign and start its
+// runner), which it does here, once, rather than send the person off to do it. `null`: not a phone.
+async function selectPhoneTarget(device = "", { onStatus = () => {} } = {}) {
+  const wanted = String(device || process.env.TAPP_DEVICE || process.env.TAPP_UDID || "").trim();
+  if (!wanted || process.platform !== "darwin") return null;
+  const dev = await import("./ios-device.js");
+  const { phones } = await dev.listPhones();
+  const pick = dev.selectPhone(phones, wanted);
+  if (!pick) return null;
+  if (pick.error) return { error: pick.error };
+  let readiness = await dev.iphoneReadiness({ home: phoneHome(), xcode: "Xcode", wanted: pick.phone.udid });
+  let next = dev.nextIphoneStep(readiness.steps);
+  if (next && next.id === "runner" && next.who === "tapp") {
+    onStatus(`Setting up tapp's test runner on ${pick.phone.name} (once; a minute or two)…`);
+    const check = await dev.checkRunner({ phone: readiness.phone, team: readiness.team, home: phoneHome(), packageRoot: repoRoot, onProgress: onStatus });
+    if (check.locked) return { error: dev.lockedMessage(pick.phone) };
+    readiness = await dev.iphoneReadiness({ home: phoneHome(), xcode: "Xcode", wanted: pick.phone.udid });
+    next = dev.nextIphoneStep(readiness.steps);
+  }
+  if (next) {
+    return {
+      error: `${pick.phone.name} is not ready for tapp yet. Next step: ${next.fix || next.text} (\`npx -y @aarwitz/tapp@latest doctor\` lists every iPhone step and checks each one.)`,
+      steps: readiness.steps,
+    };
+  }
+  if (!(await dev.waitForUnlock(readiness.phone, { onProgress: onStatus })).unlocked) return { error: dev.lockedMessage(readiness.phone) };
+  selectedSimUdid = null;
+  selectedPhone = { phone: readiness.phone, team: readiness.team, env: dev.phoneEnv(readiness.phone, readiness.team) };
+  return { phone: readiness.phone };
+}
 
 // Pre-flight for every iOS entry point: the #1 first-session failure is "no simulator
 // booted", and the harness's raw failure text is unactionable. Long-running tools
 // (run_qa) auto-boot the first available iPhone; fast tools return an instructive error
 // the agent can act on instead of a shrug.
-export async function ensureBootedSim({ autoBoot = false, device = "" } = {}) {
+export async function ensureBootedSim({ autoBoot = false, device = "", onStatus = () => {} } = {}) {
+  const phonePick = await selectPhoneTarget(device, { onStatus });
+  if (phonePick?.error) { selectedPhone = null; return { error: phonePick.error, ...(phonePick.steps ? { details: { iphone: phonePick.steps } } : {}) }; }
+  if (phonePick) return { booted: { name: phonePick.phone.name, udid: phonePick.phone.udid, physical: true }, phone: phonePick.phone, env: simEnv() };
+  selectedPhone = null;
   const sims = await listSimulators();
   const choice = sims.error ? { none: true } : selectSimulator(sims, device);
   if (choice.booted) { selectedSimUdid = choice.booted.udid; return { booted: choice.booted }; }
@@ -329,11 +374,19 @@ export async function ensureBootedSim({ autoBoot = false, device = "" } = {}) {
 // never installed). Without this pre-flight the harness reports a misleading "crashed at launch"
 // and sessions die with an unactionable error — check cheaply up front instead.
 async function appInstalledOnBootedSim(bundleId) {
+  if (selectedPhone) {
+    const { phoneHasApp } = await import("./ios-device.js");
+    const r = await phoneHasApp(selectedPhone.phone, bundleId);
+    return !!r.installed;
+  }
   const r = await runCommand("xcrun", ["simctl", "get_app_container", simTarget(), bundleId, "app"], { timeoutMs: 15_000 });
   return r.code === 0;
 }
 
 function notInstalledError(bundleId, booted) {
+  if (selectedPhone) {
+    return `\`${bundleId}\` is not installed on ${selectedPhone.phone.name}. Install it from the App Store, or build it onto the phone from its Xcode project (explore from the app's repository with --device phone and tapp builds and installs it). \`npx -y @aarwitz/tapp@latest tree --device phone\` lists the apps on the phone.`;
+  }
   const name = booted && booted.name ? booted.name : "the booted simulator";
   return (
     `\`${bundleId}\` is not installed on ${name}. Install a simulator build first — ` +
@@ -347,6 +400,10 @@ function notInstalledError(bundleId, booted) {
 // and the tapp_build MCP tool.
 
 export async function listInstalledUserApps() {
+  if (selectedPhone) {
+    const { phoneApps } = await import("./ios-device.js");
+    return phoneApps(selectedPhone.phone, { team: selectedPhone.team.id });
+  }
   const r = await runCommand("xcrun", ["simctl", "listapps", simTarget()], { timeoutMs: 30_000, rawStdout: true });
   if (r.code !== 0) return { error: "Could not list installed apps", details: { stderr: r.stderr } };
   // simctl emits an old-style plist; plutil converts it.
@@ -401,7 +458,7 @@ export function findXcodeContainer(startDir) {
   return workspaces.length ? shallowest(workspaces) : projects.length ? shallowest(projects) : null;
 }
 
-export async function buildAppForSim({ dir, container, scheme, configuration = "Debug" } = {}) {
+export async function buildAppForSim({ dir, container, scheme, configuration = "Debug", phone = false } = {}) {
   const { storagePreflight } = await import("./environment-preflight.js");
   const storage = storagePreflight(path.join(tappHome || os.tmpdir(), "app-builds"));
   if (!storage.ok) return { error: storage.message, details: { environment: "storage", storage } };
@@ -433,19 +490,23 @@ export async function buildAppForSim({ dir, container, scheme, configuration = "
       isWorkspace ? "-workspace" : "-project", target,
       "-scheme", schemeName,
       "-configuration", configuration,
-      "-destination", "generic/platform=iOS Simulator",
-      "-derivedDataPath", derived,
+      // A real iPhone takes a device build, signed by the project's own team; Xcode may create
+      // the profile and register the phone (it asks nothing when the team is already set).
+      "-destination", phone ? "generic/platform=iOS" : "generic/platform=iOS Simulator",
+      "-derivedDataPath", phone ? `${derived}-iphoneos` : derived,
+      ...(phone ? ["-allowProvisioningUpdates"] : []),
     ],
     { cwd: path.dirname(target), timeoutMs: 25 * 60 * 1000 }
   );
   if (build.code !== 0) {
     const errors = (build.stdout + "\n" + build.stderr).split("\n").filter((l) => /error:/i.test(l)).slice(0, 8);
+    const signing = phone && errors.some((l) => /sign|provision|development team/i.test(l));
     return {
-      error: `Build failed (scheme ${schemeName})${build.timedOut ? " — timed out" : ""}`,
+      error: `Build failed (scheme ${schemeName})${build.timedOut ? " — timed out" : ""}${signing ? ". Building for a real iPhone needs the app's signing set up: open the project in Xcode → the app target → Signing & Capabilities → choose your Team." : ""}`,
       details: { errors, tail: (build.stderr || build.stdout || "").slice(-1500) },
     };
   }
-  const productsDir = path.join(derived, "Build/Products", `${configuration}-iphonesimulator`);
+  const productsDir = path.join(phone ? `${derived}-iphoneos` : derived, "Build/Products", `${configuration}-${phone ? "iphoneos" : "iphonesimulator"}`);
   let apps = [];
   try {
     // Exclude UI-test Runner bundles — the classic wrong pick when a repo has test targets.
@@ -553,7 +614,14 @@ export function replacingInstalledBuildNotice(bundleId) {
 export async function installAppOnBootedSim(appPath, { cleanInstall = true, onStatus = () => {} } = {}) {
   const bid = await runCommand("/usr/libexec/PlistBuddy", ["-c", "Print CFBundleIdentifier", path.join(appPath, "Info.plist")], { timeoutMs: 30_000 });
   const bundleId = (bid.stdout || "").trim();
-  if (!bundleId) return { error: `Could not read CFBundleIdentifier from ${appPath}/Info.plist — is this a simulator .app build?` };
+  if (!bundleId) return { error: `Could not read CFBundleIdentifier from ${appPath}/Info.plist — is this a ${selectedPhone ? "device" : "simulator"} .app build?` };
+  if (selectedPhone) {
+    // Never uninstall on someone's phone: that deletes their data in the app. Install over it.
+    const { installOnPhone } = await import("./ios-device.js");
+    onStatus(`Installing ${path.basename(appPath)} on ${selectedPhone.phone.name}…`);
+    const inst = await installOnPhone(selectedPhone.phone, appPath);
+    return inst.error ? inst : { bundleId };
+  }
   if (cleanInstall) {
     const existing = await runCommand("xcrun", ["simctl", "get_app_container", simTarget(), bundleId, "app"], { timeoutMs: 15_000 });
     if (existing.code === 0 && (existing.stdout || "").trim()) onStatus(replacingInstalledBuildNotice(bundleId));
@@ -628,14 +696,14 @@ function installedAppChoices(apps, error) {
   };
 }
 
-export async function resolveAppTarget(input, { cwd = process.cwd(), onStatus = () => {}, scheme = "", configuration = "Debug" } = {}) {
+export async function resolveAppTarget(input, { cwd = process.cwd(), onStatus = () => {}, scheme = "", configuration = "Debug", device = "" } = {}) {
   const t = (input || "").trim();
 
   // A built .app bundle → install it, read the bundle id from Info.plist.
   if (t.endsWith(".app")) {
     const appPath = path.resolve(cwd, t);
     if (!fs.existsSync(appPath)) return { error: `.app not found: ${appPath}` };
-    const sim = await ensureBootedSim({ autoBoot: true });
+    const sim = await ensureBootedSim({ autoBoot: true, device, onStatus });
     if (sim.error) return { error: sim.error };
     onStatus(`Installing ${path.basename(appPath)}…`);
     const inst = await installAppOnBootedSim(appPath, { onStatus });
@@ -658,10 +726,10 @@ export async function resolveAppTarget(input, { cwd = process.cwd(), onStatus = 
   if (t && !fs.existsSync(dir)) return { error: `Not a bundle id, .app path, or directory: ${t}` };
   const container = findXcodeContainer(dir);
   if (container) {
-    const sim = await ensureBootedSim({ autoBoot: true });
+    const sim = await ensureBootedSim({ autoBoot: true, device, onStatus });
     if (sim.error) return { error: sim.error };
-    onStatus(`Found ${path.basename(container)} — building for the simulator (a first build can take a few minutes)…`);
-    const built = await buildAppForSim({ container, scheme, configuration });
+    onStatus(`Found ${path.basename(container)} — building for ${sim.phone ? sim.phone.name : "the simulator"} (a first build can take a few minutes)…`);
+    const built = await buildAppForSim({ container, scheme, configuration, phone: !!sim.phone });
     if (built.error) return built;
     onStatus(`Built ${path.basename(built.appPath)} (scheme ${built.scheme}) — installing…`);
     const inst = await installAppOnBootedSim(built.appPath, { onStatus });
@@ -682,7 +750,7 @@ export async function resolveAppTarget(input, { cwd = process.cwd(), onStatus = 
   }
 
   // Nothing to build → fall back to what's already on the simulator.
-  const sim = await ensureBootedSim({ autoBoot: true });
+  const sim = await ensureBootedSim({ autoBoot: true, device, onStatus });
   if (sim.error) return { error: sim.error };
   const la = await listInstalledUserApps();
   if (la.error) return la;
@@ -711,8 +779,24 @@ export async function resolveAppTarget(input, { cwd = process.cwd(), onStatus = 
 // The harness `testInteractiveSession` launches the app ONCE and services commands from a file,
 // emitting the fresh UI tree after each. The MCP server is a long-lived process, so it can hold the
 // running session across tool calls.
+// Multi-actor session registry: keyed by actor name ("default" when omitted), allowing concurrent
+// isolated browser contexts (e.g., admin + customer) without tearing down the first session.
+const activeSessions = new Map();
 let activeSession = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function resolveActorSession(actor) {
+  if (!isNonEmptyString(actor)) return activeSession;
+  const found = activeSessions.get(actor.trim());
+  return found && !found.ended ? found : null;
+}
+
+function selectActorSession(actor) {
+  if (!isNonEmptyString(actor)) return activeSession;
+  const found = activeSessions.get(actor.trim());
+  if (found && !found.ended) activeSession = found;
+  return found || null;
+}
 
 export function sessionFailureReason(log = "", credentials = {}) {
   for (const pattern of [/Failed to get matching snapshot:[^\n]*/, /Failed to synthesize event:[^\n]*/, /error:\s*[^\n]+/, /Error Domain=[^\n]+/, /Test Case '[^']*' failed[^\n]*/]) {
@@ -744,17 +828,27 @@ function consumeSessionStdout(chunk) {
       /* partial/garbled tree — ignore */
     }
   }
+  // A real iPhone acks on stdout (it cannot write this Mac's files): land each ack where the
+  // simulator path would have put it, so everything after reads one place.
+  if (activeSession.resultPath && activeSession.buffer.includes("OCQA_SESSION_ACK:")) {
+    activeSession.buffer = activeSession.buffer.replace(/OCQA_SESSION_ACK:(\{[^\n]*\})\r?\n/g, (_, ack) => {
+      try { fs.writeFileSync(activeSession.resultPath, ack); } catch { /* the poll times out and says so */ }
+      return "";
+    });
+  }
   if (activeSession.buffer.includes("OCQA_SESSION:ready")) activeSession.ready = true;
   if (activeSession.buffer.length > 200_000) activeSession.buffer = activeSession.buffer.slice(-50_000);
 }
 
-function treeSnapshot() {
-  const t = activeSession && activeSession.latestTree;
+function treeSnapshot(session = activeSession) {
+  const t = session && session.latestTree;
   return {
     screenTitle: t ? t.screenTitle ?? null : null,
     elementCount: t ? (t.elements || []).length : 0,
     elements: t ? t.elements || [] : [],
     ...(t?.url ? { url:t.url } : {}),
+    ...(t?.botProtection ? { botProtection:t.botProtection } : {}),
+    ...(t?.conversation ? { conversation:t.conversation } : {}),
   };
 }
 
@@ -788,9 +882,33 @@ export function agentFacingElements(elements, limit = 160) {
   return result;
 }
 
+// TM-1495 batch 8: Claude Code hands the model a tool's structuredContent, not its text, so
+// every tap returned ~14 KB of JSON (each element's frame and six flags) that stayed in the
+// conversation and was re-read on every later turn — twice the cost of a scripting agent, and
+// runs that stopped early. The default projection now carries what an agent acts on; coordinates
+// stay in the session (tap-by-point still works) and come back with `full: true`.
+function compactElement(element) {
+  const label = String(element?.label ?? element?.text ?? "").trim();
+  const id = String(element?.id ?? element?.identifier ?? "").trim();
+  const value = typeof element?.value === "string" ? element.value.trim() : "";
+  return {
+    ...(label ? { label } : {}),
+    role: element?.role || element?.type || "",
+    ...(id && id !== label ? { id } : {}),
+    ...(value && value !== label ? { value } : {}),
+    ...(element?.checked !== undefined ? { checked: Boolean(element.checked) } : {}),
+    ...(element?.selected === true ? { selected: true } : {}),
+    ...(element?.expanded !== undefined ? { expanded: Boolean(element.expanded) } : {}),
+    ...(element?.validation ? { validation: element.validation } : {}),
+    ...(element?.enabled === false || element?.isEnabled === false ? { disabled: true } : {}),
+    ...(element?.secure ? { secure: true } : {}),
+    ...(!label && element?.frame ? { at: [Math.round(element.frame.x + element.frame.width / 2), Math.round(element.frame.y + element.frame.height / 2)] } : {}),
+  };
+}
+
 function agentScreenProjection(screen, { full = false } = {}) {
   const all = screen?.elements || [];
-  const elements = full ? all : agentFacingElements(all);
+  const elements = full ? all : agentFacingElements(all).map(compactElement);
   return {
     screenTitle:screen?.screenTitle ?? null,
     elementCount:elements.length,
@@ -798,6 +916,55 @@ function agentScreenProjection(screen, { full = false } = {}) {
     elementsOmitted:Math.max(0, all.length - elements.length),
     elements,
     ...(screen?.url ? { url:screen.url } : {}),
+  };
+}
+
+/**
+ * On same-screen actions (same URL + screenTitle), return only elements that were added or whose
+ * state/value changed since the previous turn, avoiding re-transmitting 100+ unchanged controls.
+ * `start`, `tree`, `full: true`, or any screen/URL navigation always returns the full projection.
+ */
+function projectSessionScreen(session, screen, { full = false, forceFull = false } = {}) {
+  const projected = agentScreenProjection(screen, { full });
+  const toMap = (els) => {
+    const map = new Map();
+    for (const el of els) map.set(JSON.stringify(el), el);
+    return map;
+  };
+  if (!session || full) {
+    if (session) {
+      session.lastProjectedKey = `${projected.url || ""}\u0000${projected.screenTitle || ""}`;
+      session.lastProjectedMap = toMap(agentFacingElements(screen?.elements || []).map(compactElement));
+    }
+    return projected;
+  }
+  const key = `${projected.url || ""}\u0000${projected.screenTitle || ""}`;
+  const serialized = projected.elements.map((e) => JSON.stringify(e));
+  const nextMap = toMap(projected.elements);
+  const canDelta = !forceFull && session.lastProjectedKey === key && session.lastProjectedMap instanceof Map;
+  const prevMap = session.lastProjectedMap;
+  session.lastProjectedKey = key;
+  session.lastProjectedMap = nextMap;
+  if (!canDelta) return projected;
+  const changed = projected.elements.filter((_, i) => !prevMap.has(serialized[i]));
+  const nextKeys = new Set(projected.elements.map((e) => `${e.role || ""}\u0000${e.id || e.label || ""}`));
+  const removed = [];
+  for (const [raw, el] of prevMap.entries()) {
+    if (nextMap.has(raw)) continue;
+    const identity = `${el.role || ""}\u0000${el.id || el.label || ""}`;
+    if (nextKeys.has(identity)) continue; // state/value changed in-place, already reported in `changed`
+    const name = el.label || el.id || el.role;
+    if (name) removed.push(name);
+  }
+  return {
+    screenTitle: projected.screenTitle,
+    elementCount: changed.length,
+    totalElementCount: projected.totalElementCount,
+    unchangedCount: Math.max(0, projected.elements.length - changed.length),
+    ...(removed.length ? { removedCount: removed.length, removed: removed.slice(0, 40) } : {}),
+    delta: true,
+    elements: changed,
+    ...(projected.url ? { url: projected.url } : {}),
   };
 }
 
@@ -814,6 +981,7 @@ async function startSession(bundleId, extraEnv = {}, { device = "" } = {}) {
   const sim = await ensureBootedSim({ device });
   if (sim.error) return { error: sim.error };
   if (!(await appInstalledOnBootedSim(bundleId))) return { error: notInstalledError(bundleId, sim.booted) };
+  const phone = selectedPhone;
   const token = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const cmdPath = `/tmp/ocqa-session-${token}-cmd.json`;
   const resultPath = `/tmp/ocqa-session-${token}-res.json`;
@@ -826,6 +994,8 @@ async function startSession(bundleId, extraEnv = {}, { device = "" } = {}) {
   });
   activeSession = {
     platform:"ios", proc, bundleId, seq: 0, cmdPath, resultPath, latestTree: null, treeVersion: 0, buffer: "", ready: false, ended: false,
+    // A real iPhone: commands are copied onto it, frames copied off (ios-device.js).
+    phone,
     // Always-on recorder: each act appends a Flow step; tapp_session (action save_flow) snapshots it to a file.
     recording: [],
     creds: { email: extraEnv.OCQA_TEST_EMAIL || "", password: extraEnv.OCQA_TEST_PASSWORD || "" },
@@ -843,8 +1013,9 @@ async function startSession(bundleId, extraEnv = {}, { device = "" } = {}) {
   if (activeSession.ended) {
     // Surface the real failure from the harness output instead of a shrug.
     const errLine = sessionFailureReason(activeSession.buffer, activeSession.creds);
+    const advice = phone ? (await import("./ios-device.js")).phoneFailureAdvice(activeSession.buffer, phone.phone) : "";
     activeSession = null;
-    return { error: `Session process exited before it became ready — ${errLine}` };
+    return { error: `Session process exited before it became ready — ${errLine}${advice ? `\n${advice}` : ""}` };
   }
   if (!activeSession.ready) { return { error: "Session did not become ready within the time limit." }; }
 
@@ -877,30 +1048,60 @@ async function startAndroidSession(appId, { serial, apkPath, clearData = true, t
 }
 
 
-async function startWebSession(url, { testEmail = "", testPassword = "", device = "", viewport = "", recordVideoDir = "" } = {}) {
-  if (activeSession && !activeSession.ended) return { error: "A session is already active; call tapp_session (action end) first.", screen:treeSnapshot() };
-  let browser;
+async function startWebSession(url, { testEmail = "", testPassword = "", device = "", viewport = "", recordVideoDir = "", actor = "default" } = {}) {
+  const actorName = String(actor || "default").trim() || "default";
+  const existingForActor = activeSessions.get(actorName);
+  if (existingForActor && !existingForActor.ended) {
+    return { error: `A session for actor '${actorName}' is already active; call tapp_session (action end) first.`, screen: treeSnapshot() };
+  }
+  let browser = null;
+  let ownsBrowser = false;
   try {
     const parsed = new URL(String(url || ""));
-    if (!/^https?:$/.test(parsed.protocol)) return { error:"Web session URL must be http(s)" };
+    if (!/^https?:$/.test(parsed.protocol)) return { error: "Web session URL must be http(s)" };
     const { loadPlaywright, webContextOptions, webBrowserLaunchOptions, launchWebBrowser } = await import("./web-explorer.js");
     const { chromium, devices } = await loadPlaywright();
-    browser = await launchWebBrowser(chromium, webBrowserLaunchOptions());
-    const context = await browser.newContext({ ...webContextOptions({ device, viewport, devices }), ...(recordVideoDir ? {recordVideo:{dir:recordVideoDir}} : {}) });
+    // Reuse an already-running web browser across concurrent actors (each actor gets an isolated BrowserContext).
+    const sharedWeb = [...activeSessions.values()].find((s) => s && !s.ended && s.platform === "web" && s.browser);
+    if (sharedWeb) {
+      browser = sharedWeb.browser;
+    } else {
+      browser = await launchWebBrowser(chromium, webBrowserLaunchOptions());
+      ownsBrowser = true;
+    }
+    let stored = null;
+    try {
+      const { ActorStore } = await import("./actor-store.js");
+      stored = new ActorStore().read(parsed.href, actorName);
+    } catch { /* ActorStore unavailable or unreadable — proceed fresh */ }
+    const email = testEmail || stored?.credentials?.email || "";
+    const password = testPassword || stored?.credentials?.password || "";
+    const context = await browser.newContext({
+      ...webContextOptions({ device, viewport, devices }),
+      ...(stored?.session ? { storageState: stored.session } : {}),
+      ...(recordVideoDir ? { recordVideo: { dir: recordVideoDir } } : {}),
+    });
+    // TM-1495: record what the page asks the server from the first request, for `network`.
+    const networkLog = attachNetworkLog(context);
     const page = await context.newPage();
-    await page.goto(parsed.href, { waitUntil:"domcontentloaded", timeout:30_000 });
-    await page.waitForLoadState("networkidle", { timeout:5_000 }).catch(() => {});
+    const diagnostics = attachSessionDiagnostics(context, page, parsed.origin);
+    await page.goto(parsed.href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
     const snapshot = await webSessionSnapshot(page);
-    activeSession = {
-      platform:"web", browser, context, page, latestTree:snapshot, treeVersion:1, recording:[],
-      creds:{ email:testEmail, password:testPassword }, credentialOrigin:parsed.origin,
-      lastScreen:snapshot.screenTitle, ended:false,
+    const created = {
+      platform: "web", actor: actorName, browser, context, page, latestTree: snapshot, treeVersion: 1, recording: [],
+      networkLog, diagnostics, sourceCache: new Map(), startUrl: parsed.href,
+      creds: { email, password }, credentialOrigin: parsed.origin,
+      restoredSession: Boolean(stored?.session),
+      lastScreen: snapshot.screenTitle, ended: false,
     };
-    return { ok:true, ...treeSnapshot(), url:snapshot.url };
+    activeSessions.set(actorName, created);
+    activeSession = created;
+    return { ok: true, actor: actorName, ...(stored?.session ? { restoredSession: true } : {}), ...treeSnapshot(), url: snapshot.url };
   } catch (error) {
-    await browser?.close().catch(() => {});
-    activeSession = null;
-    return { error:error.message || String(error) };
+    if (ownsBrowser) await browser?.close().catch(() => {});
+    if (activeSessions.get(actorName) === activeSession) activeSession = null;
+    return { error: error.message || String(error) };
   }
 }
 
@@ -930,11 +1131,12 @@ export async function startManagedWebInteractiveSession({
   };
 }
 
-/** Turn a typed value into a shareable token: known creds become $TEST_EMAIL / $TEST_PASSWORD. */
-function templateValue(text) {
-  const c = (activeSession && activeSession.creds) || {};
+/** Turn a typed value into a shareable token: known creds or password-field inputs become $TEST_EMAIL / $TEST_PASSWORD. */
+function templateValue(text, session = activeSession, { isSecure = false, field = "" } = {}) {
+  const c = (session && session.creds) || {};
   if (c.email && text === c.email) return "$TEST_EMAIL";
   if (c.password && text === c.password) return "$TEST_PASSWORD";
+  if (isSecure || /\b(password|passcode|pin|secret)\b/i.test(String(field || ""))) return "$TEST_PASSWORD";
   return text;
 }
 
@@ -971,39 +1173,67 @@ export function semanticTargetAtPoint(elements, x, y) {
 }
 
 /** Append a Flow step for an act (record-by-doing). Inserts wait_for on screen change for
- *  deterministic replay. Inspection acts (tree/screenshot/wait) are not recorded. */
-function recordStep(cmd, result) {
-  if (!activeSession || !activeSession.recording) return;
+ *  deterministic replay. Records explicit `wait` acts as `wait_for` assertions. */
+function recordStep(cmd, result, session = activeSession) {
+  if (!session || !session.recording) return;
   const newScreen = result && result.screenTitle;
-  const changed = newScreen && newScreen !== activeSession.lastScreen;
+  const changed = newScreen && newScreen !== session.lastScreen;
   switch (cmd.action) {
     case "tap": {
       const target = cmd.id || cmd.label || (typeof cmd.x === "number" ? `${cmd.x},${cmd.y}` : "");
-      if (target) activeSession.recording.push({ tap: target });
-      if (changed && isStableFlowCheckpoint(newScreen)) activeSession.recording.push({ wait_for: newScreen });
+      if (target) session.recording.push({ tap: target });
+      if (changed && isStableFlowCheckpoint(newScreen)) session.recording.push({ wait_for: newScreen });
       break;
     }
     case "type": {
-      const step = { value: templateValue(cmd.text ?? "") };
-      if (cmd.id) step.field = cmd.id;
-      activeSession.recording.push({ type: step });
+      const field = cmd.id || cmd.label || result?.typedInto || "";
+      const secureFromTree = (session.latestTree?.elements || []).some((el) =>
+        el?.secure === true && [el.id, el.identifier, el.label, el.text, el.placeholder].some((v) => v && String(v).toLowerCase() === String(field).toLowerCase())
+      );
+      const step = { value: templateValue(cmd.text ?? "", session, { isSecure: Boolean(cmd.isSecure || result?.isSecure || secureFromTree), field }) };
+      if (field) step.field = field;
+      if (step.field) session.recording.push({ type: step });
+      break;
+    }
+    case "wait": {
+      const target = cmd.id || cmd.text || "";
+      if (target) session.recording.push({ wait_for: target });
       break;
     }
     case "login":
-      activeSession.recording.push({ login: { email: "$TEST_EMAIL", password: "$TEST_PASSWORD" } });
-      if (changed && isStableFlowCheckpoint(newScreen)) activeSession.recording.push({ wait_for: newScreen });
+      session.recording.push({ login: { email: "$TEST_EMAIL", password: "$TEST_PASSWORD" } });
+      if (changed && isStableFlowCheckpoint(newScreen)) session.recording.push({ wait_for: newScreen });
       break;
     case "swipe":
-      activeSession.recording.push({ swipe: cmd.direction || "up" });
+      session.recording.push({ swipe: cmd.direction || "up" });
       break;
+    case "open_url": {
+      let resolved = String(cmd.url || "");
+      const base = result?.url || session.latestTree?.url || session.startUrl || "";
+      if (resolved && !/^https?:\/\//i.test(resolved) && base && /^https?:\/\//i.test(base)) {
+        try { resolved = new URL(resolved, base).href; } catch { /* keep raw */ }
+      }
+      if (resolved) session.recording.push({ open_url: resolved });
+      if (changed && isStableFlowCheckpoint(newScreen)) session.recording.push({ wait_for: newScreen });
+      break;
+    }
+    case "select":
+      session.recording.push({ select: { field: cmd.id || cmd.label, value: cmd.text } });
+      break;
+    case "press": {
+      const target = cmd.id || cmd.label;
+      const times = Number(cmd.times) > 1 ? Number(cmd.times) : 0;
+      session.recording.push({ press: target || times ? { key: cmd.key || "Enter", ...(target ? { target } : {}), ...(times ? { times } : {}) } : (cmd.key || "Enter") });
+      break;
+    }
     case "back":
-      activeSession.recording.push({ back: true });
-      if (changed && isStableFlowCheckpoint(newScreen)) activeSession.recording.push({ wait_for: newScreen });
+      session.recording.push({ back: true });
+      if (changed && isStableFlowCheckpoint(newScreen)) session.recording.push({ wait_for: newScreen });
       break;
     default:
-      break; // tree / screenshot / wait are inspection, not test steps
+      break; // tree / screenshot are inspection, not test steps
   }
-  if (newScreen) activeSession.lastScreen = newScreen;
+  if (newScreen) session.lastScreen = newScreen;
 }
 
 // Argument shapes tapp_session accepts, per action. A malformed call is answered here with
@@ -1018,7 +1248,18 @@ const SESSION_ACT_ARGS = Object.freeze({
   back: "{}",
   tree: "{verbose?: true} — verbose returns every element and the complete control list",
   screenshot: "{label?}",
+  open_url: "{url: <path or URL>} — go straight to a page (web)",
+  select: "{id|label: <dropdown>, text: <option>} (web)",
+  press: "{key: Enter|ArrowDown|Tab…, id?: <control to focus first>, times?} (web)",
+  text: "{query?} — the page's visible words (prices, totals, table cells the control list omits); query keeps matching lines (web)",
+  source: "{} lists the page's script files · {query: <regex>} searches them · {file, from?, lines?} reads lines (web)",
+  network: "{all?: true, query?} — what the page asked the server and got back, since the last call (web)",
+  request: "{method?: GET|POST|PUT|PATCH|DELETE, url: <path on this site>, body?: <object|string>} — with the session's cookies (web, same site only)",
+  steps: "{steps: [{tap: X}, {type: {field, value}}, {remember: {of, as}}, {assert_number: {of, equals}}, …]} — run many journey steps in this live session in one call; each is recorded (web)",
+  script: "{script: <async body using page, context, log()>} — a Playwright script against the live session, many screens in one call (web; experimental, TAPP_SESSION_SCRIPT=1)",
+  evaluate: "{script: <expression, or a body with return>} — run JavaScript in the page and see the result (web)",
 });
+const WEB_ONLY_SESSION_ACTIONS = new Set(["open_url", "select", "press", "steps", ...WEB_INSPECT_ACTIONS]);
 export function sessionActUsageError(cmd = {}) {
   const action = String(cmd.action || "");
   if (!SESSION_ACT_ARGS[action]) return `Unknown action '${action || "(none)"}'. Accepted: ${Object.keys(SESSION_ACT_ARGS).join(", ")}.`;
@@ -1027,47 +1268,143 @@ export function sessionActUsageError(cmd = {}) {
   if (action === "wait" && !has("text") && !has("id")) return bad(`wait needs a target${cmd.seconds !== undefined || cmd.ms !== undefined ? " (seconds/ms are not arguments)" : ""}`);
   if (action === "wait" && cmd.timeoutMs !== undefined && !(Number.isFinite(Number(cmd.timeoutMs)) && Number(cmd.timeoutMs) > 0)) return bad("timeoutMs must be a positive number of milliseconds");
   if (action === "tap" && !has("id") && !has("label") && !(Number.isFinite(cmd.x) && Number.isFinite(cmd.y))) return bad("tap needs an id/label or both x and y");
-  if (action === "type" && !has("id") && !has("label")) return bad("type needs the field's id/label");
   if (action === "type" && cmd.text === undefined) return bad("type needs text");
+  if (action === "open_url" && !has("url")) return bad("open_url needs a url");
+  if (action === "select" && ((!has("id") && !has("label")) || cmd.text === undefined)) return bad("select needs the dropdown's id/label and the option as text");
+  if (action === "request" && !has("url")) return bad("request needs a url (a path on this site)");
+  if ((action === "evaluate" || action === "script") && !has("script")) return bad(`${action} needs a script`);
+  if (action === "steps" && !(Array.isArray(cmd.steps) && cmd.steps.length)) return bad("steps needs a non-empty list of journey steps");
+  if (action === "steps" && cmd.steps.length > 60) return bad("at most 60 steps per call");
+  if (action === "source" && has("from") && !has("file")) return bad("from reads lines of a file; name the file");
   if (action === "swipe" && cmd.direction !== undefined && !["up", "down", "left", "right"].includes(String(cmd.direction))) return bad("direction must be up|down|left|right");
   return null;
 }
 
-async function sessionAct(cmd) {
+/**
+ * TM-1495 batch 5: an agent with a shell ran ~100 turns, each a script that clicked through
+ * several screens and printed what it saw; tapp agents ran ~200 turns of one tap each, re-reading
+ * their whole context every time, at twice the cost and half the coverage. `steps` runs a list
+ * of journey steps (the Flow vocabulary, including remember/assert_number) in the live session —
+ * signed in, mid-checkout — in one call, records them for save_flow, and stops at the first
+ * failure that is not optional.
+ */
+async function runStepsInSession(session, steps) {
+  const errors = validateFlowSteps({ platform: "web", url: session.page.url(), steps });
+  if (errors.length) return { status: "usage", detail: errors.join("; "), ...treeSnapshot(session), recordedSteps: session.recording.length };
+  const { executeWebFlowStep } = await import("./web-flow.js");
+  session.vars ||= flowVariables({}, { ...(session.creds?.email ? { TEST_EMAIL: session.creds.email } : {}), ...(session.creds?.password ? { TEST_PASSWORD: session.creds.password } : {}) });
+  const log = [];
+  let status = "ok";
+  for (const [i, step] of steps.entries()) {
+    const before = session.page.url();
+    const outcome = await executeWebFlowStep({ page: session.page, step, vars: session.vars, defaultTimeout: 6000, flowDir: workspaceRoot });
+    const moved = session.page.url() !== before ? ` → ${session.page.url()}` : "";
+    const name = normalizeFlowStep(step).action;
+    log.push(`${i + 1}. ${outcome.status === "pass" ? "✅" : outcome.status === "skip" ? "⚪️" : "❌"} ${name} ${name === "login" ? "" : outcome.target || ""}${outcome.detail ? ` — ${outcome.detail}` : ""}${moved}`);
+    if (outcome.status !== "fail") session.recording.push(step);
+    else { status = "failed"; break; }
+  }
+  session.latestTree = await webSessionSnapshot(session.page).catch(() => session.latestTree);
+  if (session.latestTree?.screenTitle) session.lastScreen = session.latestTree.screenTitle;
+  session.treeVersion += 1;
+  const remembered = Object.entries(session.vars).filter(([k]) => !/^TEST_(EMAIL|PASSWORD)$/.test(k)).map(([k, v]) => `$${k} = ${String(v).slice(0, 120)}`);
+  return { status, data: log.join("\n") + (remembered.length ? `\n\nRemembered: ${remembered.join(" · ")}` : ""), ...treeSnapshot(session), recordedSteps: session.recording.length, url: session.latestTree?.url || "" };
+}
+
+async function sessionAct(cmd, targetSession = null) {
   const startedAt = Date.now();
   const done = (result) => ({ ...result, durationMs: Date.now() - startedAt });
-  if (!activeSession) return done({ error: "No active session. Call tapp_session (action start) first." });
-  if (activeSession.ended) return done({ error: sessionFailureReason(activeSession.buffer, activeSession.creds) });
+  const session = targetSession || activeSession;
+  if (!session) return done({ error: "No active session. Call tapp_session (action start) first." });
+  if (session.ended) return done({ error: sessionFailureReason(session.buffer, session.creds) });
   const usage = sessionActUsageError(cmd);
-  if (usage) return done({ status: "usage", detail: usage, ...treeSnapshot(), recordedSteps: activeSession.recording.length });
+  if (usage) return done({ status: "usage", detail: usage, ...treeSnapshot(session), recordedSteps: session.recording.length });
+  if (WEB_ONLY_SESSION_ACTIONS.has(cmd.action) && session.platform !== "web") return done({ status: "usage", detail: `${cmd.action} is for web sessions`, ...treeSnapshot(session), recordedSteps: session.recording.length });
   if (cmd.action === "login") {
-    if (activeSession.platform === "web" && process.env.TAPP_ENFORCE_PUBLIC_EGRESS === "1" && new URL(activeSession.page.url()).origin !== activeSession.credentialOrigin) {
-      return done({status:"blocked",detail:"The sign-in page is on another origin. Configure that authentication path before sending saved credentials.",...treeSnapshot()});
+    if (session.platform === "web" && process.env.TAPP_ENFORCE_PUBLIC_EGRESS === "1" && new URL(session.page.url()).origin !== session.credentialOrigin) {
+      return done({status:"blocked",detail:"The sign-in page is on another origin. Configure that authentication path before sending saved credentials.",...treeSnapshot(session)});
     }
-    if (cmd.email) activeSession.creds.email = cmd.email;
-    if (cmd.password) activeSession.creds.password = cmd.password;
+    if (cmd.email) session.creds.email = cmd.email;
+    if (cmd.password) session.creds.password = cmd.password;
   }
   let coordinateResolvedTarget = "";
   if (cmd.action === "tap" && !cmd.id && Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) {
-    coordinateResolvedTarget = semanticTargetAtPoint(activeSession.latestTree?.elements, cmd.x, cmd.y);
+    coordinateResolvedTarget = semanticTargetAtPoint(session.latestTree?.elements, cmd.x, cmd.y);
     if (coordinateResolvedTarget) {
-      const { x: _x, y: _y, ...semanticCommand } = cmd;
-      cmd = { ...semanticCommand, id: coordinateResolvedTarget };
+      // On web keep the point: if the label cannot be found (a control in a frame, a label shared
+      // by two controls), the session presses the point the agent asked for instead.
+      if (session.platform === "web") cmd = { ...cmd, id: coordinateResolvedTarget };
+      else { const { x: _x, y: _y, ...semanticCommand } = cmd; cmd = { ...semanticCommand, id: coordinateResolvedTarget }; }
     }
   }
-  if (activeSession.platform === "web") {
-    const session = activeSession;
+  if (session.platform === "web" && cmd.action === "steps") return done(await runStepsInSession(session, cmd.steps));
+  if (session.platform === "web") {
+    const scriptStartUrl = session.page.url() || session.startUrl || session.latestTree?.url || "";
     // One implementation of what a session does to a page, shared with the CLI's `tapp session`
     // (web-session.js). The bookkeeping below is this server's own, because it is long-lived.
-    const { status, detail, typedInto } = await actOnWebPage(session.page, cmd, { creds: session.creds });
+    const scriptHelpers = {
+      steps: (stepList) => runStepsInSession(session, stepList),
+      saveFlow: async (name, stepList, opts = {}) => {
+        if (!Array.isArray(stepList)) {
+          const snap = await webSessionSnapshot(session.page).catch(() => null);
+          if (snap) {
+            session.latestTree = snap;
+            if (snap.screenTitle) session.lastScreen = snap.screenTitle;
+          }
+        }
+        return saveInteractiveSessionFlow({
+          session,
+          projectDir: workspaceRoot,
+          name,
+          stepsOverride: Array.isArray(stepList) ? stepList : null,
+          url: opts.url || (Array.isArray(stepList) ? scriptStartUrl : (session.startUrl || scriptStartUrl)),
+          replace: opts.replace === true,
+          addFinalAssertion: opts.addFinalAssertion !== false,
+          clearRecording: opts.keepRecording !== true && !Array.isArray(stepList),
+        });
+      },
+      personas: async () => {
+        let actors = {};
+        try {
+          const { readProjectConfig } = await import("./project-config.js");
+          actors = readProjectConfig(workspaceRoot)?.config?.actors || {};
+        } catch {}
+        let uiMap = null;
+        try {
+          const mapPath = existingProjectArtifactPath(workspaceRoot, "ui-map.json");
+          if (fs.existsSync(mapPath)) uiMap = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+        } catch {}
+        return derivePersonas({ actors, uiMap, surfaceKind: "web" });
+      },
+      checkpointFinding: (item, opts = {}) => {
+        const dir = opts.dir
+          ? path.resolve(workspaceRoot, String(opts.dir))
+          : path.join(tappHome || path.join(os.homedir(), ".tapp"), "checkpoints", (session.credentialOrigin || "session").replace(/[^a-z0-9.-]/gi, "_"));
+        return appendFeedbackCheckpoint(dir, item, { target: session.startUrl || session.latestTree?.url || "" });
+      },
+    };
+    const onRecord = async (recCmd) => {
+      const snap = await webSessionSnapshot(session.page).catch(() => session.latestTree);
+      if (snap) session.latestTree = snap;
+      recordStep(recCmd, { ...treeSnapshot(session), isSecure: recCmd.isSecure === true }, session);
+    };
+    const { status, detail, typedInto, isSecure, replyWait, data } = await actOnWebPage(session.page, cmd, { creds: session.creds, networkLog: session.networkLog, sourceCache: session.sourceCache, origin: session.credentialOrigin, scriptHelpers, onRecord });
     session.latestTree = await webSessionSnapshot(session.page).catch(() => session.latestTree);
     session.treeVersion += 1;
-    const snapshot = treeSnapshot();
-    if (status === "ok") recordStep(cmd, snapshot);
-    return done({ status, typedInto, detail, ...snapshot, recordedSteps:session.recording.length, url:session.latestTree?.url || "", ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
+    const snapshot = treeSnapshot(session);
+    if (status === "ok" && !WEB_INSPECT_ACTIONS.includes(cmd.action)) recordStep(cmd, { ...snapshot, typedInto, isSecure: isSecure === true }, session);
+    else if (snapshot.screenTitle) session.lastScreen = snapshot.screenTitle;
+    if (status === "ok" && cmd.action === "login" && session.context && session.startUrl) {
+      try {
+        const storageState = await session.context.storageState();
+        const { ActorStore } = await import("./actor-store.js");
+        new ActorStore().saveSession(session.startUrl, session.actor || "default", storageState);
+      } catch { /* best-effort session persistence */ }
+    }
+    return done({ status, typedInto, detail, ...(data !== undefined ? { data } : {}), ...(replyWait ? { replyWait } : {}), ...snapshot, recordedSteps:session.recording.length, url:session.latestTree?.url || "", ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
   }
-  if (activeSession.platform === "android") {
-    const s = activeSession;
+  if (session.platform === "android") {
+    const s = session;
     const beforeAction = s.latestTree;
     let status = "ok";
     let detail = null;
@@ -1137,16 +1474,21 @@ async function sessionAct(cmd) {
       status = "error"; detail = error.message || String(error);
     }
     s.treeVersion += 1;
-    const snap = treeSnapshot();
-    if (status === "ok") recordStep(cmd, snap);
+    const snap = treeSnapshot(s);
+    if (status === "ok") recordStep(cmd, snap, s);
     return done({ status, typedInto, detail, ...snap, recordedSteps: s.recording.length, ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
   }
-  activeSession.seq += 1;
-  const seq = activeSession.seq;
-  const beforeVer = activeSession.treeVersion;
-  const tmp = activeSession.cmdPath + ".tmp";
+  session.seq += 1;
+  const seq = session.seq;
+  const beforeVer = session.treeVersion;
+  const tmp = session.cmdPath + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify({ seq, ...cmd }));
-  fs.renameSync(tmp, activeSession.cmdPath); // atomic so the harness never reads a partial command
+  fs.renameSync(tmp, session.cmdPath); // atomic so the harness never reads a partial command
+  if (session.phone) {
+    const { copyToPhone } = await import("./ios-device.js");
+    const sent = await copyToPhone(session.phone.phone, session.phone.team.id, session.cmdPath);
+    if (sent.error) return done({ status: "harness_failed", detail: `Could not reach ${session.phone.phone.name}: ${sent.error}`, ...treeSnapshot(session), recordedSteps: session.recording.length });
+  }
 
   // A `wait` can block in the harness up to its own timeout — give the ack poll enough headroom.
   let status = "timeout";
@@ -1156,49 +1498,68 @@ async function sessionAct(cmd) {
   // own timeout — both need more ack headroom than a single tap.
   const ackBudget = cmd.action === "wait" ? (cmd.timeoutMs || 5000) + 10_000 : cmd.action === "login" ? 180_000 : 60_000;
   const deadline = Date.now() + ackBudget;
-  while (Date.now() < deadline && !activeSession.ended) {
+  while (Date.now() < deadline && !session.ended) {
     await sleep(150);
     try {
-      const res = JSON.parse(fs.readFileSync(activeSession.resultPath, "utf8"));
+      const res = JSON.parse(fs.readFileSync(session.resultPath, "utf8"));
       if (res.seq === seq) { status = res.status; typedInto = res.typedInto || null; detail = res.detail || null; break; }
     } catch {}
   }
   // Give the post-action tree a moment to arrive.
   const td = Date.now() + 5_000;
-  while (activeSession.treeVersion === beforeVer && Date.now() < td && !activeSession.ended) await sleep(150);
-  const snap = treeSnapshot();
-  if (status === "timeout" && activeSession.ended) {
+  while (session.treeVersion === beforeVer && Date.now() < td && !session.ended) await sleep(150);
+  const snap = treeSnapshot(session);
+  if (status === "timeout" && session.ended) {
     status = "harness_failed";
-    detail = sessionFailureReason(activeSession.buffer, activeSession.creds);
+    detail = sessionFailureReason(session.buffer, session.creds);
   }
-  if (status === "ok") recordStep(cmd, snap); // record only successful acts
-  return done({ status, typedInto, detail, ...snap, recordedSteps: activeSession ? activeSession.recording.length : 0, ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
+  if (status === "ok") recordStep(cmd, snap, session); // record only successful acts
+  return done({ status, typedInto, detail, ...snap, recordedSteps: session ? session.recording.length : 0, ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
 }
 
-async function endSession() {
-  if (!activeSession) return { ok: true, note: "no session" };
-  const s = activeSession;
-  if (s.platform === "web") {
-    activeSession = null;
-    await s.context?.close().catch(() => {});
-    await s.browser.close().catch(() => {});
-    if (s.managedRuntime) await stopManagedWebTarget(s.managedRuntime).catch(() => {});
-    return { ok:true };
+async function endSession(actor = "") {
+  const targetActor = isNonEmptyString(actor) ? actor.trim() : "";
+  if (targetActor && activeSessions.has(targetActor)) {
+    const s = activeSessions.get(targetActor);
+    activeSessions.delete(targetActor);
+    if (activeSession === s) activeSession = [...activeSessions.values()].find((x) => x && !x.ended) || null;
+    if (s.platform === "web") {
+      await s.context?.close().catch(() => {});
+      const stillUsingBrowser = [...activeSessions.values()].some((x) => x && !x.ended && x.browser === s.browser);
+      if (!stillUsingBrowser) await s.browser?.close().catch(() => {});
+      if (s.managedRuntime) await stopManagedWebTarget(s.managedRuntime).catch(() => {});
+      return { ok: true, actor: targetActor };
+    }
   }
-  if (s.platform === "android") {
-    await s.driver.forceStop().catch(() => {});
-    activeSession = null;
-    return { ok: true };
-  }
-  if (!s.ended) {
-    try {
-      s.seq += 1;
-      fs.writeFileSync(s.cmdPath, JSON.stringify({ seq: s.seq, action: "quit" }));
-    } catch {}
-    await sleep(800);
-    try { s.proc.kill("SIGTERM"); } catch {}
-  }
+  if (!activeSession && activeSessions.size === 0) return { ok: true, note: "no session" };
+  const all = new Set([...activeSessions.values(), ...(activeSession ? [activeSession] : [])]);
+  activeSessions.clear();
   activeSession = null;
+  const closedBrowsers = new Set();
+  for (const s of all) {
+    if (!s) continue;
+    if (s.platform === "web") {
+      await s.context?.close().catch(() => {});
+      if (s.browser && !closedBrowsers.has(s.browser)) {
+        closedBrowsers.add(s.browser);
+        await s.browser.close().catch(() => {});
+      }
+      if (s.managedRuntime) await stopManagedWebTarget(s.managedRuntime).catch(() => {});
+    } else if (s.platform === "android") {
+      await s.driver.forceStop().catch(() => {});
+    } else if (!s.ended) {
+      try {
+        s.seq += 1;
+        fs.writeFileSync(s.cmdPath, JSON.stringify({ seq: s.seq, action: "quit" }));
+        if (s.phone) {
+          const { copyToPhone } = await import("./ios-device.js");
+          await copyToPhone(s.phone.phone, s.phone.team.id, s.cmdPath);
+        }
+      } catch {}
+      await sleep(800);
+      try { s.proc.kill("SIGTERM"); } catch {}
+    }
+  }
   return { ok: true };
 }
 
@@ -1211,28 +1572,13 @@ async function endSession() {
  * semantics, and an existing human-authored Flow is never overwritten unless
  * replacement was explicitly requested.
  */
-export async function saveInteractiveSessionFlow({ projectDir, name, addFinalAssertion = true, replace = false, url = "" } = {}) {
-  if (!activeSession || activeSession.ended) throw new Error("No active session to save. Start one and drive it first.");
+export async function saveInteractiveSessionFlow({ projectDir, name, addFinalAssertion = true, replace = false, url = "", clearRecording = false, stepsOverride = null, session = null, actor = "" } = {}) {
+  const targetSession = session || (isNonEmptyString(actor) ? resolveActorSession(actor) : activeSession);
+  if (!targetSession || targetSession.ended) throw new Error(isNonEmptyString(actor) ? `No active session for actor '${actor.trim()}' to save.` : "No active session to save. Start one and drive it first.");
   const flowName = String(name || "").trim();
   if (!flowName) throw new Error("Flow name is required");
   const root = path.resolve(String(projectDir || ""));
   if (!projectDir || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error("A valid repository root is required to save a Flow");
-  const steps = [...(activeSession.recording || [])];
-  if (steps.length === 0) throw new Error("Nothing recorded yet — perform some live-session actions first.");
-  if (addFinalAssertion && activeSession.lastScreen && isStableFlowCheckpoint(activeSession.lastScreen)) {
-    const last = steps[steps.length - 1] || {};
-    if (!("assert_screen" in last)) steps.push({ assert_screen: activeSession.lastScreen });
-  }
-  const platform = activeSession.platform || "ios";
-  const flow = {
-    name: flowName,
-    ...(platform !== "ios" ? { platform } : {}),
-    ...(platform === "web"
-      ? (String(url || "").trim() ? { url:String(url).trim() } : {})
-      : { app:activeSession.bundleId }),
-    ...(platform === "android" ? { reset:"clear" } : {}),
-    steps,
-  };
   const slug = flowName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "flow";
   const dir = path.join(root, ".tapp", "flows");
   const outPath = path.join(dir, `${slug}.yml`);
@@ -1241,12 +1587,40 @@ export async function saveInteractiveSessionFlow({ projectDir, name, addFinalAss
     error.code = "TAPP_FLOW_EXISTS";
     throw error;
   }
-  const yamlResult = await runCommand("python3", [path.join(scriptsDir, "flow_lib.py"), "to-yaml", JSON.stringify(flow)], { cwd:root });
+  const steps = Array.isArray(stepsOverride) ? [...stepsOverride] : [...(targetSession.recording || [])];
+  if (steps.length === 0) throw new Error("Nothing recorded yet — perform some live-session actions first (or pass steps to tapp.saveFlow).");
+  if (addFinalAssertion && !Array.isArray(stepsOverride) && targetSession.lastScreen && isStableFlowCheckpoint(targetSession.lastScreen)) {
+    const last = steps[steps.length - 1] || {};
+    if (!("assert_screen" in last)) steps.push({ assert_screen: targetSession.lastScreen });
+  }
+  const platform = targetSession.platform || "ios";
+  const resolvedUrl = platform === "web"
+    ? String(url || targetSession.startUrl || targetSession.latestTree?.url || "").trim()
+    : "";
+  const flow = {
+    name: flowName,
+    ...(platform !== "ios" ? { platform } : {}),
+    ...(platform === "web"
+      ? (resolvedUrl ? { url: resolvedUrl } : {})
+      : { app: targetSession.bundleId }),
+    ...(platform === "android" ? { reset: "clear" } : {}),
+    ...(targetSession.actor && targetSession.actor !== "default" ? { actor: targetSession.actor } : {}),
+    steps,
+  };
+  const validationErrors = validateFlowSteps(flow, platform);
+  if (validationErrors.length) throw new Error(`Recorded flow has invalid steps: ${validationErrors.join("; ")}`);
+  const yamlResult = await runCommand("python3", [path.join(scriptsDir, "flow_lib.py"), "to-yaml", JSON.stringify(flow)], { cwd: root });
   const yaml = String(yamlResult.stdout || "").trim();
   if (!yaml || yamlResult.code !== 0) throw new Error(String(yamlResult.stderr || "Failed to render Flow YAML").trim());
-  fs.mkdirSync(dir, { recursive:true });
-  fs.writeFileSync(outPath, `${yaml}\n`, { flag:replace ? "w" : "wx" });
-  return { path:path.relative(root, outPath), flow, yaml, replaced:replace };
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(outPath, `${yaml}\n`, { flag: replace ? "w" : "wx" });
+  if (clearRecording && Array.isArray(targetSession.recording)) {
+    targetSession.recording.length = 0;
+    if (platform === "web" && targetSession.page) {
+      try { targetSession.startUrl = targetSession.page.url(); } catch {}
+    }
+  }
+  return { path: path.relative(root, outPath), flow, yaml, replaced: replace };
 }
 
 // Structured interactive-session primitives for trusted local adapters such as the
@@ -1334,21 +1708,34 @@ export async function focusInteractiveSession({ projectDir = process.cwd(), quer
   };
 }
 
-export async function captureInteractiveSessionFrame(maxWidth = 900) {
-  if (!activeSession || activeSession.ended) return { error:"No active interactive session" };
-  if (activeSession.platform === "android") {
+export async function captureInteractiveSessionFrame(maxWidth = 700, session = activeSession) {
+  if (!session || session.ended) return { error:"No active interactive session" };
+  if (session.platform === "android") {
     try {
-      const data = await activeSession.driver.screenshot();
+      const data = await session.driver.screenshot();
       return { data:data.toString("base64"), mimeType:"image/png", bytes:data.length };
     } catch (error) { return { error:error.message || String(error) }; }
   }
-  if (activeSession.platform === "web") {
+  if (session.platform === "web") {
     try {
-      const data = await activeSession.page.screenshot({ type:"jpeg", quality:72, fullPage:false });
+      const data = await session.page.screenshot({ type:"jpeg", quality:72, fullPage:false });
       return { data:data.toString("base64"), mimeType:"image/jpeg", bytes:data.length };
     } catch (error) { return { error:error.message || String(error) }; }
   }
+  if (session.phone) return capturePhoneFrame(session.phone);
   return captureScreenshotImage(maxWidth);
+}
+
+// The harness leaves a JPEG of the phone's screen after every session step (writeDeviceFrame);
+// copy the latest off. There is no simctl for a phone.
+async function capturePhoneFrame(phone) {
+  const { copyFromPhone } = await import("./ios-device.js");
+  const local = path.join(os.tmpdir(), `tapp-phone-frame-${Date.now().toString(36)}.jpg`);
+  const got = await copyFromPhone(phone.phone, phone.team.id, "ocqa-frame.jpg", local);
+  if (got.error) return { error: `No picture from ${phone.phone.name} yet: ${got.error}` };
+  const data = fs.readFileSync(local);
+  try { fs.rmSync(local, { force: true }); } catch {}
+  return { data: data.toString("base64"), mimeType: "image/jpeg", bytes: data.length };
 }
 
 // Fast "just show me a screen": launch the app fresh (optionally bypassing login), grab a screenshot
@@ -1357,7 +1744,7 @@ export async function captureInteractiveSessionFrame(maxWidth = 900) {
 export async function openApp(bundleId, extraEnv, maxWidth, { device = "" } = {}) {
   const start = await startSession(bundleId, extraEnv, { device });
   if (start.error) return { error: start.error };
-  const img = await captureScreenshotImage(maxWidth);
+  const img = activeSession?.phone ? await capturePhoneFrame(activeSession.phone) : await captureScreenshotImage(maxWidth);
   const result = { screenTitle: start.screenTitle ?? null, elements: start.elements ?? [], img };
   await endSession();
   return result;
@@ -1387,6 +1774,9 @@ async function runExploreStreaming(bundleId, actions, timeout, env, onProgress) 
   const interactiveGrace = env.OCQA_INTERACTIVE_INPUT === "1" ? 900 : 0;
   const hardDeadline = Date.now() + (timeout + 240 + interactiveGrace) * 1000;
   const requestSidecar = env.OCQA_INPUT_RESPONSE_PATH ? env.OCQA_INPUT_RESPONSE_PATH + ".request" : null;
+  // A real iPhone cannot read the answer file on this Mac: copy each new answer onto it.
+  const phone = selectedPhone;
+  let pushedAnswerAt = 0;
 
   while (true) {
     const which = await Promise.race([closed.then(() => "closed"), sleep(1200).then(() => "tick")]);
@@ -1433,6 +1823,15 @@ async function runExploreStreaming(bundleId, actions, timeout, env, onProgress) 
         /* file not there yet */
       }
     }
+    if (phone && env.OCQA_INPUT_RESPONSE_PATH) {
+      try {
+        const at = fs.statSync(env.OCQA_INPUT_RESPONSE_PATH).mtimeMs;
+        if (at > pushedAnswerAt) {
+          const { copyToPhone } = await import("./ios-device.js");
+          if (!(await copyToPhone(phone.phone, phone.team.id, env.OCQA_INPUT_RESPONSE_PATH)).error) pushedAnswerAt = at;
+        }
+      } catch { /* no answer yet */ }
+    }
     if (which === "closed") break;
     if (Date.now() > hardDeadline) { try { proc.kill("SIGTERM"); } catch {} timedOut = true; break; }
   }
@@ -1448,6 +1847,7 @@ async function runExploreStreaming(bundleId, actions, timeout, env, onProgress) 
 
 export function recordingUnavailableReason(stderr = "") {
   const text = String(stderr);
+  if (/No video on a real iPhone/i.test(text)) return "a real iPhone is not recorded (tapp's recorder is simulator-only)";
   if (/resource busy|host recording is already in progress/i.test(text)) {
     return "the simulator recorder is busy with another host recording";
   }
@@ -1461,12 +1861,17 @@ export function recordingUnavailableReason(stderr = "") {
 // payload stays small enough for an MCP client to render inline. Works standalone or mid-session
 // (it just photographs whatever is on the booted sim).
 export async function captureScreenshotImage(maxWidth) {
+  if (activeSession?.phone && !activeSession.ended) return capturePhoneFrame(activeSession.phone);
+  if (selectedPhone) return { error: `A real iPhone shows its screen only while tapp drives it (a session or a run); ${selectedPhone.phone.name} has neither open.` };
   const stamp = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const png = `/tmp/tapp-shot-${stamp}.png`;
   const jpg = `/tmp/tapp-shot-${stamp}.jpg`;
   const r = await runCommand("xcrun", ["simctl", "io", simTarget(), "screenshot", png], { timeoutMs: 30_000 });
   if (!fs.existsSync(png)) return { error: "Screenshot failed (is a simulator booted?)", stderr: r.stderr };
-  await runCommand("sips", ["-Z", String(maxWidth), "-s", "format", "jpeg", "-s", "formatOptions", "60", png, "--out", jpg], { timeoutMs: 30_000 });
+  const probe = await runCommand("sips", ["-g", "pixelWidth", png], { timeoutMs: 10_000 }).catch(() => ({ stdout: "" }));
+  const nativeWidth = Number(String(probe.stdout || "").match(/pixelWidth:\s*(\d+)/)?.[1] || 0);
+  const targetWidth = nativeWidth > 0 ? Math.min(Number(maxWidth) || 700, nativeWidth) : (Number(maxWidth) || 700);
+  await runCommand("sips", ["--resampleWidth", String(targetWidth), "-s", "format", "jpeg", "-s", "formatOptions", "60", png, "--out", jpg], { timeoutMs: 30_000 });
   const file = fs.existsSync(jpg) ? jpg : png;
   const data = fs.readFileSync(file).toString("base64");
   const mimeType = file === jpg ? "image/jpeg" : "image/png";
@@ -1717,6 +2122,15 @@ function toolResult(value) {
   };
 }
 
+// TM-1502/1504: the Flow step vocabulary, said where an agent writing a Flow actually looks. In the
+// realistic benchmark 12 of 18 runs read tapp's installed source to learn which steps exist, and
+// three told the site's owner tapp "can't choose a file" — upload existed, nothing said so.
+function flowVocabularyText() {
+  return FLOW_ACTIONS.map((a) => `- ${a.action}: ${a.target} → passes when ${a.passes}`).join("\n") +
+    "\nAny step takes optional: true (a popup that only sometimes appears) and timeoutMs.";
+}
+const FLOW_STEP_NAMES = FLOW_ACTIONS.map((a) => a.action).join(", ");
+
 function errorResult(message, details = {}) {
   return {
     isError: true,
@@ -1862,14 +2276,16 @@ async function writeRunUiMap({ markersPath, platform, target, runId, outDir }) {
 
 /** One-line "3 buttons · 2 fields · 8 text" breakdown of an accessibility element list. */
 function elementBreakdown(elements) {
-  const has = (e, ...pats) => pats.some((p) => String(e.type || "").includes(p));
+  const kindOf = (e) => `${e?.role || ""} ${e?.type || ""}`.toLowerCase();
+  const has = (k, ...pats) => pats.some((p) => k.includes(p));
   let buttons = 0, links = 0, fields = 0, texts = 0, cells = 0, other = 0;
   for (const e of elements || []) {
-    if (has(e, "Link", "rawValue: 39")) links++;
-    else if (has(e, "Button", "rawValue: 9")) buttons++;
-    else if (has(e, "TextField", "rawValue: 49", "rawValue: 50", "SecureTextField")) fields++;
-    else if (has(e, "StaticText", "rawValue: 48")) texts++;
-    else if (has(e, "Cell", "rawValue: 75")) cells++;
+    const k = kindOf(e);
+    if (has(k, "link", "rawvalue: 39") || k.trim() === "a") links++;
+    else if (has(k, "button", "rawvalue: 9", "tab", "menuitem", "switch", "checkbox", "radio", "option")) buttons++;
+    else if (has(k, "textfield", "securetextfield", "edittext", "input", "textarea", "select", "combobox", "rawvalue: 49", "rawvalue: 50")) fields++;
+    else if (has(k, "statictext", "rawvalue: 48", "text")) texts++;
+    else if (has(k, "cell", "rawvalue: 75", "td", "th")) cells++;
     else other++;
   }
   return [
@@ -1884,15 +2300,28 @@ function elementBreakdown(elements) {
 /** Scannable "Read screen X — N elements (...)" readout, plus the tappable/typeable controls. */
 export function formatScreen(screenTitle, elements, { full = false } = {}) {
   const els = elements || [];
-  const interactable = els.filter((e) => e.isEnabled !== false && (String(e.type).includes("Button") || String(e.type).includes("Link") || String(e.type).includes("rawValue: 9") || String(e.type).includes("TextField") || String(e.type).includes("rawValue: 49") || String(e.type).includes("rawValue: 50") || String(e.type).includes("Cell") || String(e.type).includes("rawValue: 75")));
+  const isInteractive = (e) => {
+    const k = `${e?.role || ""} ${e?.type || ""}`.toLowerCase();
+    return Boolean(
+      e?.hittable || e?.clickable ||
+      /button|link|textfield|securetext|edittext|input|textarea|select|combobox|checkbox|switch|tab|menuitem|option|radio|cell|rawvalue: (9|39|49|50|75)/.test(k) ||
+      k.trim() === "a"
+    );
+  };
+  const interactable = els.filter(isInteractive);
   const allLabels = interactable
-    .map((e) => (e.label || e.identifier || "").trim())
-    .filter((s) => s && s.length <= 40 && !s.includes("."));
-  // A verbose/full readout must actually be full: the 8-item cap hid the fifth tab's label
-  // and left tapping by coordinate as the only way to reach it (field issue #9).
-  const labels = full ? allLabels : allLabels.slice(0, 8);
+    .map((e) => {
+      const base = String(e.label || e.identifier || e.id || "").trim();
+      if (!base || base.length > 60) return "";
+      const bits = [];
+      if (e.value && e.value !== base) bits.push(`="${String(e.value).slice(0, 30)}"`);
+      if (e.checked === true) bits.push("(checked)");
+      if (e.enabled === false || e.isEnabled === false || e.disabled === true) bits.push("(disabled)");
+      return bits.length ? `${base} ${bits.join(" ")}` : base;
+    })
+    .filter(Boolean);
+  const labels = full ? allLabels : allLabels.slice(0, 24);
   const L = [`🌳 Read screen **${screenTitle || "Unknown"}** — ${els.length} elements (${elementBreakdown(els)})`];
-  // A silently cut list reads as complete; say when it isn't.
   if (labels.length) L.push("", "**Controls:** " + labels.map((l) => `\`${l}\``).join(" · ")
     + (allLabels.length > labels.length ? ` · … and ${allLabels.length - labels.length} more` : ""));
   return L.join("\n");
@@ -2074,7 +2503,7 @@ export async function runQaMacos({ appPath, maxActions, timeout, testEmail, test
   return { structured, text };
 }
 
-export async function runQaIos({ bundleId, maxActions, timeout, args = {}, device = "", surface = "mcp", onProgress = () => {} }) {
+export async function runQaIos({ bundleId, maxActions, timeout, args = {}, device = "", surface = "mcp", onProgress = () => {}, onStatus = () => {} }) {
   const { storagePreflight } = await import("./environment-preflight.js");
   const storage = storagePreflight(capturesDir);
   if (!storage.ok) return { error: storage.message, details: { environment: "storage", storage } };
@@ -2082,8 +2511,8 @@ export async function runQaIos({ bundleId, maxActions, timeout, args = {}, devic
   if (!fs.existsSync(captureScript)) return { error: "Capture script not found", details: { captureScript } };
 
   // run_qa runs for minutes anyway — auto-boot rather than bounce the user.
-  const sim = await ensureBootedSim({ autoBoot: true, device });
-  if (sim.error) return { error: sim.error };
+  const sim = await ensureBootedSim({ autoBoot: true, device, onStatus });
+  if (sim.error) return { error: sim.error, ...(sim.details ? { details: sim.details } : {}) };
   if (!(await appInstalledOnBootedSim(bundleId))) return { error: notInstalledError(bundleId, sim.booted) };
 
   const actions = Math.max(1, Math.min(1000, asInteger(maxActions, 60)));
@@ -2096,8 +2525,14 @@ export async function runQaIos({ bundleId, maxActions, timeout, args = {}, devic
 
   const report = buildQaReport(path.join(created.path, "ocqa-markers.txt"), { platform: "ios", target: bundleId });
   if (!report) {
+    let advice = "";
+    if (selectedPhone) {
+      let output = captureStderr;
+      try { output += fs.readFileSync(path.join(created.path, "harness-output.txt"), "utf8"); } catch { /* stderr alone */ }
+      advice = (await import("./ios-device.js")).phoneFailureAdvice(output, selectedPhone.phone);
+    }
     return {
-      error: "No markers parsed from exploration (the app may not have launched)",
+      error: `No markers parsed from exploration (the app may not have launched)${advice ? `. ${advice}` : ""}`,
       details: { capture: { id: created.id, relativePath: created.relativePath } },
     };
   }
@@ -2318,6 +2753,7 @@ export async function runExploreTarget({
   surface = "cli",
   onProgress = () => {},
   onStatus = () => {},
+  device = "",
 } = {}) {
   let root;
   try { root = fs.realpathSync(path.resolve(projectDir || process.cwd())); }
@@ -2382,10 +2818,10 @@ export async function runExploreTarget({
   const scheme = selected.build?.scheme || selected.build?.proposedScheme || "";
   const configuration = selected.build?.configuration || "Debug";
   onStatus(`Building and installing the iOS app${scheme ? ` (scheme ${scheme})` : ""}…`);
-  const resolved = await resolveAppTarget(root, { cwd: root, onStatus, scheme, configuration });
+  const resolved = await resolveAppTarget(root, { cwd: root, onStatus, scheme, configuration, device });
   if (resolved.error) return resolved;
   if (resolved.via) onStatus(`Target ${resolved.bundleId} — ${resolved.via}`);
-  return runQaIos({ bundleId: resolved.bundleId, maxActions, timeout, args: { testEmail, testPassword, baselineFindings, appLaunchArgs, appLaunchEnv }, surface, onProgress });
+  return runQaIos({ bundleId: resolved.bundleId, maxActions, timeout, args: { testEmail, testPassword, baselineFindings, appLaunchArgs, appLaunchEnv }, device, surface, onProgress, onStatus });
 }
 
 function openLocalPort() {
@@ -2722,7 +3158,7 @@ export const TOOLS = [
         platform: { ...PLATFORM, description: "goal: optional when no session is active" },
         clearData: { type: "boolean", default: true, description: "Android: clear app data before launch" },
         watch: { type: "boolean", default: false, description: "Web: show Tapp's controlled Chromium window and a cursor/HUD" },
-        device: { type: "string", description: "Web: Playwright device profile, e.g. \"iPhone 13\". iOS: simulator name or UDID — required when more than one simulator is booted (TAPP_UDID is the environment default)" },
+        device: { type: "string", description: "Web: Playwright device profile, e.g. \"iPhone 13\". iOS: simulator name or UDID — required when more than one simulator is booted (TAPP_UDID is the environment default) — or \"phone\" (or the phone's name/UDID) for a real iPhone connected to this Mac; tapp_doctor lists its setup steps" },
         viewport: { type: "string", description: "Web: viewport WIDTHxHEIGHT, e.g. \"390x844\"" },
         maxActions: { type: "integer", minimum: 1, maximum: 1000, default: 60, description: "Exploration action budget" },
         timeout: { type: "integer", minimum: 30, maximum: 3600, default: 600, description: "Max wall-clock seconds" },
@@ -2744,7 +3180,7 @@ export const TOOLS = [
     title: "See one screen",
     description:
       "The fast way (seconds) to SEE the app: with appBundleId/androidAppId it launches the installed app fresh and returns a screenshot " +
-      "plus the accessibility tree of the screen it lands on; with no target it photographs whatever is on the booted simulator right now " +
+      "plus the accessibility tree of the screen it lands on; with url it looks at one web page; with none of these it photographs whatever is on the booted simulator right now " +
       "(tree:true returns the accessibility tree instead). No exploration, no findings. Use appLaunchArgs/appLaunchEnv for a login bypass " +
       "or backend override. For a screen reached by signing in or several taps, use tapp_session. " +
       "Pass `capture` (an id, a path, or \"latest\") to read a finished run instead of a live app: its screens with the moment each " +
@@ -2776,7 +3212,10 @@ export const TOOLS = [
       "`flow` ({name, app|url, steps:[{tap:X},{type:{field,value}},{wait_for:S},{assert_screen:S},{assert_exists:X},…]}), taskPath " +
       "(.tapp/tasks/*.yml, compiled then replayed), contractPath (.tapp/contracts/*.contract.ts), or scenarioPath / inline `scenario` " +
       "(multi-actor, web). A failed assertion fails the run and is reported like a finding. $TEST_EMAIL/$TEST_PASSWORD come from " +
-      "testEmail/testPassword or a configured `actor`. Use tapp_explore to find bugs; use this to prove a fix or guard a regression.",
+      "testEmail/testPassword or a configured `actor`. Use tapp_explore to find bugs; use this to prove a fix or guard a regression. " +
+      `Steps: ${FLOW_STEP_NAMES} (e.g. {select:{field,value}} for a dropdown, {upload:{field,file}} to choose a local file, ` +
+      "{login:{}} for a sign-in form, any step + optional:true). On web every acting step waits for its target, so a slow page needs " +
+      "no wait_for first. tapp_validate on a bad Flow lists every step with what it proves.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2797,7 +3236,7 @@ export const TOOLS = [
         testEmail: { type: "string", description: "Value for $TEST_EMAIL" },
         testPassword: { type: "string", description: "Value for $TEST_PASSWORD" },
         actor: { type: "string", description: "Configured actor; resolves $TEST_EMAIL/$TEST_PASSWORD from its env-var bindings" },
-        device: { type: "string", description: "Web: Playwright device profile. iOS: simulator name or UDID — required when more than one simulator is booted" },
+        device: { type: "string", description: "Web: Playwright device profile. iOS: simulator name or UDID — required when more than one simulator is booted — or \"phone\" for a real iPhone connected to this Mac" },
         viewport: { type: "string", description: "Web: viewport WIDTHxHEIGHT" },
       },
     },
@@ -2968,22 +3407,19 @@ export const TOOLS = [
     name: "tapp_session",
     title: "Drive the app step by step (persistent session)",
     description:
-      "A persistent interactive session: the app launches once and stays up for a tap → inspect loop. action `start` launches an installed " +
-      "iOS/Android app, an owned web URL, or the workspace's managed web target (pass `focus` to reach a named screen first); then one action " +
-      "per call: `login` (email+password or `actor` — fills, submits and verifies in one call; prefer it over manual typing), `tap` (id/label " +
-      "or x/y), `type` (text, optional id — replaces the field), `swipe`, `back`, `wait` (for id/text), `tree` (re-inspect; full:true for every " +
-      "raw element), `screenshot`; `save_flow` writes the recorded steps as a replayable Flow; `draft_flow` has a model write a Flow from `goal` " +
-      "grounded in observed screens (untrusted proposal; needs a model backend); `end` quits the app — always call it when done. One session " +
-      "at a time; starts from a cold launch, so plan a `login` first when the app gates on sign-in. Ask the user before typing into fields you have no values for.",
+      "A persistent interactive session for an iOS/Android app, an owned web URL, or a managed web target: launches once and stays up across turns. Supports concurrent multi-actor web contexts via `actor` (default 'default', reusing saved ActorStore sessions). " +
+      "Actions: `start`, `login`, `steps` (batch Flow steps in 1 call, recorded), `script` (async Playwright body `(page, context, log, tapp)` with `tapp.locate/tap/type/steps/saveFlow/request`; local only), " +
+      "`tap`, `type`, `select`, `press`, `swipe`, `back`, `open_url`, `wait`, `tree` (`full:true` for raw elements), `text`, `screenshot`, `source`, `network`, `request`, `evaluate`, " +
+      "`save_flow` (writes replayable Flow with `url:` and resets recording unless `keepRecording:true`), `reset_recording`, `draft_flow`, `end`. Same-screen acts return compact deltas plus any console/4xx/5xx anomalies.",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
         ...AUTH,
-        action: { type: "string", enum: ["start", "login", "tap", "type", "swipe", "back", "wait", "tree", "screenshot", "save_flow", "draft_flow", "end"] },
+        action: { type: "string", enum: ["start", "login", "tap", "type", "select", "press", "swipe", "back", "open_url", "wait", "tree", "text", "screenshot", "steps", "script", "source", "network", "request", "evaluate", "save_flow", "reset_recording", "draft_flow", "end"] },
         ...TARGET_PROPS,
         target: { type: "string", description: "start: managed-web target name/path when the workspace has several" },
-        device: { type: "string", description: "start: web Playwright device profile, or iOS simulator name/UDID (required when more than one simulator is booted)" },
+        device: { type: "string", description: "start: web Playwright device profile, or iOS simulator name/UDID (required when more than one simulator is booted), or \"phone\" for a real iPhone connected to this Mac" },
         viewport: { type: "string", description: "start (web): viewport WIDTHxHEIGHT" },
         clearData: { type: "boolean", default: true, description: "start (Android): clear app data" },
         testEmail: { type: "string" }, testPassword: { type: "string" },
@@ -2994,12 +3430,24 @@ export const TOOLS = [
         mapPath: { type: "string", description: "start: repository-relative UI Map; default .tapp/ui-map.json" },
         email: { type: "string", description: "login: email/username" },
         password: { type: "string", description: "login: password" },
-        actor: { type: "string", description: "login: configured actor name" },
+        actor: { type: "string", description: "actor name for login or concurrent multi-actor web sessions (default 'default')" },
         id: { type: "string", description: "tap/type/wait: accessibility id or visible/partial label" },
         x: { type: "number" }, y: { type: "number" },
         text: { type: "string", description: "type: text to type · wait: text to wait for" },
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
         timeoutMs: { type: "integer", minimum: 500, maximum: 60000, default: 5000 },
+        key: { type: "string", description: "press: key name (Enter, Tab, ArrowDown, Escape…)" },
+        times: { type: "integer", minimum: 1, maximum: 50, description: "press: repeat count" },
+        query: { type: "string", description: "text: keep lines containing this · source: regex to search the site's scripts · network: filter text" },
+        file: { type: "string", description: "source: file to read (name or end of its path, from the listing)" },
+        from: { type: "integer", minimum: 1, description: "source: first line to read" },
+        lines: { type: "integer", minimum: 1, maximum: 300, description: "source: how many lines" },
+        all: { type: "boolean", description: "network: every recorded request, not only new ones" },
+        method: { type: "string", description: "request: HTTP method (default GET)" },
+        body: { description: "request: JSON object or raw string body" },
+        headers: { type: "object", additionalProperties: { type: "string" }, description: "request: extra headers" },
+        script: { type: "string", description: "evaluate: JS expression/body · script: async Playwright body using (page, context, log, tapp) — tapp provides locate/tap/type/steps/saveFlow/snapshot/text/request" },
+        steps: { type: "array", items: { type: "object" }, description: "steps: journey steps in the Flow vocabulary (tapp_run's), run in this session in one call" },
         full: { type: "boolean", default: false, description: "tree: complete raw element list with frames" },
         label: { type: "string", description: "screenshot: optional label" },
         name: { type: "string", description: "save_flow: human name for the Flow" },
@@ -3222,6 +3670,21 @@ async function handleTool(name, args = {}) {
       },
       { check: "web", ok: web.ok, value: web.value, required: false },
     ];
+    // A real iPhone: the same checked step list `tapp doctor` prints, so an agent asked "how do I
+    // test on my phone?" answers with the step this machine is actually on, not a generic list.
+    let iphone = null;
+    if (process.platform === "darwin" && xcodebuildVersion.code === 0) {
+      const dev = await import("./ios-device.js");
+      const readiness = await dev.iphoneReadiness({ home: phoneHome(), xcode: (xcodebuildVersion.stdout || "").split("\n")[0] || "Xcode" });
+      const next = dev.nextIphoneStep(readiness.steps);
+      iphone = { ready: !next, phone: readiness.phone ? { name: readiness.phone.name, model: readiness.phone.model, os: readiness.phone.os } : null, team: readiness.team?.id || null, steps: readiness.steps, next };
+      platformChecks.push({
+        check: "iPhone",
+        ok: !next,
+        value: !next ? `${readiness.phone.name} ready — pass device "phone"` : `${next.text}. Next${next.who === "tapp" ? " (tapp does it: `npx -y @aarwitz/tapp@latest doctor --fix`, or start a run with device \"phone\")" : ""}: ${next.fix}`,
+        required: false,
+      });
+    }
     const checks = [...coreChecks, ...platformChecks];
     const ready = coreChecks.every((check) => check.ok) && platformChecks.some((check) => check.ok);
     const L = [`### ${ready ? "🩺 Tapp ready" : "⚠️ Tapp needs a platform runtime"}`, ""];
@@ -3230,7 +3693,11 @@ async function handleTool(name, args = {}) {
       L.push(`- ${icon} **${c.check}** — ${String(c.value).split("\n")[0] || "—"}`);
     }
     if (!ready) L.push("", "Run `npx -y @aarwitz/tapp@latest doctor` in the application repository for exact remediation.");
-    return richResult(L.join("\n"), { ok: ready, workspaceRoot, checks, platforms: Object.fromEntries(platformChecks.map((check) => [check.check.toLowerCase(), check.ok])) });
+    if (iphone && !iphone.ready && iphone.phone) {
+      L.push("", "**iPhone steps** (each checked on this machine):");
+      for (const step of iphone.steps) L.push(`- ${step.ok ? "✅" : "⬜"} ${step.text}${step.ok ? "" : ` — ${step.fix}`}`);
+    }
+    return richResult(L.join("\n"), { ok: ready, workspaceRoot, checks, platforms: Object.fromEntries(platformChecks.map((check) => [check.check.toLowerCase(), check.ok])), ...(iphone ? { iphone } : {}) });
   }
 
   if (name === "tapp_build") {
@@ -4072,20 +4539,41 @@ async function handleTool(name, args = {}) {
     const runEnv = { ...process.env, FLOW_LOG: flowLog, TAPP_FLOW_EVIDENCE_DIR: evidenceDir };
     if (isNonEmptyString(args.testEmail)) runEnv.OCQA_TEST_EMAIL = args.testEmail.trim();
     if (isNonEmptyString(args.testPassword)) runEnv.OCQA_TEST_PASSWORD = args.testPassword.trim();
-    if (isNonEmptyString(args.actor)) {
+    let storageStatePath = "";
+    const resolvedActorName = isNonEmptyString(args.actor) ? args.actor.trim() : isNonEmptyString(parsedFlow.actor) ? parsedFlow.actor.trim() : "";
+    if (resolvedActorName) {
       const { readProjectConfig } = await import("./project-config.js");
       const loaded = readProjectConfig(workspaceRoot);
       if (loaded.errors.length) return errorResult(`Invalid ${loaded.relativePath}: ${loaded.errors.join("; ")}`);
-      const actor = loaded.config.actors?.[args.actor.trim()];
-      if (!actor) return errorResult(`Actor '${args.actor.trim()}' is not configured in ${loaded.relativePath}`, { hint: "Configure it with tapp_plan (action actor_set) / tapp actor set first" });
-      // Actors store env-var NAMES only; resolve values here. Explicit testEmail/testPassword win.
-      for (const [credential, argName, envKey] of [["email", "testEmail", "OCQA_TEST_EMAIL"], ["password", "testPassword", "OCQA_TEST_PASSWORD"]]) {
-        if (isNonEmptyString(args[argName])) continue;
-        const binding = actor.credentials?.[credential];
-        if (!binding) continue;
-        const value = process.env[binding.env];
-        if (!value) return errorResult(`Actor '${args.actor.trim()}' binds ${credential} to $${binding.env}, but that environment variable is not set in the MCP server's environment.`);
-        runEnv[envKey] = value;
+      const actor = loaded.config.actors?.[resolvedActorName];
+      if (actor) {
+        // Actors store env-var NAMES only; resolve values here. Explicit testEmail/testPassword win.
+        for (const [credential, argName, envKey] of [["email", "testEmail", "OCQA_TEST_EMAIL"], ["password", "testPassword", "OCQA_TEST_PASSWORD"]]) {
+          if (isNonEmptyString(args[argName])) continue;
+          const binding = actor.credentials?.[credential];
+          if (!binding) continue;
+          const value = process.env[binding.env];
+          if (!value) return errorResult(`Actor '${resolvedActorName}' binds ${credential} to $${binding.env}, but that environment variable is not set in the MCP server's environment.`);
+          runEnv[envKey] = value;
+        }
+      }
+      // Fall back to encrypted ActorStore (storageState + saved credentials) on web when not configured in project.json or to reuse a signed-in session.
+      const flowTargetUrl = isNonEmptyString(args.url) ? args.url.trim() : (parsedFlow.url || "");
+      let stored = null;
+      if (platform === "web" && flowTargetUrl) {
+        try {
+          const { ActorStore } = await import("./actor-store.js");
+          stored = new ActorStore().read(flowTargetUrl, resolvedActorName);
+        } catch {}
+      }
+      if (!actor && !stored && isNonEmptyString(args.actor)) {
+        return errorResult(`Actor '${resolvedActorName}' is not configured in ${loaded.relativePath}`, { hint: "Configure it with tapp_plan (action actor_set) / tapp actor set first" });
+      }
+      if (stored?.credentials?.email && !runEnv.OCQA_TEST_EMAIL) runEnv.OCQA_TEST_EMAIL = stored.credentials.email;
+      if (stored?.credentials?.password && !runEnv.OCQA_TEST_PASSWORD) runEnv.OCQA_TEST_PASSWORD = stored.credentials.password;
+      if (stored?.session) {
+        storageStatePath = path.join(os.tmpdir(), `tapp-flow-state-${flowToken}.json`);
+        fs.writeFileSync(storageStatePath, JSON.stringify(stored.session), { mode: 0o600 });
       }
     }
     let run = { stdout: "", stderr: "", code: 0 };
@@ -4097,14 +4585,21 @@ async function handleTool(name, args = {}) {
           url: isNonEmptyString(args.url) ? args.url.trim() : undefined,
           logPath: flowLog,
           screenshotDir: evidenceDir,
+          ...(storageStatePath ? { storageStatePath } : {}),
+          variables: {
+            ...(runEnv.OCQA_TEST_EMAIL ? { TEST_EMAIL: runEnv.OCQA_TEST_EMAIL } : {}),
+            ...(runEnv.OCQA_TEST_PASSWORD ? { TEST_PASSWORD: runEnv.OCQA_TEST_PASSWORD } : {}),
+          },
           // Opt-in, matching scripts/run-web-flow.js rather than inventing a second convention.
           ...(process.env.TAPP_FLOW_RECORD_VIDEO === "1" ? { recordVideoDir: evidenceDir } : {}),
           device: isNonEmptyString(args.device) ? args.device.trim() : "",
           viewport: isNonEmptyString(args.viewport) ? args.viewport.trim() : "",
         });
-        run = { ...run, code: result.passed ? 0 : 1, evidenceDir };
+        run = { ...run, code: result.blocked ? 3 : result.passed ? 0 : 1, evidenceDir };
       } catch (error) {
         return errorResult("Web Flow failed to start", { detail: error.message || String(error) });
+      } finally {
+        if (storageStatePath) { try { fs.rmSync(storageStatePath, { force: true }); } catch {} }
       }
     } else if (platform === "ios") {
       const cmdArgs = [path.join(scriptsDir, "run-flow.sh"), flowFile];
@@ -4452,7 +4947,7 @@ async function handleTool(name, args = {}) {
       : android
         ? await startAndroidSession(target, { serial: args.androidSerial, apkPath: args.apkPath, clearData: args.clearData !== false, testEmail: args.testEmail, testPassword: args.testPassword })
         : web
-          ? await startWebSession(target, { testEmail:args.testEmail, testPassword:args.testPassword, device:isNonEmptyString(args.device) ? args.device.trim() : "", viewport:isNonEmptyString(args.viewport) ? args.viewport.trim() : "" })
+          ? await startWebSession(target, { testEmail:args.testEmail, testPassword:args.testPassword, device:isNonEmptyString(args.device) ? args.device.trim() : "", viewport:isNonEmptyString(args.viewport) ? args.viewport.trim() : "", actor: isNonEmptyString(args.actor) ? args.actor.trim() : "default" })
           : await startManagedWebInteractiveSession({
               projectDir:focusProjectDir,
               requestedTarget:isNonEmptyString(args.target) ? args.target.trim() : "",
@@ -4460,26 +4955,70 @@ async function handleTool(name, args = {}) {
               testPassword:args.testPassword,
             });
     if (r.error) return errorResult(r.error, r.details || {});
+function sessionMapBriefing({ projectDir, platform, target = "" } = {}) {
+  const candidates = [];
+  if (projectDir) {
+    const repoMap = existingProjectArtifactPath(projectDir, "ui-map.json");
+    if (fs.existsSync(repoMap)) candidates.push(repoMap);
+  }
+  try {
+    const recent = listProjectCaptures(projectDir || workspaceRoot, 10);
+    for (const run of recent) {
+      const captureMap = path.join(run.path, "ui-map.json");
+      if (fs.existsSync(captureMap)) { candidates.push(captureMap); break; }
+    }
+  } catch {}
+  for (const mapFile of candidates) {
+    try {
+      const map = JSON.parse(fs.readFileSync(mapFile, "utf8"));
+      const nodes = (map?.nodes || []).filter((n) => !platform || !(n.platforms || []).length || n.platforms.includes(platform));
+      if (!nodes.length) continue;
+      const routes = nodes.slice(0, 16).map((n) => {
+        const route = (n.routes || []).find((r) => r.platform === "web")?.path || "";
+        return route ? `${n.name} (${route})` : n.name;
+      });
+      const more = nodes.length > routes.length ? ` …+${nodes.length - routes.length} more` : "";
+      const text = `🗺️ Known UI Map (${nodes.length} screens, ${(map.edges || []).length} transitions): ${routes.join(" · ")}${more}`;
+      return { text, mapPath: mapFile, nodeCount: nodes.length, knownScreens: routes };
+    } catch {}
+  }
+  return null;
+}
+
     if (managedWeb) target = r.url || r.managedRuntime?.url || target;
     let focused = null;
     if (isNonEmptyString(args.focus)) {
       try {
-        focused = await focusInteractiveSession({ projectDir:focusProjectDir, query:args.focus.trim(), platform:ios ? "ios" : android ? "android" : "web", mapPath:isNonEmptyString(args.mapPath) ? args.mapPath.trim() : "" });
+        // Authenticate before focusing when credentials were supplied and the app opened on a login wall.
+        if (activeSession?.platform === "web" && activeSession.creds?.email && activeSession.creds?.password) {
+          const hasPw = await activeSession.page?.locator("input[type=password]:visible").count().catch(() => 0);
+          if (hasPw > 0) await sessionAct({ action: "login" });
+        }
+        const briefing = sessionMapBriefing({ projectDir: focusProjectDir, platform: ios ? "ios" : android ? "android" : "web", target });
+        focused = await focusInteractiveSession({
+          projectDir: focusProjectDir,
+          query: args.focus.trim(),
+          platform: ios ? "ios" : android ? "android" : "web",
+          mapPath: isNonEmptyString(args.mapPath) ? args.mapPath.trim() : (briefing?.mapPath || ""),
+        });
       } catch (error) {
         await endSession();
         return errorResult("Could not focus the requested UI surface", { detail:error.message || String(error) });
       }
     }
     const platformLabel = ios ? "iOS" : android ? "Android" : "web";
-    const screen = agentScreenProjection(focused || r);
+    const mapBrief = sessionMapBriefing({ projectDir: focusProjectDir, platform: ios ? "ios" : android ? "android" : "web", target });
+    const screen = projectSessionScreen(activeSession, focused || r, { forceFull: true });
+    const briefLine = mapBrief ? `\n\n${mapBrief.text}` : "";
     const text = focused
-      ? `🎬 Session started — \`${target}\` (${platformLabel})\n\n${(await import("./focused-navigation.js")).focusedTargetSummary(focused)}\n\n${formatScreen(screen.screenTitle, screen.elements)}`
-      : `🎬 Session started — \`${target}\` (${platformLabel})\n\n${formatScreen(screen.screenTitle, screen.elements)}\n\nDrive it with \`tapp_explore (goal)\` for a named destination, or \`tapp_session\` for one action.`;
+      ? `🎬 Session started — \`${target}\` (${platformLabel})\n\n${(await import("./focused-navigation.js")).focusedTargetSummary(focused)}\n\n${formatScreen(screen.screenTitle, screen.elements)}${briefLine}`
+      : `🎬 Session started — \`${target}\` (${platformLabel})\n\n${formatScreen(screen.screenTitle, screen.elements)}${briefLine}\n\nDrive it with \`tapp_session\` (\`steps\`, \`script\`, or individual acts) or \`tapp_explore (goal)\`.`;
     // Return the final focused screen once. Previously this duplicated the complete native tree
     // inside `focus` and at top level, and retained the pre-focus web URL at top level.
+    const { elements: _rawStartEls, ...rMeta } = r;
     const structured = focused
-      ? { ok:true, platform:ios ? "ios" : android ? "android" : "web", ...screen, focus:focusMetadata(focused) }
-      : { ...r, ...screen };
+      ? { ok:true, platform:ios ? "ios" : android ? "android" : "web", ...screen, focus:focusMetadata(focused), ...(mapBrief ? { knownScreens: mapBrief.knownScreens } : {}) }
+      : { ...rMeta, ...screen, ...(mapBrief ? { knownScreens: mapBrief.knownScreens } : {}) };
     const result = richResult(text, structured);
     if (focused?.execution?.status === "failed") result.isError = true;
     return result;
@@ -4512,7 +5051,7 @@ async function handleTool(name, args = {}) {
     const unauthorized = ensureAuthorized(args);
     if (unauthorized) return unauthorized;
     const action = isNonEmptyString(args.action) ? args.action.trim().toLowerCase() : "";
-    const allowed = new Set(["tap", "type", "swipe", "back", "wait", "tree", "screenshot", "login"]);
+    const allowed = new Set(["tap", "type", "swipe", "back", "wait", "tree", "screenshot", "login", "open_url", "select", "press", "steps", ...WEB_INSPECT_ACTIONS]);
     if (!allowed.has(action)) return errorResult("Invalid action", { allowed: Array.from(allowed), received: args.action ?? null });
     const cmd = { action };
     if (isNonEmptyString(args.id)) cmd.id = args.id.trim();
@@ -4521,6 +5060,12 @@ async function handleTool(name, args = {}) {
     if (typeof args.text === "string") cmd.text = args.text;
     if (isNonEmptyString(args.direction)) cmd.direction = args.direction.trim();
     if (isNonEmptyString(args.label)) cmd.label = args.label.trim();
+    for (const key of ["url", "query", "file", "method", "script", "key"]) if (isNonEmptyString(args[key])) cmd[key] = args[key].trim();
+    for (const key of ["from", "lines", "times"]) if (args[key] !== undefined && args[key] !== null && args[key] !== "" && Number.isFinite(Number(args[key]))) cmd[key] = Number(args[key]);
+    if (args.all === true) cmd.all = true;
+    if (args.body !== undefined) cmd.body = args.body;
+    if (Array.isArray(args.steps)) cmd.steps = args.steps;
+    if (args.headers && typeof args.headers === "object") cmd.headers = args.headers;
     if (action === "login") {
       if (isNonEmptyString(args.email)) cmd.email = args.email.trim();
       if (isNonEmptyString(args.password)) cmd.password = args.password;
@@ -4532,26 +5077,76 @@ async function handleTool(name, args = {}) {
       }
     }
     if (action === "wait") cmd.timeoutMs = Math.max(500, Math.min(60_000, asInteger(args.timeoutMs, 5000)));
-    const r = await sessionAct(cmd);
+    let reqSession = activeSession;
+    if (isNonEmptyString(args.actor)) {
+      const resolved = resolveActorSession(args.actor);
+      if (resolved) reqSession = resolved;
+      else if (action !== "login") return errorResult(`No active session for actor '${args.actor.trim()}'. Start it with tapp_session { action: "start", actor: "${args.actor.trim()}", url: "..." }.`);
+    }
+    const r = await sessionAct(cmd, reqSession);
     if (r.error) return errorResult(r.error);
+    const actorTag = reqSession?.actor && reqSession.actor !== "default" ? reqSession.actor : undefined;
+    const anomalies = drainSessionDiagnostics(reqSession?.diagnostics);
+    const anomalyNote = anomalies.length ? `\n\n⚠️ Since last act: ${anomalies.join(" · ")}` : "";
     // Action-word recap: what was done → where we are now.
-    const tgt = cmd.id || cmd.label || cmd.text || cmd.direction || "";
-    const verb = { tap: "👆 Tapped", type: "⌨️ Typed", swipe: "↔️ Swiped", back: "◀️ Went back", wait: "⏳ Waited for", tree: "🌳 Inspected", screenshot: "📸 Captured", login: "🔐 Signed in" }[action] || action;
+    if (WEB_INSPECT_ACTIONS.includes(action)) {
+      const what = { source: cmd.file ? `📜 Read \`${cmd.file}\`` : cmd.query ? `📜 Searched the site's code for \`${cmd.query}\`` : "📜 The site's code", network: "📡 Network", text: cmd.query ? `📄 Page text with \`${cmd.query}\`` : "📄 Page text", request: `📨 ${String(cmd.method || "GET").toUpperCase()} \`${cmd.url}\``, script: "🎭 Ran a script", evaluate: "🧪 Evaluated in the page" }[action];
+      const body = r.status === "ok" ? String(r.data ?? "") : `⚠️ ${r.status}${r.detail ? ` — ${r.detail}` : ""}${r.data ? `\n\nBefore it stopped:\n${r.data}` : ""}`;
+      // Return inspect output once in content[0].text (no duplicate structuredContent.data).
+      const out = { content: [{ type: "text", text: `${what}${actorTag ? ` [${actorTag}]` : ""}\n\n${body}${anomalyNote}\n\n(on **${r.screenTitle || "Unknown"}** · ${r.url || ""})` }] };
+      if (r.status !== "ok") out.isError = true;
+      return out;
+    }
+    if (action === "steps") {
+      const okRun = r.status === "ok";
+      const screen = projectSessionScreen(reqSession, r);
+      const removedNote = screen.removedCount ? `, ${screen.removedCount} removed` : "";
+      const screenSummary = screen.delta
+        ? `🌳 On **${screen.screenTitle || "Unknown"}** — ${screen.elements.length} changed${removedNote} (${screen.unchangedCount} unchanged)` + (screen.elements.length ? `\n\n${formatScreen(screen.screenTitle, screen.elements)}` : "")
+        : formatScreen(screen.screenTitle, screen.elements);
+      const out = richResult(
+        `🧩 Ran ${cmd.steps.length} step(s)${actorTag ? ` [${actorTag}]` : ""} — ${okRun ? "all passed" : r.status === "usage" ? `⚠️ ${r.detail}` : "⚠️ stopped at the first failure"}\n\n${r.data || ""}${anomalyNote}\n\nNow on **${r.screenTitle || "Unknown"}** · ${r.url || ""}\n\n${screenSummary}` + (typeof r.recordedSteps === "number" ? `\n\n🔴 Recording — ${r.recordedSteps} step(s).` : ""),
+        { status: r.status, detail: r.detail, data: r.data, recordedSteps: r.recordedSteps, ...(actorTag ? { actor: actorTag } : {}), ...screen, ...(anomalies.length ? { anomalies } : {}) },
+      );
+      if (!okRun) out.isError = true;
+      return out;
+    }
+    const tgt = cmd.id || cmd.label || cmd.url || cmd.key || cmd.text || cmd.direction || "";
+    const verb = { tap: "👆 Tapped", type: "⌨️ Typed", swipe: "↔️ Swiped", back: "◀️ Went back", open_url: "🔗 Opened", select: "🔽 Chose in", press: "⌨️ Pressed", wait: "⏳ Waited for", tree: "🌳 Inspected", screenshot: "📸 Captured", login: "🔐 Signed in" }[action] || action;
     const ok = r.status === "ok";
     // For `type`, say WHERE the text landed and never echo the text itself (it may be a password).
-    const did = action === "type"
+    const did = r.status === "refused"
+      ? `🚫 Did not press \`${tgt || "that control"}\``
+      : action === "type"
       ? ok ? `⌨️ Typed into \`${r.typedInto || cmd.id || "focused field"}\`` : `⌨️ Type \`${cmd.id || "?"}\``
       : action === "login"
       ? ok ? "🔐 Signed in" : "🔐 Sign-in"
       : tgt ? `${verb} \`${tgt}\`` : verb;
     const detailNote = !ok && r.detail ? ` — ${r.detail}` : "";
-    const head = `${did} — ${ok ? "ok" : `⚠️ ${r.status}${detailNote}`} → now on **${r.screenTitle || "Unknown"}**`;
+    const head = `${did}${actorTag ? ` [${actorTag}]` : ""} — ${ok ? "ok" : `⚠️ ${r.status}${detailNote}`} → now on **${r.screenTitle || "Unknown"}**`;
     const rec = typeof r.recordedSteps === "number" ? `\n\n🔴 Recording — ${r.recordedSteps} step(s). \`tapp_session (action save_flow)\` to keep it as a test.` : "";
+    if (action === "screenshot") {
+      const result = richResult(`${head}${anomalyNote}${rec}`, { status: r.status, detail: r.detail, screenTitle: r.screenTitle, url: r.url || "", recordedSteps: r.recordedSteps, ...(actorTag ? { actor: actorTag } : {}), ...(anomalies.length ? { anomalies } : {}) });
+      if (reqSession?.platform === "web" && reqSession.page) {
+        const image = await reqSession.page.screenshot({ type: "jpeg", quality: 70 }).catch(() => null);
+        if (image) result.content.push({ type: "image", data: image.toString("base64"), mimeType: "image/jpeg" });
+      } else {
+        const frame = await captureInteractiveSessionFrame(700, reqSession).catch(() => null);
+        if (frame?.data) result.content.push({ type: "image", data: frame.data, mimeType: frame.mimeType || "image/jpeg" });
+      }
+      if (!ok) result.isError = true;
+      return result;
+    }
     // `verbose` is the documented spelling (SESSION_ACT_ARGS.tree); `full` is the original.
     // Accepting only `full` meant the documented flag silently did nothing (field issue #9).
     const fullTree = action === "tree" && (args.full === true || args.verbose === true || cmd.verbose === true || cmd.full === true);
-    const screen = agentScreenProjection(r, { full: fullTree });
-    const result = richResult(head + "\n\n" + formatScreen(screen.screenTitle, screen.elements, { full: fullTree }) + rec, { ...r, ...screen });
+    const screen = projectSessionScreen(reqSession, r, { full: fullTree, forceFull: action === "tree" });
+    const removedNote = screen.removedCount ? `, ${screen.removedCount} removed (${(screen.removed || []).slice(0, 6).join(", ")})` : "";
+    const screenText = screen.delta
+      ? `🌳 On **${screen.screenTitle || "Unknown"}** — ${screen.elements.length} changed${removedNote} (${screen.unchangedCount} unchanged)` + (screen.elements.length ? `\n\n${formatScreen(screen.screenTitle, screen.elements, { full: fullTree })}` : "")
+      : formatScreen(screen.screenTitle, screen.elements, { full: fullTree });
+    const { elements: _rawElements, ...meta } = r;
+    const result = richResult(head + anomalyNote + "\n\n" + screenText + rec, { ...meta, ...(actorTag ? { actor: actorTag } : {}), ...screen, ...(anomalies.length ? { anomalies } : {}) });
     if (!ok) result.isError = true;
     return result;
   }
@@ -4560,8 +5155,16 @@ async function handleTool(name, args = {}) {
     const unauthorized = ensureAuthorized(args);
     if (unauthorized) return unauthorized;
     try {
-      const saved = await saveInteractiveSessionFlow({ projectDir:workspaceRoot, name:args.name, addFinalAssertion:args.addFinalAssertion !== false, replace:args.replace === true });
-      const text = `💾 Saved flow **${saved.flow.name}** → \`${saved.path}\` (${saved.flow.steps.length} steps)\n\n\`\`\`yaml\n${saved.yaml}\n\`\`\`\n\nReplay it anytime: \`tapp_run\` with \`flowPath: "${saved.path}"\`.`;
+      const saved = await saveInteractiveSessionFlow({
+        projectDir: workspaceRoot,
+        name: args.name,
+        actor: isNonEmptyString(args.actor) ? args.actor.trim() : "",
+        url: isNonEmptyString(args.url) ? args.url.trim() : "",
+        addFinalAssertion: args.addFinalAssertion !== false,
+        replace: args.replace === true,
+        clearRecording: args.keepRecording !== true,
+      });
+      const text = `💾 Saved flow **${saved.flow.name}** → \`${saved.path}\` (${saved.flow.steps.length} steps; recording cleared for next journey)\n\n\`\`\`yaml\n${saved.yaml}\n\`\`\`\n\nReplay it anytime: \`tapp_run\` with \`flowPath: "${saved.path}"\`.`;
       return richResult(text, { path:saved.path, flow:saved.flow });
     } catch (error) {
       return errorResult(error.message || String(error), error.code ? { code:error.code } : {});
@@ -4571,10 +5174,18 @@ async function handleTool(name, args = {}) {
   if (name === "tapp_session_end") {
     const unauthorized = ensureAuthorized(args);
     if (unauthorized) return unauthorized;
-    const recorded = activeSession && activeSession.recording ? activeSession.recording.length : 0;
-    await endSession();
+    const targetActor = isNonEmptyString(args.actor) ? args.actor.trim() : "";
+    let recorded = 0;
+    if (targetActor) {
+      const s = resolveActorSession(targetActor);
+      recorded = s && s.recording ? s.recording.length : 0;
+    } else {
+      const all = new Set([...activeSessions.values(), ...(activeSession ? [activeSession] : [])]);
+      for (const s of all) if (s?.recording) recorded += s.recording.length;
+    }
+    await endSession(targetActor);
     const hint = recorded > 0 ? ` (${recorded} recorded step(s) discarded — use tapp_session (action save_flow) before ending to keep them)` : "";
-    return richResult(`🏁 Session ended.${hint}`, { ok: true, recordedStepsDiscarded: recorded });
+    return richResult(`🏁 Session ended.${hint}`, { ok: true, recordedStepsDiscarded: recorded, ...(targetActor ? { actor: targetActor } : {}) });
   }
 
   return errorResult(`Unknown tool: ${name}`);
@@ -4632,7 +5243,11 @@ async function validateArtifactTool(args) {
       try { flow = loadFlowFile(flowFile); } catch (error) { return errorResult("Could not load Flow", { detail: error.message || String(error) }); }
     }
     const errors = validateFlowSteps(flow, v.platform || undefined);
-    if (errors.length) return errorResult(`Flow has ${errors.length} invalid step(s)`, { errors, flow: flow.name });
+    if (errors.length) {
+      const result = errorResult(`Flow has ${errors.length} invalid step(s)`, { errors, flow: flow.name, steps: FLOW_ACTIONS });
+      result.content[0].text += `\n${errors.map((e) => `- ${e}`).join("\n")}\n\nValid steps:\n${flowVocabularyText()}`;
+      return result;
+    }
     return richResult(`✅ Valid Flow — ${flow.name || "unnamed"} · ${(flow.steps || []).length} steps`, { ok: true, flow: flow.name, steps: (flow.steps || []).length });
   }
   if (v.scenario || isNonEmptyString(v.scenarioPath)) {
@@ -4694,12 +5309,25 @@ export async function routePublicTool(name, args = {}) {
       // A capture is a target like any other; the screen is recorded rather than live.
       if (isNonEmptyString(rest.capture)) return lookAtCapture(rest);
       if (isNonEmptyString(rest.url)) return lookAtWebPage({ ...rest, tree: tree === true });
-      if (isNonEmptyString(rest.appBundleId) || isNonEmptyString(rest.androidAppId)) return handleTool("tapp_open_app", rest);
+      // An address in a field tapp_look does not have must not fall through to "photograph the
+      // booted simulator": an agent once passed the live site as `target` and got an unrelated
+      // iOS app back. Say which field it meant instead of answering a different question.
+      const stray = Object.entries(rest).find(([key, value]) => !["url", "capture"].includes(key) && typeof value === "string" && /^https?:\/\//i.test(value));
+      if (stray) return errorResult(`tapp_look takes a web page as \`url\`, not \`${stray[0]}\`: { "url": "${stray[1]}" }`);
+      if (isNonEmptyString(rest.appBundleId) || isNonEmptyString(rest.androidAppId)) {
+        return handleTool(tree === true ? "tapp_ui_tree" : "tapp_open_app", rest);
+      }
+      if (tree === true && activeSession && !activeSession.ended) {
+        return handleTool("tapp_session_act", { ...rest, action: "tree" });
+      }
       return handleTool(tree === true ? "tapp_ui_tree" : "tapp_screenshot", rest);
     }
     case "tapp_run": {
       if (isNonEmptyString(rest.journey)) return handleTool("tapp_journey_run", rest);
-      if (rest.flow || isNonEmptyString(rest.flowPath)) return handleTool("tapp_flow_run", rest);
+      if (rest.flow || isNonEmptyString(rest.flowPath) || isNonEmptyString(rest.path)) {
+        const { path: aliasPath, ...flowRest } = rest;
+        return handleTool("tapp_flow_run", { ...flowRest, ...(flowRest.flowPath ? {} : aliasPath ? { flowPath: aliasPath } : {}) });
+      }
       if (rest.scenario || isNonEmptyString(rest.scenarioPath)) return handleTool("tapp_scenario_run", rest);
       if (isNonEmptyString(rest.contractPath)) return handleTool("tapp_release_contract", { ...rest, operation: "run" });
       if (isNonEmptyString(rest.taskPath)) {
@@ -4713,7 +5341,7 @@ export async function routePublicTool(name, args = {}) {
     case "tapp_validate":
       return validateArtifactTool(rest);
     case "tapp_plan": {
-      const op = action || "read";
+      const op = action === "show" ? "read" : action === "actor" ? "actor_read" : (action || "read");
       if (op === "pr" || op === "adopt") return handleTool("tapp_pr_plan", { ...rest, operation: op === "pr" ? "plan" : "adopt" });
       if (op === "actor_read" || op === "actor_set") return handleTool("tapp_actor_config", { ...rest, operation: op === "actor_set" ? "set" : "read" });
       return handleTool("tapp_release_plan", { ...rest, operation: op });
@@ -4730,14 +5358,25 @@ export async function routePublicTool(name, args = {}) {
       if (action === "start") return handleTool("tapp_session_start", rest);
       if (action === "end") return handleTool("tapp_session_end", rest);
       if (action === "save_flow") return handleTool("tapp_flow_save", rest);
+      if (action === "reset_recording") {
+        const targetSession = isNonEmptyString(rest.actor) ? resolveActorSession(rest.actor) : activeSession;
+        if (!targetSession || targetSession.ended) return errorResult("No active session.");
+        const dropped = targetSession.recording?.length || 0;
+        targetSession.recording = [];
+        if (targetSession.platform === "web" && targetSession.page) {
+          try { targetSession.startUrl = targetSession.page.url(); } catch {}
+        }
+        return richResult(`🧹 Cleared ${dropped} recorded step(s). Ready to record a fresh journey.`, { ok: true, cleared: dropped, ...(targetSession.actor && targetSession.actor !== "default" ? { actor: targetSession.actor } : {}) });
+      }
       if (action === "draft_flow") return handleTool("tapp_flow_generate", { ...rest, goal });
       return handleTool("tapp_session_act", { ...rest, action: action || "tree" });
     }
     case "tapp_build": {
-      if (action === "simulators") return handleTool("tapp_list_simulators", rest);
+      if (action === "simulators" || action === "list_simulators") return handleTool("tapp_list_simulators", rest);
       if (action === "boot") return handleTool("tapp_boot_simulator", rest);
       if (action === "install") return handleTool("tapp_install_app", rest);
-      return handleTool("tapp_build", rest);
+      if (!action || action === "build") return handleTool("tapp_build", rest);
+      return errorResult(`Unknown tapp_build action '${action}'. Accepted: build, install, simulators, boot.`);
     }
     case "tapp_doctor":
       return handleTool("tapp_health", rest);
@@ -4765,6 +5404,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 
 export async function startMcpServer() {
+  const cleanup = () => { endSession().catch(() => {}); };
+  process.once("SIGINT", () => { endSession().finally(() => process.exit(0)); });
+  process.once("SIGTERM", () => { endSession().finally(() => process.exit(0)); });
+  process.stdin.once("end", cleanup);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

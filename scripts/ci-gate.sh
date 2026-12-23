@@ -169,10 +169,16 @@ NODE
   fi
   echo "Target identity: $PLATFORM:$TARGET_KEY (from .tapp/application-model.json)"
 fi
-[[ -z "$FLOWS" && -n "$TAPP_PROJECT_ARTIFACTS" && -d "$TAPP_PROJECT_ARTIFACTS/flows" ]] && FLOWS="$TAPP_PROJECT_ARTIFACTS/flows/*.yml"
+[[ -z "$FLOWS" && -n "$TAPP_PROJECT_ARTIFACTS" && -d "$TAPP_PROJECT_ARTIFACTS/flows" ]] && FLOWS="$TAPP_PROJECT_ARTIFACTS/flows"
 [[ "$PLATFORM" == "web" && -z "$SCENARIOS" && -n "$TAPP_PROJECT_ARTIFACTS" && -d "$TAPP_PROJECT_ARTIFACTS/scenarios" ]] && SCENARIOS="$TAPP_PROJECT_ARTIFACTS/scenarios/*.yml"
 [[ -z "$CONTRACTS" && -n "$TAPP_PROJECT_ARTIFACTS" && -d "$TAPP_PROJECT_ARTIFACTS/contracts" ]] && CONTRACTS="$TAPP_PROJECT_ARTIFACTS/contracts/*.contract.ts"
-[[ -z "$BASELINE" && -n "$TAPP_PROJECT_ARTIFACTS" && -f "$TAPP_PROJECT_ARTIFACTS/baseline.json" ]] && BASELINE="$TAPP_PROJECT_ARTIFACTS/baseline.json"
+if [[ -z "$BASELINE" && -n "$TAPP_PROJECT_ARTIFACTS" ]]; then
+  if [[ -n "$TARGET_KEY" ]]; then
+    TARGET_SLUG="$(printf '%s' "$TARGET_KEY" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+|-+$//g')"
+    [[ -n "$TARGET_SLUG" && -f "$TAPP_PROJECT_ARTIFACTS/baselines/$PLATFORM/$TARGET_SLUG.json" ]] && BASELINE="$TAPP_PROJECT_ARTIFACTS/baselines/$PLATFORM/$TARGET_SLUG.json"
+  fi
+  [[ -z "$BASELINE" && -f "$TAPP_PROJECT_ARTIFACTS/baseline.json" ]] && BASELINE="$TAPP_PROJECT_ARTIFACTS/baseline.json"
+fi
 [[ -z "$BASELINE" || -f "$BASELINE" ]] || { echo "❌ Baseline not found: $BASELINE" >&2; exit 2; }
 if [[ -n "$BASELINE" ]]; then
   python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$BASELINE" 2>/dev/null \
@@ -206,7 +212,15 @@ validate_json_env OCQA_LOGIN_STEPS_JSON array
 FLOW_FILES=()
 if [[ -n "$FLOWS" ]]; then
   shopt -s nullglob
-  for flow in $FLOWS; do FLOW_FILES+=("$flow"); done
+  for flow in $FLOWS; do
+    if [[ -d "$flow" ]]; then
+      while IFS= read -r nested; do
+        [[ -n "$nested" ]] && FLOW_FILES+=("$nested")
+      done < <(find "$flow" -type f \( -name '*.yml' -o -name '*.yaml' -o -name '*.json' \) | LC_ALL=C sort)
+    else
+      FLOW_FILES+=("$flow")
+    fi
+  done
   shopt -u nullglob
   if [[ "${#FLOW_FILES[@]}" -eq 0 && "$FLOWS_EXPLICIT" == true ]]; then
     echo "❌ --flows matched no files: $FLOWS" >&2

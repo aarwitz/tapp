@@ -14,24 +14,27 @@ import { BrowserWorkspaceRegistry } from "./browser-workspaces.js";
 import { selectApplicationTarget } from "./ci-setup.js";
 import { initializeProductProject, prepareProductTarget, readProductProject, runProductGate } from "./product-operations.js";
 import { readCaptureProvenance } from "./capture-provenance.js";
-import { collectShots } from "./html-report.js";
+import { collectShots, writeHtmlReport } from "./html-report.js";
 import { classifyPrompt } from "../../browser/view-model.js";
 import { JobLanes } from "./job-lanes.js";
-import { AccountStore } from "./account-store.js";
+import { browserSlots } from "./browser-slots.js";
+import { AccountStore, PLAN_TIERS } from "./account-store.js";
 import { ActorStore, hostKey } from "./actor-store.js";
 import { createMailer, signInMessage } from "./mailer.js";
 import { accessConfig, createAccessVerifier } from "./access-jwt.js";
 import { oauthProviders, oauthAuthorizeUrl, oauthEmailFromCode, isOauthProvider } from "./oauth.js";
-import { journeyFromCapture, JourneyStore, slugify } from "./journeys.js";
+import { journeyFromCapture, flowToYaml, JourneyStore, slugify } from "./journeys.js";
 import { AlertStore, alertForChange, alertMessage, brandAlertMessage, deliverAlert } from "./alerts.js";
-import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, tappMcpConfig, tappMcpServer, codexArguments, codexLines, runCodex } from "./engines.js";
+import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, startClaudeSignIn, tappMcpConfig, tappMcpServer, codexArguments, codexLines, runCodex } from "./engines.js";
 import { ChatGPTPlan } from "./chatgpt-plan.js";
-import { setupPlan, automaticSteps, runSetupStep, SETUP_STEPS } from "./machine-setup.js";
-import { mapBrand, fetchPublicPage, BrandStore, dueBrands } from "./surfaces.js";
+import { setupPlan, automaticSteps, runSetupStep, SETUP_STEPS, toolsPath } from "./machine-setup.js";
+import { detectServices, signInService, serviceSignedIn, readyServices, stopTree } from "./project-services.js";
+import { mapBrand, fetchPublicPage, pageTitle, BrandStore, dueBrands } from "./surfaces.js";
 import { publicGet } from "./public-network.js";
 import { platformStates, selfHostAnswer, PLATFORM_TARGETS, hostToolchain } from "./platforms.js";
 import { isMacosAppBundle } from "./macos-driver.js";
-import { discoverApps } from "./app-store-discovery.js";
+import { discoverApps, discoverBusinesses } from "./app-store-discovery.js";
+import { derivePersonas, deriveJourneysFromObservation, generateFirstImpressions, summarizePageDiscovery, buildLayeredFeedbackReport, formatLayeredFeedbackMarkdown } from "./personas.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const assetRoot = path.join(packageRoot, "browser");
@@ -163,9 +166,9 @@ const OAUTH_STATE_COOKIE = "tapp_oauth_state";
 // What a signed-out visitor on a public Studio may reach. Everything absent from this list is
 // refused, so a new route is private until someone deliberately opens it.
 function anonymousAllows(method, pathname) {
-  if (method === "HEAD" && pathname.startsWith("/assets/")) return true;
+  if (method === "HEAD" && (pathname.startsWith("/assets/") || pathname === "/robots.txt" || pathname === "/favicon.ico")) return true;
   if (method === "GET") {
-    if (pathname === "/" || pathname === "/admin" || pathname === "/api/version" || pathname === "/api/session" || pathname === "/api/audits") return true;
+    if (pathname === "/" || pathname === "/admin" || pathname === "/privacy.html" || pathname === "/terms.html" || pathname === "/robots.txt" || pathname === "/favicon.ico" || pathname === "/api/version" || pathname === "/api/session" || pathname === "/api/audits") return true;
     if (pathname === "/api/platforms") return true;
     if (pathname.startsWith("/assets/")) return true;
     if (/^\/api\/captures\/[A-Za-z0-9._-]{1,128}\/files$/.test(pathname)) return true;
@@ -176,8 +179,8 @@ function anonymousAllows(method, pathname) {
     if (pathname === "/auth/cloudflare" || /^\/auth\/[a-z]{2,20}(\/callback)?$/.test(pathname) || /^\/auth\/[A-Za-z0-9_-]{20,}$/.test(pathname)) return true;
     return false;
   }
-  // Asking for a sign-in link is the one thing a stranger may post besides a run.
-  if (method === "POST" && pathname === "/api/auth/link") return true;
+  // Signing in or creating an account is allowed before a session exists.
+  if (method === "POST" && (pathname === "/api/auth/link" || pathname === "/api/auth/register" || pathname === "/api/auth/password")) return true;
   // The cloud is "coming soon": an address to tell when it is, nothing more (ADR-0011 §3).
   if (method === "POST" && pathname === "/api/cloud/interest") return true;
   // A visitor may start a read-only audit, and may *ask* about the other kinds of target so the
@@ -199,7 +202,7 @@ function anonymousAllows(method, pathname) {
 function accountAllows(method, pathname) {
   if (anonymousAllows(method, pathname)) return true;
   if (method === "POST" && (pathname === "/api/auth/signout" || /^\/api\/jobs\/[a-f0-9]{20}\/input$/.test(pathname))) return true;
-  if (method === "GET" && (pathname === "/api/actors" || pathname === "/api/journeys" || pathname === "/api/tokens" || pathname === "/api/admin/overview" || pathname === "/api/alerts")) return true;
+  if (method === "GET" && (pathname === "/api/actors" || pathname === "/api/journeys" || /^\/api\/journeys\/[a-z0-9-]{1,60}\/yaml$/.test(pathname) || pathname === "/api/tokens" || pathname === "/api/admin/overview" || pathname === "/api/alerts")) return true;
   // Where to be told that a journey stopped working.
   if (method === "POST" && (pathname === "/api/alerts" || pathname === "/api/alerts/test")) return true;
   // Personal access tokens: the owner's coding agent acting as them (ADR-0009 slice 4).
@@ -216,15 +219,18 @@ function accountAllows(method, pathname) {
   if (method === "GET" && (pathname === "/api/brands" || /^\/api\/brands\/[a-z0-9-]{1,80}$/.test(pathname))) return true;
   if (method === "DELETE" && /^\/api\/brands\/[a-z0-9-]{1,80}$/.test(pathname)) return true;
   if (method === "DELETE" && /^\/api\/journeys\/[a-z0-9-]{1,60}$/.test(pathname)) return true;
+  // Hosted customer visits, follow-up chat, schedules, and live frames.
+  if (method === "GET" && (pathname === "/api/personas" || pathname === "/api/schedules" || /^\/api\/agent\/shots\/[A-Za-z0-9-]+\.(?:png|jpg|webp)$/.test(pathname))) return true;
+  if (method === "POST" && (pathname === "/api/operations/persona-team" || pathname === "/api/operations/chat" || pathname === "/api/schedules")) return true;
+  if (method === "DELETE" && /^\/api\/schedules\/[a-z0-9-]{4,40}$/.test(pathname)) return true;
   return false;
 }
 
-// Starting a cloud run — going inside a site, keeping or replaying a journey, importing one —
-// is what a plan or a free trial buys (ADR-0011 §3). Reading what you own is not gated, so a
-// lapsed trial can still see its journeys, test accounts and tokens, and forget them.
+// Starting a new cloud exploration or importing journeys requires an active plan; replaying
+// already-saved $0 deterministic Flows stays free forever on every tier.
 function cloudRunRoute(method, pathname) {
   if (method !== "POST") return false;
-  return pathname === "/api/operations/explore" || pathname === "/api/operations/run-flow" || pathname === "/api/journeys"
+  return pathname === "/api/operations/explore" || pathname === "/api/journeys"
     || /^\/api\/captures\/[A-Za-z0-9._-]{1,128}\/keep$/.test(pathname);
 }
 
@@ -291,6 +297,8 @@ function listAudits(limit = 50, owner = null, hosted = false) {
       observations: (summary.observations || []).slice(0, 60), observationCount: summary.observationCount ?? (summary.observations || []).length,
       // And the third kind — what an assistant acting for a customer meets — under "For assistants".
       forAssistants: (summary.forAssistants || []).slice(0, 60), forAssistantsCount: summary.forAssistantsCount ?? (summary.forAssistants || []).length,
+      ...(Array.isArray(summary.suggestedCustomers) ? { suggestedCustomers: summary.suggestedCustomers } : {}),
+      ...(Array.isArray(summary.firstImpressions) ? { firstImpressions: summary.firstImpressions } : {}),
     });
   }
   return audits.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
@@ -301,7 +309,7 @@ function captureFiles(captureId) {
   const root = capturePath(captureId, ".");
   if (!root || !fs.existsSync(root)) return null;
   const shots = collectShots(root).slice(0, 24);
-  const recording = ["exploration.webm", "exploration.mov", "exploration.mp4"].find((name) => fs.existsSync(path.join(root, name))) || null;
+  const recording = ["exploration.mp4", "exploration.webm", "replay.mp4", "replay.webm", "exploration.mov"].find((name) => fs.existsSync(path.join(root, name))) || null;
   return { id: captureId, shots, recording, report: fs.existsSync(path.join(root, "report.html")) ? "report.html" : null, provenance: readCaptureProvenance(root) };
 }
 
@@ -408,13 +416,26 @@ async function replayJourney({ store, slug, flow, actorRoot = "", ownerKey = nul
       alerts.write({ lastDelivery: { at: new Date().toISOString(), journey: flow.name || slug, change, ...alert } });
     }
   }
-  return { kind: "journey", name: flow.name || slug, slug, passed: result.passed, executed: result.executed, total: result.total, failed: result.failed, status, change, ...(alert ? { alert } : {}), capture: { id: captureId, path: evidenceDir } };
+  const replayRecording = ["replay.mp4", "replay.webm", "exploration.mp4", "exploration.webm"].find((name) => fs.existsSync(path.join(evidenceDir, name))) || null;
+  return { kind: "journey", name: flow.name || slug, slug, url: flow.url || "", passed: result.passed, executed: result.executed, total: result.total, failed: result.failed, status, change, ...(alert ? { alert } : {}), ...(replayRecording ? { recording: replayRecording } : {}), capture: { id: captureId, path: evidenceDir, ...(replayRecording ? { recording: replayRecording } : {}) } };
 }
 
 // "Make sure this always works": kept journeys on a public Studio are replayed on a schedule,
 // each in its owner's lane so a check never queues ahead of the owner's own run. A journey is
 // due when its last result is older than the interval (TAPP_JOURNEY_CHECK_HOURS, default 24);
 // a restart therefore does not re-run everything, and a busy lane simply waits for the next tick.
+// The scheduler's own memory of what it last looked at. The stored timestamp alone is not
+// enough: a check that throws never writes one, and a kept file whose name disagrees with the
+// slug inside it is re-written under another name, so both stay "due" forever. On runtapp.com
+// that re-checked claude.ai and a timing-out journey every hour for days. Whatever the store
+// says, the same site or journey is looked at no more than once per interval.
+export function claimCheck(ledger, key, { intervalMs, now = Date.now() }) {
+  const last = ledger.get(key);
+  if (last !== undefined && now - last < intervalMs) return false;
+  ledger.set(key, now);
+  return true;
+}
+
 export function dueJourneys(journeys, { intervalMs, now = Date.now() }) {
   // A reported journey runs on somebody's own machine; the cloud has no flow to replay.
   return journeys.filter((j) => j.source !== "reported" && (j.platform || "web") === "web" && (!j.status || now - Date.parse(j.status.at || 0) >= intervalMs));
@@ -486,6 +507,23 @@ function selectedEngineId(engines) {
   if (chosen && engines.some((e) => e.id === chosen)) return chosen;
   return engines.find((e) => e.usable && e.drives)?.id || engines.find((e) => e.usable)?.id || "";
 }
+// Sign-ins to the services projects run on, held by the Studio for as long as it runs (a process
+// an agent starts ends with its turn). See readyServices.
+const serviceSignIns = new Map();
+
+// A screenshot a tapp tool showed the agent, kept as a file so the chat and the stage can show the
+// owner the same picture. The job's progress carries its address, never the image itself.
+function keepAgentShot(job, image) {
+  const dir = path.join(agentRoot(), "shots");
+  fs.mkdirSync(dir, { recursive: true });
+  job.shots = (job.shots || 0) + 1;
+  const ext = /png/.test(image.mediaType) ? "png" : /webp/.test(image.mediaType) ? "webp" : "jpg";
+  const name = `${String(job.id).replace(/[^A-Za-z0-9-]/g, "")}-${job.shots}.${ext}`;
+  const fullPath = path.join(dir, name);
+  fs.writeFileSync(fullPath, Buffer.from(image.data, "base64"));
+  return { phase: "agent-shot", text: image.label || "What tapp saw", shot: `/api/agent/shots/${name}`, screenshot: fullPath, ...(image.cursor ? { cursor: image.cursor } : {}) };
+}
+
 // What the agent is told beyond its own defaults: the tapp skill (how to use the tools), and
 // that it is in the Studio for the owner of this machine, with no shell.
 function agentSystemPromptFile(hands = agentHands()) {
@@ -493,9 +531,12 @@ function agentSystemPromptFile(hands = agentHands()) {
   const skill = (() => { try { return fs.readFileSync(path.join(packageRoot, "skills", "tapp", "SKILL.md"), "utf8"); } catch { return ""; } })();
   const studio = [
     "# You are in the tapp Studio",
+    // Who reads the chat: the owner of a business, not a developer (a first-time run, 2026-12-08,
+    // answered in status codes and config file names).
+    "## Who you are talking to\n\nThe person in this chat owns the business; they are not a developer. Write the way a trusted manager reports to an owner: plain words, short, and about their customers and their money. No jargon — no status codes, file names, commands, frameworks, \"deploy\", \"config\" or \"regex\" — unless they ask how. When you find problems, separate what is actually **broken**, what causes **customer friction**, and **ideas to grow sales or views** (never call a matter of taste a bug). Prefer `tapp_session` `steps` or `script` (`tapp.personas()`, `tapp.locate()`, `tapp.saveFlow()`, `tapp.checkpointFinding()`) to cover journeys fast without wasting turns. Look before you speak: use tapp's tools on their app so they see what you saw — the Studio shows them every screenshot a tapp tool gives you, so take a `tapp_session` screenshot at each moment they should see: where a customer gets stuck, and the same place after your fix. When they ask you to fix something and put it live, do it: change it, check it on their app with tapp's tools the way a customer would, put it live, then check the live app again and tell them it is done and where.\n\nHow a reply looks: it is read in a narrow chat, so write it like a text message from a good manager, not a report. Start with the answer in one sentence. Then at most three short bullets, one line each. No headings, no \"what I checked\" sections, no restating what the screenshots already show. If there is something you did not check or could not do, say it in one line. End with the one question they need to answer, if any. Aim for under 80 words; they can always ask for more.",
     hands
-      ? "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. This is their own computer and they have let you use it: you may run commands, install what a target needs, start the app, and edit the project — say what you ran and what it changed. tapp's tools are how you drive the app under test; reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone."
-      : "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. You have no shell and cannot edit files; tapp's tools are how you act, and reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone.",
+      ? "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. This is their own computer and they have let you use it: you may run commands, install what a target needs, start the app, and edit the project. The command lines of the services the project runs on (railway, firebase, vercel) are already on your PATH, installed by tapp, and tapp signs the owner in to them; use them directly. Never ask the owner to open a terminal, run a command, or paste a token: they run a business, not a computer. A process you start ends with your turn, so never tell the owner something is still running after you reply. Tell the owner only what they must do or decide — not how it was done — unless they ask. tapp's tools are how you drive the app under test; reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone. A form with bot protection (Cloudflare Turnstile, reCAPTCHA, hCaptcha) refuses you by design while people pass: when tapp reports one, say the form could not be tested and why, never that it is broken."
+      : "You are driving tapp from its Studio on this machine, for the person who owns it, through the `tapp_*` MCP tools. You have no shell and cannot edit files; tapp's tools are how you act, and reading the project is how you orient. Keep replies short — the Studio shows screenshots and evidence beside the chat — and say plainly what you observed, what you could not, and what you did not try. Never claim a screen or journey works from source alone. A form with bot protection (Cloudflare Turnstile, reCAPTCHA, hCaptcha) refuses you by design while people pass: when tapp reports one, say the form could not be tested and why, never that it is broken.",
   ].join("\n\n");
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, `${skill}\n\n${studio}\n`, { mode: 0o600 });
@@ -543,6 +584,9 @@ function setupTargets(report, platform = process.platform) {
       item(p.android?.adb, p.android?.adb ? "The Android SDK (adb) is installed" : "The Android SDK (adb) is not installed", "Install Android Studio or the command-line tools; set ANDROID_HOME if tapp still cannot find adb."),
       item((p.android?.devicesConnected || 0) > 0, (p.android?.devicesConnected || 0) > 0 ? `${p.android.devicesConnected} device(s) connected` : "No device or emulator is connected", "Plug in a phone with USB debugging allowed, or start an emulator from Android Studio."),
     ] },
+    // A real iPhone, step by step as `tapp doctor` checked it (ios-device.js): the person's steps
+    // with the exact thing to do, and the runner step tapp does itself behind its button.
+    ...(mac && p.iphone ? [{ id: "iphone", label: "iPhone (real)", items: p.iphone.steps.map((step) => item(step.ok, step.text, step.fix)) }] : []),
     { id: "macos", label: "macOS app", items: mac ? [
       item(p.macos?.accessibility, p.macos?.accessibility ? "Accessibility permission granted" : "Accessibility permission not granted", "System Settings → Privacy & Security → Accessibility: allow the app that runs tapp (your terminal, or Node)."),
     ] : [item(false, "macOS apps run on a Mac", "A Mac runs macOS apps; this machine cannot.")] },
@@ -574,7 +618,7 @@ function openBrowser(url) {
 function publicJob(job, { hosted = false } = {}) {
   return {
     id: job.id, operation: job.operation, status: job.status, repositoryId: job.repositoryId || null,
-    createdAt: job.createdAt, completedAt: job.completedAt || null, progress: job.progress.slice(-80), frame: !!job.latestFrame || !!job.liveSimulator, platform: job.platform || null,
+    createdAt: job.createdAt, completedAt: job.completedAt || null, progress: job.progress.slice(-1000), frame: !!job.latestFrame || !!job.liveSimulator, platform: job.platform || null,
     result: hosted ? hostedPayload(job.result) : job.result || null,
     error: job.error || null,
     // Fields only (labels, which are secure); what the person typed never travels back out.
@@ -679,6 +723,65 @@ function runnerSummary({ hosted = false } = {}) {
   ];
 }
 
+function fallbackBusinessQuery(raw) {
+  let s = String(raw || "").trim();
+  s = s.replace(/^(?:please\s+)?(?:can you\s+)?(?:check|test|try(?:\s+to)?|explore|audit|visit|open|review|look\s+at|see\s+if(?:\s+(?:someone|a\s+user|i)\s+can)?|pretend(?:\s+you(?:'re|\s+are))?|act\s+as)\s+/i, "");
+  const prep = s.match(/\b(?:on|at|from|for)\s+([A-Z0-9][A-Za-z0-9'&.\- ]{1,40}?)(?:\s+(?:on\s+(?:iphone|mobile|phone|desktop)|as\s+a\b|to\s+|and\s+|for\s+)|[.,;!?]|$)/);
+  if (prep?.[1]) return prep[1].trim();
+  s = s.replace(/\s+(?:on\s+(?:iphone|ios|mobile|phone|android|desktop)|as\s+a\s+[^,.;!?]+|checkout|pricing|booking\s+flow|sign\s*up).*$/i, "").trim();
+  return s.slice(0, 80) || String(raw || "").trim();
+}
+
+async function interpretNaturalPrompt(raw, { apiKey = "", onUsage = null } = {}) {
+  const input = String(raw || "").trim();
+  if (!input || !apiKey) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: "claude-haiku-4-5-20251001",
+        max_tokens: 220,
+        system:
+          "You parse a user's plain-English request into JSON for a website testing tool. " +
+          "Return ONLY valid JSON with keys: " +
+          '{"businessQuery":string|null,"url":string|null,"customerName":string,"goal":string,"device":"desktop"|"iPhone 13"}. ' +
+          "Rules: " +
+          "1) Extract the clean business/brand name into businessQuery (e.g. \"Cardullo's\", \"Allbirds\"). " +
+          "2) Set url ONLY if the user explicitly typed a URL/domain OR it is a globally unmistakable official domain (https://...); otherwise set url to null so we can search and let the user pick. " +
+          "3) customerName must be a plain, friendly 2-5 word human label (e.g. \"First-time buyer\", \"Shopper looking for caviar\"). " +
+          "4) goal must be a crisp 1-sentence description of what that customer is trying to do and check. " +
+          "5) device is \"iPhone 13\" if phone/mobile/iPhone/iOS/Android is mentioned, else \"desktop\".",
+        messages: [{ role: "user", content: input }],
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (onUsage && data?.usage) onUsage(data.usage);
+    const text = (data?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("").trim();
+    const match = text.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    const parsed = JSON.parse(match[0]);
+    const url = typeof parsed.url === "string" && /^https:\/\/[^\s]+$/i.test(parsed.url.trim()) ? parsed.url.trim() : null;
+    const businessQuery = typeof parsed.businessQuery === "string" && parsed.businessQuery.trim() ? parsed.businessQuery.trim().slice(0, 80) : null;
+    const customerName = typeof parsed.customerName === "string" && parsed.customerName.trim() ? parsed.customerName.trim().slice(0, 60) : "Custom Visitor";
+    const goal = typeof parsed.goal === "string" && parsed.goal.trim() ? parsed.goal.trim().slice(0, 260) : input;
+    const device = /iphone|mobile|phone|android/i.test(String(parsed.device || "")) ? "iPhone 13" : "desktop";
+    return { businessQuery, url, customerName, goal, device };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function hostedRepository(repository) {
   if (!repository) return null;
   const { root: _root, ...safe } = repository;
@@ -705,7 +808,7 @@ export function withAuditPageUrls(audit) {
 function hostedPayload(value) {
   if (Array.isArray(value)) return value.map(hostedPayload);
   if (!value || typeof value !== "object") {
-    if (typeof value === "string" && path.isAbsolute(value)) return `tapp-workspace:${path.basename(value)}`;
+    if (typeof value === "string" && path.isAbsolute(value) && !/^\/(?:assets|evidence)\//.test(value)) return `tapp-workspace:${path.basename(value)}`;
     return value ?? null;
   }
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, key === "repository" ? hostedRepository(item) : hostedPayload(item)]));
@@ -779,7 +882,78 @@ function serveLoginPage(response, { failed = false, next = "" } = {}) {
   response.end(html);
 }
 
-export async function startBrowserProduct({ projectDir, port = 0, launch = false, workspaceRoot, githubProvider, publicOrigin = "", trustedProxyToken = "", directLogin = null, publicEgressOnly = null, publicAccess = false, accessVerifier = undefined, oauthExchange = null, doctor = null, apiKeyVerifier = null, connectOrigin = "", surfaceFetch = null, chatgptEndpoints = null, chatgptFetch = null } = {}) {
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  "mailinator.com", "guerrillamail.com", "guerrillamail.org", "guerrillamail.net", "sharklasers.com",
+  "10minutemail.com", "10minutemail.net", "tempmail.com", "temp-mail.org", "temp-mail.io",
+  "yopmail.com", "yopmail.fr", "trashmail.com", "trashmail.net", "getnada.com", "dispostable.com",
+  "mohmal.com", "maildrop.cc", "burnermail.io", "throwawaymail.com", "fakeinbox.com",
+  "mintemail.com", "mailnesia.com", "mytemp.email", "emailondeck.com", "tempinbox.com",
+  "spamgourmet.com", "getairmail.com", "moakt.com", "dropmail.me", "inboxbear.com",
+]);
+
+function isDisposableEmail(email) {
+  const domain = String(email || "").trim().toLowerCase().split("@")[1] || "";
+  if (!domain) return false;
+  if (DISPOSABLE_EMAIL_DOMAINS.has(domain)) return true;
+  for (const blocked of DISPOSABLE_EMAIL_DOMAINS) {
+    if (domain.endsWith(`.${blocked}`)) return true;
+  }
+  return false;
+}
+
+function hashedClientKey(request) {
+  const raw = String(request.headers["cf-connecting-ip"] || request.socket?.remoteAddress || "unknown").split(",")[0].trim();
+  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+function createRateLimiter({ maxPerKey, maxGlobal = Infinity, windowMs }) {
+  const perKey = new Map();
+  let globalHits = [];
+  const prune = (list, now) => list.filter((ts) => now - ts < windowMs);
+  return {
+    check(key) {
+      const now = Date.now();
+      globalHits = prune(globalHits, now);
+      if (globalHits.length >= maxGlobal) return false;
+      const hits = prune(perKey.get(key) || [], now);
+      if (hits.length) perKey.set(key, hits); else perKey.delete(key);
+      return hits.length < maxPerKey;
+    },
+    record(key) {
+      const now = Date.now();
+      globalHits = prune(globalHits, now);
+      globalHits.push(now);
+      const hits = prune(perKey.get(key) || [], now);
+      hits.push(now);
+      perKey.set(key, hits);
+    },
+  };
+}
+
+async function verifyTurnstileToken({ secret, token, remoteip = "" }) {
+  if (!secret) return true;
+  if (!token || typeof token !== "string") return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const form = new URLSearchParams({ secret, response: token.trim(), ...(remoteip ? { remoteip } : {}) });
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return data?.success === true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function startBrowserProduct({ projectDir, port = 0, launch = false, workspaceRoot, githubProvider, publicOrigin = "", trustedProxyToken = "", directLogin = null, publicEgressOnly = null, publicAccess = false, accessVerifier = undefined, oauthExchange = null, doctor = null, apiKeyVerifier = null, connectOrigin = "", surfaceFetch = null, chatgptEndpoints = null, chatgptFetch = null, turnstileVerifier = null } = {}) {
   const hosted = !!trustedProxyToken || !!directLogin || !!publicAccess;
   // publicOrigin accepts a comma-separated allowlist; the first entry is canonical.
   const publicOrigins = String(publicOrigin || "").split(",").map((value) => value.trim().replace(/\/$/, "")).filter(Boolean);
@@ -805,6 +979,11 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   };
+  // TM-1553: a hosted Studio caps the Chromiums open at once across every job, because one
+  // customer visit can open a browser per customer. Six fits the server runtapp.com runs on (about
+  // 8 GB free); TAPP_MAX_BROWSERS overrides it. A local Studio stays unlimited.
+  const previousBrowserLimit = process.env.TAPP_MAX_BROWSERS;
+  if (hosted && !process.env.TAPP_MAX_BROWSERS) process.env.TAPP_MAX_BROWSERS = "6";
   if (enforcePublicEgress) {
     const { startPublicBrowserProxy } = await import("./public-network.js");
     egressProxy = await startPublicBrowserProxy();
@@ -822,7 +1001,39 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
   // What this deployment can actually offer, in the order the sign-in card shows them. A button
   // with no client id behind it is never rendered.
   const oauth = publicAccess ? oauthProviders() : [];
-  // Who owns this deployment. An admin is an ordinary account whose address is on this list —
+  const turnstileSiteKey = publicAccess ? String(process.env.TAPP_TURNSTILE_SITE_KEY || "").trim() : "";
+  const turnstileSecretKey = publicAccess ? String(process.env.TAPP_TURNSTILE_SECRET_KEY || "").trim() : "";
+  const turnstileActive = Boolean(turnstileSiteKey && (turnstileSecretKey || turnstileVerifier));
+  const registerLimiter = createRateLimiter({ maxPerKey: 3, maxGlobal: 20, windowMs: 60 * 60 * 1000 });
+  const passwordFailureLimiter = createRateLimiter({ maxPerKey: 10, maxGlobal: 200, windowMs: 15 * 60 * 1000 });
+  // Track non-admin Free-tier AI explorations per UTC day so free accounts can never spike API spend.
+  const dailyFreeAi = { day: "", count: 0 };
+  const dailyFreeAiCap = Math.max(0, Number(process.env.TAPP_DAILY_FREE_AI_CAP ?? 20));
+  const checkAiQuota = (acct) => {
+    if (!hosted) return { allowed: true, maxParallel: 10, tier: "local" };
+    if (!acct) return { allowed: false, status: 401, error: "Create a free account to run your first customer test (saved checks re-run free forever)." };
+    if (isAdmin(acct)) return { allowed: true, maxParallel: 10, tier: "owner" };
+    const ent = accounts.entitlement(acct);
+    if (!ent.allowed) return { allowed: false, status: 402, error: trialEndedMessage(ent), plan: ent };
+    if (ent.explorationsUsed >= ent.explorationsLimit) {
+      return {
+        allowed: false,
+        status: 402,
+        error: ent.tier === "free"
+          ? "You have used your 1 free customer test. You can still re-run your saved checks as many times as you want for free — upgrade to Pro ($29/mo) for 30 customer tests/month or Premium ($99/mo) for parallel customers."
+          : `You have used all ${ent.explorationsLimit} customer tests on ${ent.tier}. Upgrade to Premium ($99/mo) for higher limits and parallel customers.`,
+        plan: ent,
+      };
+    }
+    if (ent.tier === "free") {
+      const today = new Date().toISOString().slice(0, 10);
+      if (dailyFreeAi.day !== today) { dailyFreeAi.day = today; dailyFreeAi.count = 0; }
+      if (dailyFreeAi.count >= dailyFreeAiCap) {
+        return { allowed: false, status: 429, error: "Daily free exploration capacity is full right now. Please try again tomorrow, or upgrade to Pro." };
+      }
+    }
+    return { allowed: true, maxParallel: ent.maxParallelCustomers || 1, tier: ent.tier, plan: ent };
+  };
   // there is no second login, no separate site, and no password anywhere.
   const adminEmails = new Set(String(process.env.TAPP_ADMIN_EMAILS || "").split(",").map((value) => value.trim().toLowerCase()).filter(Boolean));
   const isAdmin = (account) => !!account && adminEmails.has(String(account.email || "").toLowerCase());
@@ -862,6 +1073,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
     return report;
   };
   let deviceAuth = null; // { child, url, code, startedAt }
+  let claudeSignIn = null; // { child, url, startedAt } — Claude Code's own sign-in, held here
   // The person's ChatGPT sign-in for tapp's own calls (ADR-0012 §6); local only, never hosted.
   const chatgpt = hosted ? null : new ChatGPTPlan({ root: agentRoot(), ...(chatgptEndpoints ? { endpoints: chatgptEndpoints } : {}), ...(chatgptFetch ? { fetch: chatgptFetch } : {}) });
   // A key pasted in an earlier run of this Studio serves tapp's own model features again after a
@@ -938,8 +1150,8 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
     if (!claimed.ok) throw Object.assign(new Error(claimed.message), { statusCode: claimed.statusCode });
     const progress = (entry) => {
       const normalized = typeof entry === "string" ? { text: entry } : entry || {};
-      job.progress.push({ at: new Date().toISOString(), phase: normalized.phase || operation, text: String(normalized.text || "").slice(-1200), ...(normalized.current ? { current: normalized.current, total: normalized.total } : {}), ...(normalized.screen ? { screen: String(normalized.screen).slice(0, 200) } : {}) });
-      if (job.progress.length > 200) job.progress.splice(0, job.progress.length - 200);
+      job.progress.push({ at: new Date().toISOString(), phase: normalized.phase || operation, text: String(normalized.text || "").slice(-1200), ...(normalized.current ? { current: normalized.current, total: normalized.total } : {}), ...(normalized.screen ? { screen: String(normalized.screen).slice(0, 200) } : {}), ...(typeof normalized.shot === "string" && normalized.shot.startsWith("/api/agent/shots/") ? { shot: normalized.shot } : {}), ...(normalized.node && typeof normalized.node === "object" ? { node: normalized.node } : {}), ...(normalized.cursor && typeof normalized.cursor === "object" ? { cursor: normalized.cursor } : {}) });
+      if (job.progress.length > 1000) job.progress.splice(0, job.progress.length - 1000);
       // The engine names the screenshot it just wrote; the Studio device panel polls it as the
       // exploration feed. Only engine-supplied paths ever land here, never client input.
       if (normalized.screenshot && path.isAbsolute(normalized.screenshot)) job.latestFrame = normalized.screenshot;
@@ -966,6 +1178,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
   // Daily checks of every account's kept journeys (public Studio only; a local Studio is not
   // always running, and its journeys are the repository's to guard in CI).
   const checkIntervalMs = Math.max(1, Number(process.env.TAPP_JOURNEY_CHECK_HOURS) || 24) * 60 * 60 * 1000;
+  const checkLedger = new Map();
   const runJourneyChecks = async () => {
     if (!accounts) return;
     const journeysRoot = path.join(accounts.root, "journeys");
@@ -979,13 +1192,14 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       const record = accounts.getAccount(accountId);
       if (record && !isAdmin(record) && !accounts.entitlement(record).allowed) continue;
       for (const journey of dueJourneys(store.list(), { intervalMs: checkIntervalMs })) {
+        if (!claimCheck(checkLedger, `${ownerKey}|journey|${journey.slug}`, { intervalMs: checkIntervalMs })) continue;
         const flowPath = store.flowPath(journey.slug);
         let flow;
         try { const { loadFlowFile } = await import("./flow-runtime.js"); flow = loadFlowFile(flowPath); } catch { continue; }
         let job;
         try {
           job = startJob("check-journey", (progress) => replayJourney({ store, slug: journey.slug, flow, actorRoot: accounts.actorRoot(accountId), ownerKey, progress, alerts: AlertStore.forAccount(accounts.root, accountId), origin: publicOrigins[0] || "" }), null, { lane: ownerKey });
-        } catch { continue; /* the owner is busy; next tick */ }
+        } catch { checkLedger.delete(`${ownerKey}|journey|${journey.slug}`); continue; /* the owner is busy; next tick */ }
         job.ownerKey = ownerKey;
         // One at a time per owner: wait for this check before starting the next.
         await new Promise((resolve) => { const tick = () => (job.status === "running" ? setTimeout(tick, 1000) : resolve()); tick(); });
@@ -1006,6 +1220,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       const record = accounts.getAccount(accountId);
       if (record && !isAdmin(record) && !accounts.entitlement(record).allowed) continue;
       for (const row of dueBrands(store.list(), { intervalMs: checkIntervalMs })) {
+        if (!claimCheck(checkLedger, `${ownerKey}|brand|${row.host || row.slug}`, { intervalMs: checkIntervalMs })) continue;
         let job;
         try {
           job = startJob("brand-check", async (progress) => {
@@ -1019,7 +1234,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             const alertsSent = await announceBrandChanges({ alerts: AlertStore.forAccount(accounts.root, accountId), brandName: brand.name, changes: kept.changes, origin: publicOrigins[0] || "" });
             return { kind: "brand", slug: row.slug, counts, changes: kept.changes, alertsSent };
           }, null, { lane: ownerKey });
-        } catch { continue; /* the owner is busy; next tick */ }
+        } catch { checkLedger.delete(`${ownerKey}|brand|${row.host || row.slug}`); continue; /* the owner is busy; next tick */ }
         job.ownerKey = ownerKey;
         await new Promise((resolve) => { const tick = () => (job.status === "running" ? setTimeout(tick, 1000) : resolve()); tick(); });
         logUsage("brand.checked", { owner: ownerKey.slice(0, 13), host: row.host, changes: job.result?.changes?.length ?? null, failed: job.status === "failed" });
@@ -1040,7 +1255,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       // A hosted page drives the runtime on the viewer's own machine (ADR-0011 §4): its fetches
       // and the evidence images it shows come from that machine's loopback address, and nothing
       // else. A local Studio talks only to itself.
-      "content-security-policy": `default-src 'self'; img-src 'self' data: blob:${hosted ? " http://127.0.0.1:* http://localhost:*" : ""}; media-src 'self' blob:${hosted ? " http://127.0.0.1:* http://localhost:*" : ""}; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'${hosted ? " http://127.0.0.1:* http://localhost:*" : ""}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      "content-security-policy": `default-src 'self'; img-src 'self' data: blob:${hosted ? " http://127.0.0.1:* http://localhost:*" : ""}; media-src 'self' blob:${hosted ? " http://127.0.0.1:* http://localhost:*" : ""}; style-src 'self' 'unsafe-inline'; script-src 'self'${turnstileActive ? " https://challenges.cloudflare.com" : ""};${turnstileActive ? " frame-src https://challenges.cloudflare.com;" : ""} connect-src 'self'${hosted ? " http://127.0.0.1:* http://localhost:*" : ""}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
       "referrer-policy": "no-referrer", "x-content-type-options": "nosniff", "x-frame-options": "DENY",
     };
     for (const [key, value] of Object.entries(baseHeaders)) response.setHeader(key, value);
@@ -1212,6 +1427,29 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           : {});
         return;
       }
+      if (["GET", "HEAD"].includes(request.method) && url.pathname === "/robots.txt") {
+        const robots = "User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /auth/\nDisallow: /evidence/\n";
+        response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=86400" });
+        if (request.method === "HEAD") response.end(); else response.end(robots);
+        return;
+      }
+      if (["GET", "HEAD"].includes(request.method) && url.pathname === "/favicon.ico") {
+        const iconFile = path.join(assetRoot, "tapp-mark.svg");
+        if (fs.existsSync(iconFile)) {
+          response.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "public, max-age=86400" });
+          if (request.method === "HEAD") response.end(); else response.end(fs.readFileSync(iconFile));
+        } else {
+          response.writeHead(204, { "cache-control": "public, max-age=86400" });
+          response.end();
+        }
+        return;
+      }
+      if (request.method === "GET" && (url.pathname === "/privacy.html" || url.pathname === "/terms.html")) {
+        const file = path.join(assetRoot, url.pathname.slice(1));
+        if (!fs.existsSync(file)) { response.writeHead(404); response.end("Not found"); return; }
+        serveFile(response, file, { request });
+        return;
+      }
       if (["GET", "HEAD"].includes(request.method) && url.pathname.startsWith("/assets/")) {
         const file = assetPath(url.pathname);
         if (!file) { response.writeHead(404); response.end("Not found"); return; }
@@ -1237,6 +1475,76 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           return;
         }
         json(response, 200, { ok: true, sent: true });
+        return;
+      }
+      // Standard email + password account creation and sign-in. Passwords are salted + scrypt-hashed
+      // in account-store.js and never logged or echoed back.
+      if (publicAccess && request.method === "POST" && url.pathname === "/api/auth/register") {
+        guardMutation(request);
+        const body = await readJsonBody(request);
+        if (String(body.companyUrl || "").trim()) {
+          logUsage("signin.register.blocked", { reason: "honeypot" });
+          json(response, 400, { error: "Could not complete registration. Please try again." });
+          return;
+        }
+        const clientKey = hashedClientKey(request);
+        if (!registerLimiter.check(clientKey)) {
+          logUsage("signin.register.blocked", { reason: "rate-limit" });
+          json(response, 429, { error: "Too many account creations from this connection. Please try again later." });
+          return;
+        }
+        if (isDisposableEmail(body.email)) {
+          logUsage("signin.register.blocked", { reason: "disposable-email" });
+          json(response, 400, { error: "Please use a regular work or personal email address." });
+          return;
+        }
+        if (turnstileActive) {
+          const remoteip = String(request.headers["cf-connecting-ip"] || "").split(",")[0].trim();
+          const ok = await (turnstileVerifier
+            ? turnstileVerifier(String(body.turnstileToken || ""), remoteip)
+            : verifyTurnstileToken({ secret: turnstileSecretKey, token: String(body.turnstileToken || ""), remoteip }));
+          if (!ok) {
+            logUsage("signin.register.blocked", { reason: "turnstile" });
+            json(response, 400, { error: "Human verification failed. Please complete the check and try again." });
+            return;
+          }
+        }
+        let signedIn;
+        try { signedIn = accounts.registerWithPassword(body.email, body.password); }
+        catch (error) { json(response, error.statusCode || 400, { error: error.message }); return; }
+        registerLimiter.record(clientKey);
+        logUsage("signin.done", { account: signedIn.account.id.slice(0, 8), provider: "password-register" });
+        response.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "set-cookie": `${ACCOUNT_COOKIE}=${encodeURIComponent(signedIn.session)}; HttpOnly; SameSite=Lax;${secureCookies ? " Secure;" : ""} Path=/; Max-Age=7776000`,
+        });
+        response.end(JSON.stringify({ ok: true, email: signedIn.account.email, admin: isAdmin(signedIn.account) }));
+        return;
+      }
+      if (publicAccess && request.method === "POST" && url.pathname === "/api/auth/password") {
+        guardMutation(request);
+        const body = await readJsonBody(request);
+        const clientKey = hashedClientKey(request);
+        if (!passwordFailureLimiter.check(clientKey)) {
+          logUsage("signin.password.blocked", { reason: "rate-limit" });
+          json(response, 429, { error: "Too many sign-in attempts. Please wait a few minutes and try again." });
+          return;
+        }
+        let signedIn;
+        try { signedIn = accounts.signInWithPassword(body.email, body.password); }
+        catch (error) {
+          passwordFailureLimiter.record(clientKey);
+          json(response, error.statusCode || 401, { error: error.message });
+          return;
+        }
+        logUsage("signin.done", { account: signedIn.account.id.slice(0, 8), provider: "password" });
+        response.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "set-cookie": `${ACCOUNT_COOKIE}=${encodeURIComponent(signedIn.session)}; HttpOnly; SameSite=Lax;${secureCookies ? " Secure;" : ""} Path=/; Max-Age=7776000`,
+        });
+        response.end(JSON.stringify({ ok: true, email: signedIn.account.email, admin: isAdmin(signedIn.account) }));
         return;
       }
       // "Continue with Google" — leg one: send them to the provider with a one-time state that
@@ -1390,7 +1698,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           const body = await readJsonBody(request);
           const { studioConfig, verifyStudioToken } = await import("./studio-client.js");
           let config;
-          try { config = studioConfig({ studio: String(body.origin || "https://app.runtapp.com"), token: String(body.token || "") }, {}); }
+          try { config = studioConfig({ studio: String(body.origin || "https://runtapp.com"), token: String(body.token || "") }, {}); }
           catch (error) { json(response, 400, { error: error.message }); return; }
           if (!config) { json(response, 400, { error: "A Studio URL is needed" }); return; }
           let who;
@@ -1403,9 +1711,14 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           return;
         }
       }
-      // Setting this machine up (ADR-0012's journey): the runtime, the agent, what each target
-      // needs with the exact fix, and the account. One answer, so the first screen can say
-      // "3 of 4 ready" without four round trips. Operator only, local only.
+      // Live frames from local agent turns or hosted signed-in customer visits.
+      if (((!hosted && authenticated) || (hosted && account)) && request.method === "GET" && url.pathname.startsWith("/api/agent/shots/")) {
+        const name = url.pathname.slice("/api/agent/shots/".length);
+        const file = path.join(agentRoot(), "shots", name);
+        if (!/^[A-Za-z0-9-]+\.(png|jpg|webp)$/.test(name) || !fs.existsSync(file)) { json(response, 404, { error: "No such picture" }); return; }
+        serveFile(response, file, { request });
+        return;
+      }
       if (!hosted && authenticated && request.method === "GET" && url.pathname === "/api/setup") {
         const report = await doctorReport();
         const engines = withApiKey(detectEngines());
@@ -1413,11 +1726,14 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           runtime: { version: report?.version || "", node: report?.node?.version || process.versions.node, python: report?.python3?.ok ? (report.python3.version || "python3") : "", pyyaml: report?.pyyaml?.ok ?? null, disk: report?.disk || null, home: report?.home || "" },
           engines, selected: selectedEngineId(engines), hands: agentHands(), apiKey: apiKeySummary(),
           deviceAuth: deviceAuth ? { engine: "codex", url: deviceAuth.url, code: deviceAuth.code, startedAt: deviceAuth.startedAt } : null,
+          claudeSignIn: claudeSignIn ? { url: claudeSignIn.url, startedAt: claudeSignIn.startedAt } : null,
           chatgpt: chatgpt.status(),
           targets: setupTargets(report), platforms: platformStates({ hosted: false }),
           // What tapp can put on this machine itself, and what only the person can finish
           // (ADR-0015). The card turns each into a button rather than a sentence.
           plan: setupPlan({ report, engines, platform: process.platform }),
+          services: await Promise.all(detectServices(registry.currentRoot()).map(async (service) => ({
+            ...service, signedIn: await serviceSignedIn(service.id, { home: homeRoot() }).catch(() => null) }))),
           link: studioLinkSummary(),
         });
         return;
@@ -1452,6 +1768,34 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           try { started = await chatgpt.startSignIn(); } catch (error) { json(response, 502, { error: `Could not start the ChatGPT sign-in: ${error.message}` }); return; }
           logUsage("chatgpt.signin.started", {});
           json(response, 200, { ok: true, url: started.url, chatgpt: chatgpt.status() });
+          return;
+        }
+      }
+      // "Sign in with Claude" (ADR-0012): Claude Code's own sign-in on this machine, for an owner who
+      // has never opened a terminal. The browser opens the link; Claude Code finishes by itself and
+      // keeps the account — tapp holds no token. GET says whether it is still waiting.
+      if (!hosted && authenticated && url.pathname === "/api/engines/claude/sign-in") {
+        if (request.method === "GET") { json(response, 200, { pending: claudeSignIn ? { url: claudeSignIn.url } : null, signedIn: detectEngines().find((e) => e.id === "claude")?.state === "ok" }); return; }
+        guardMutation(request);
+        if (request.method === "DELETE") {
+          if (claudeSignIn) { stopTree(claudeSignIn.child); claudeSignIn = null; }
+          json(response, 200, { ok: true });
+          return;
+        }
+        if (request.method === "POST") {
+          const claude = detectEngines().find((e) => e.id === "claude");
+          if (!claude || claude.state === "missing") { json(response, 400, { error: "Claude Code is not on this computer yet. Set this machine up first and tapp installs it." }); return; }
+          if (claude.state === "ok") { json(response, 200, { ok: true, alreadySignedIn: true }); return; }
+          if (claudeSignIn) { json(response, 200, { ok: true, url: claudeSignIn.url }); return; }
+          const started = await startClaudeSignIn({ binary: claude.binary, env: process.env });
+          if (!started) { json(response, 502, { error: "Claude did not offer a sign-in link. Try again in a minute." }); return; }
+          claudeSignIn = { ...started, startedAt: new Date().toISOString() };
+          const { child } = started;
+          child.on("close", () => { if (claudeSignIn?.child === child) claudeSignIn = null; });
+          // A sign-in nobody finishes is not left running.
+          setTimeout(() => { if (claudeSignIn?.child === child) { stopTree(child); claudeSignIn = null; } }, 15 * 60_000).unref?.();
+          logUsage("claude.signin.started", {});
+          json(response, 200, { ok: true, url: started.url });
           return;
         }
       }
@@ -1518,6 +1862,165 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         json(response, 200, { ok: true });
         return;
       }
+      if (!anonymous && url.pathname === "/api/schedules") {
+        const scheduleFile = account
+          ? path.join(accounts.root, "schedules", `${account.id}.json`)
+          : path.join(homeRoot(), "schedules.json");
+        const readSchedules = () => { try { const v = JSON.parse(fs.readFileSync(scheduleFile, "utf8")); return Array.isArray(v) ? v : []; } catch { return []; } };
+        const writeSchedules = (list) => { fs.mkdirSync(path.dirname(scheduleFile), { recursive: true, mode: 0o700 }); fs.writeFileSync(scheduleFile, JSON.stringify(list, null, 2), { mode: 0o600 }); };
+        if (request.method === "GET") { json(response, 200, { schedules: readSchedules() }); return; }
+        if (request.method === "POST") {
+          guardMutation(request);
+          const body = await readJsonBody(request);
+          const rawUrl = String(body.url || "").trim();
+          const journeySlug = String(body.journeySlug || "").trim().slice(0, 80);
+          const label = String(body.name || "").trim().slice(0, 120);
+          const frequency = body.frequency === "weekly" ? "weekly" : "daily";
+          let cleanUrl = "";
+          if (rawUrl) {
+            const candidate = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+            try { cleanUrl = new URL(candidate).href; } catch { json(response, 400, { error: "Please enter a valid website address." }); return; }
+          }
+          if (!cleanUrl && !journeySlug) { json(response, 400, { error: "Choose a website or saved journey to schedule." }); return; }
+          const list = readSchedules();
+          const id = `sch-${crypto.randomBytes(5).toString("hex")}`;
+          const nowIso = new Date().toISOString();
+          const nextMs = Date.now() + (frequency === "weekly" ? 7 : 1) * 86_400_000;
+          const entry = {
+            id,
+            url: cleanUrl,
+            journeySlug,
+            name: label || (cleanUrl ? new URL(cleanUrl).hostname.replace(/^www\./, "") : journeySlug),
+            frequency,
+            createdAt: nowIso,
+            nextRunAt: new Date(nextMs).toISOString(),
+          };
+          list.unshift(entry);
+          writeSchedules(list.slice(0, 30));
+          logUsage("schedule.created", { account: account?.id?.slice(0, 8) || "local", frequency, host: cleanUrl ? safeHost(cleanUrl) : journeySlug });
+          json(response, 200, { schedule: entry, schedules: list.slice(0, 30) });
+          return;
+        }
+      }
+      const scheduleDelMatch = !anonymous && request.method === "DELETE" ? url.pathname.match(/^\/api\/schedules\/([a-z0-9-]{4,40})$/) : null;
+      if (scheduleDelMatch) {
+        guardMutation(request);
+        const scheduleFile = account
+          ? path.join(accounts.root, "schedules", `${account.id}.json`)
+          : path.join(homeRoot(), "schedules.json");
+        let list = [];
+        try { const v = JSON.parse(fs.readFileSync(scheduleFile, "utf8")); if (Array.isArray(v)) list = v; } catch {}
+        const next = list.filter((s) => s.id !== scheduleDelMatch[1]);
+        fs.mkdirSync(path.dirname(scheduleFile), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(scheduleFile, JSON.stringify(next, null, 2), { mode: 0o600 });
+        json(response, 200, { ok: true, schedules: next });
+        return;
+      }
+      if (!anonymous && request.method === "POST" && url.pathname === "/api/operations/chat") {
+        guardMutation(request);
+        const body = await readJsonBody(request);
+        const message = String(body.message || "").trim().slice(0, 3000);
+        if (!message) { json(response, 400, { error: "Type a message first." }); return; }
+        const serverApiKey = String(process.env.ANTHROPIC_API_KEY || "").trim() || (!hosted ? readApiKey() : "");
+        if (!serverApiKey) { json(response, 503, { error: "Chat is temporarily unavailable right now." }); return; }
+        const ctx = body.context && typeof body.context === "object" ? body.context : {};
+        const siteLabel = String(ctx.url || "").trim().slice(0, 200);
+        const reportSummary = ctx.report ? JSON.stringify(ctx.report).slice(0, 4000) : "";
+        const history = Array.isArray(ctx.history) ? ctx.history.slice(-8).map((h) => ({
+          role: h.role === "user" ? "user" : "assistant",
+          content: String(h.text || "").slice(0, 1200),
+        })).filter((h) => h.content) : [];
+        const systemPrompt = [
+          "You are Tapp, an approachable product & UX partner helping a site owner understand what real customers experienced on their website and how to fix bugs, remove friction, or improve conversion.",
+          siteLabel ? `Current website: ${siteLabel}` : "",
+          reportSummary ? `Latest customer visit findings & context: ${reportSummary}` : "",
+          "Answer in crisp, plain English (no developer jargon unless asked, never use the word 'persona'). Be specific to what was actually observed on this site. If they ask to test something new or run another customer, suggest clicking a customer card or starting a fresh visit.",
+        ].filter(Boolean).join("\n\n");
+        const messages = [...history, { role: "user", content: message }];
+        const models = [process.env.TAPP_CHAT_MODEL || "claude-opus-5-5", "claude-sonnet-4-5", "claude-haiku-4-5-20251001"];
+        let replyText = "";
+        let modelUsed = "";
+        for (const model of models) {
+          try {
+            const apiRes = await fetch("https://api.anthropic.com/v1/messages", {
+              method: "POST",
+              signal: AbortSignal.timeout(45_000),
+              headers: { "content-type": "application/json", "x-api-key": serverApiKey, "anthropic-version": "2023-06-01" },
+              body: JSON.stringify({ model, max_tokens: 700, system: systemPrompt, messages }),
+            });
+            if (!apiRes.ok) {
+              if ([404, 403, 429, 529].includes(apiRes.status)) continue;
+              const errData = await apiRes.json().catch(() => ({}));
+              throw new Error(errData?.error?.message || `Anthropic API HTTP ${apiRes.status}`);
+            }
+            const data = await apiRes.json();
+            replyText = (data?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+            modelUsed = model;
+            break;
+          } catch (err) {
+            if (model === models.at(-1)) { json(response, 502, { error: err.message || "Could not answer right now." }); return; }
+          }
+        }
+        logUsage("chat.reply", { account: account?.id?.slice(0, 8) || "local", model: modelUsed || "unknown", host: siteLabel ? safeHost(siteLabel) : "" });
+        json(response, 200, { ok: true, reply: replyText || "Done." });
+        return;
+      }
+      if (!anonymous && url.pathname === "/api/personas" && request.method === "GET") {
+        const root = !account ? registry.currentRoot() : null;
+        let actors = {};
+        let uiMap = null;
+        if (root) {
+          try {
+            const { readProjectConfig } = await import("./project-config.js");
+            actors = readProjectConfig(root)?.config?.actors || {};
+          } catch {}
+          try {
+            const mapPath = path.join(root, ".tapp", "ui-map.json");
+            if (fs.existsSync(mapPath)) uiMap = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+          } catch {}
+        }
+        const surfaceKind = String(url.searchParams.get("surface") || "web").trim();
+        const brandHost = String(url.searchParams.get("url") || "").trim();
+        let matchedBrand = null;
+        try {
+          const brandStore = BrandStore.forOwner(homeRoot(), ownerKey);
+          const allBrands = brandStore.list();
+          let matchedRow = null;
+          if (brandHost) {
+            const targetHost = new URL(brandHost).host.replace(/^www\./, "");
+            matchedRow = allBrands.find((b) => { try { return new URL(b.url).host.replace(/^www\./, "") === targetHost; } catch { return false; } }) || null;
+          } else if (allBrands.length) {
+            matchedRow = allBrands[0];
+          }
+          if (matchedRow?.slug) matchedBrand = brandStore.get(matchedRow.slug);
+        } catch {}
+        let personas = null;
+        if (brandHost) {
+          const recentAudits = listAudits(20, ownerKey, hosted);
+          const targetHost = (() => { try { return new URL(brandHost).host.replace(/^www\./, ""); } catch { return ""; } })();
+          const matchedAudit = targetHost ? recentAudits.find((a) => { try { return new URL(a.url).host.replace(/^www\./, "") === targetHost; } catch { return false; } }) : null;
+          if (Array.isArray(matchedAudit?.suggestedCustomers) && matchedAudit.suggestedCustomers.length) {
+            personas = matchedAudit.suggestedCustomers;
+          } else if (matchedAudit || matchedBrand) {
+            personas = await deriveJourneysFromObservation({ url: brandHost, brand: matchedBrand, audit: matchedAudit, actors, uiMap });
+          }
+        }
+        if (!personas) personas = derivePersonas({ actors, uiMap, brand: matchedBrand, surfaceKind });
+        const runsDir = path.join(agentRoot(), "persona-runs");
+        const runs = [];
+        if (fs.existsSync(runsDir)) {
+          for (const id of fs.readdirSync(runsDir).sort().reverse().slice(0, 12)) {
+            const reportFile = path.join(runsDir, id, "persona-report.json");
+            if (!fs.existsSync(reportFile)) continue;
+            try {
+              const r = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+              runs.push({ id, target: r.target, generatedAt: r.generatedAt, counts: r.counts, savedFlows: r.savedFlows || [] });
+            } catch {}
+          }
+        }
+        json(response, 200, { personas, runs });
+        return;
+      }
       // Brands kept to come back to (ADR-0013). An owner's, by the same key as everything else
       // they own; a visitor keeps nothing and is told so by the allowlist.
       if (!anonymous && url.pathname === "/api/brands" && request.method === "GET") {
@@ -1550,6 +2053,21 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           journeys = store.list().map((journey) => ({ ...journey, group: "" }));
         }
         json(response, 200, { journeys });
+        return;
+      }
+      const journeyYamlMatch = !anonymous && request.method === "GET" ? url.pathname.match(/^\/api\/journeys\/([a-z0-9-]{1,60})\/yaml$/) : null;
+      if (journeyYamlMatch) {
+        const slug = journeyYamlMatch[1];
+        const store = journeyStore();
+        const file = store.flowPath(slug);
+        if (!file || !file.startsWith(store.root + path.sep) || !fs.existsSync(file)) { json(response, 404, { error: "Saved check not found." }); return; }
+        const content = fs.readFileSync(file, "utf8");
+        response.writeHead(200, {
+          "content-type": "text/yaml; charset=utf-8",
+          "cache-control": "no-store",
+          "content-disposition": `attachment; filename="${slug}.yml"`,
+        });
+        response.end(content);
         return;
       }
       // Bring a journey you already have. A repository's committed Flow, or one an agent wrote,
@@ -1804,7 +2322,10 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             contract: customerProductContract, supportedPlatforms: ["web"], runners: [],
             access: "account", email: account.email, signInProvider, signInOptions, viaToken, admin: isAdmin(account),
             // What the cloud will do for this account, and until when (ADR-0011 §3).
-            plan: isAdmin(account) ? { kind: "owner", allowed: true, endsAt: null, daysLeft: null } : accounts.entitlement(account),
+            plan: isAdmin(account)
+              ? { kind: "owner", tier: "owner", allowed: true, endsAt: null, daysLeft: null, explorationsUsed: 0, explorationsLimit: null, maxParallelCustomers: 10, unlimitedFlowReruns: true }
+              : accounts.entitlement(account),
+            tiers: PLAN_TIERS,
             accepts: ["url"],
             selfHostOnly: ["path", "github", "bundle", "app", "apk"],
             // What tapp drives, and what THIS machine can start. The Studio shows all of it:
@@ -1819,6 +2340,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             csrfToken, mode: "public", product: "Tapp", root: null, repository: null, repositories: [],
             contract: customerProductContract, supportedPlatforms: ["web"], runners: [],
             access: "anonymous", signInProvider, signInOptions,
+            ...(turnstileActive ? { turnstileSiteKey } : {}),
             // The prompt screen offers folders, bundle ids and builds. None of them can be
             // STARTED in a hosted Studio — there is no Mac, no simulator and no access to the
             // visitor's disk. `accepts` says what can start here; `platforms` says what tapp
@@ -1964,12 +2486,66 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           return;
         }
         if (prompt.kind === "business") {
-          if (body.searchAppStore === true) {
-            const discovery = await discoverApps(prompt.value);
-            json(response, 200, { kind: "business", ...discovery });
+          if (body.searchBusinesses === true || body.searchAppStore === true) {
+            const fetchPage = surfaceFetch || (enforcePublicEgress ? publicGet : fetchPublicPage);
+            let searchQuery = prompt.value;
+            let intent = null;
+            if (prompt.naturalLanguage) {
+              const serverApiKey = !anonymous ? (String(process.env.ANTHROPIC_API_KEY || "").trim() || (!hosted ? readApiKey() : "")) : "";
+              const interpreted = await interpretNaturalPrompt(prompt.value, {
+                apiKey: serverApiKey,
+                onUsage: (u) => logUsage("prompt.interpret", { inputTokens: u.input_tokens || 0, outputTokens: u.output_tokens || 0 }),
+              });
+              if (interpreted?.url && !interpreted.businessQuery) {
+                json(response, 200, {
+                  kind: "intent",
+                  url: interpreted.url,
+                  goal: interpreted.goal,
+                  customerName: interpreted.customerName,
+                  device: interpreted.device,
+                });
+                return;
+              }
+              if (interpreted) {
+                searchQuery = interpreted.businessQuery || fallbackBusinessQuery(prompt.value);
+                intent = {
+                  businessQuery: searchQuery,
+                  suggestedUrl: interpreted.url || null,
+                  goal: interpreted.goal,
+                  customerName: interpreted.customerName,
+                  device: interpreted.device,
+                };
+              } else {
+                searchQuery = fallbackBusinessQuery(prompt.value);
+                intent = {
+                  businessQuery: searchQuery,
+                  suggestedUrl: null,
+                  goal: prompt.goal || prompt.value,
+                  customerName: prompt.customerName || "Custom Visitor",
+                  device: prompt.device || "desktop",
+                };
+              }
+            }
+            const discovery = await discoverBusinesses(searchQuery, { fetchPage });
+            // If Haiku had a high-confidence official URL and search returned no matches (or an exact host match), surface it cleanly.
+            if (intent?.suggestedUrl) {
+              const normHost = (u) => { try { return new URL(u).hostname.replace(/^www\./, "").toLowerCase(); } catch { return ""; } };
+              const targetHost = normHost(intent.suggestedUrl);
+              const hasMatch = (discovery.matches || []).some((m) => m.website && normHost(m.website) === targetHost);
+              if (!hasMatch && targetHost) {
+                discovery.matches = [
+                  { name: intent.businessQuery || targetHost, host: targetHost, website: intent.suggestedUrl, surfaces: [{ kind: "website", label: "Web", url: intent.suggestedUrl }] },
+                  ...(discovery.matches || []),
+                ];
+                if (!discovery.message || /No matching/i.test(discovery.message)) {
+                  discovery.message = `Found ${intent.businessQuery || targetHost} — pick a match below to run your check.`;
+                }
+              }
+            }
+            json(response, 200, { kind: "business", ...discovery, ...(intent ? { intent } : {}) });
             return;
           }
-          json(response, 200, { kind: "business", message: "Search the name in the App Store, or enter the website to audit it read-only." });
+          json(response, 200, { kind: "business", message: "Search for a business across websites and app stores, or enter its website directly." });
           return;
         }
         json(response, 200, { kind: prompt.kind, value: prompt.value });
@@ -2086,7 +2662,11 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const thread = /^[a-z0-9-]{1,40}$/.test(String(body.thread || "")) ? String(body.thread) : "studio";
         const engines = withApiKey(detectEngines());
         const engine = engines.find((e) => e.id === selectedEngineId(engines));
+        if (!engine && engines.some((e) => e.id === "claude" && e.state === "warning")) { json(response, 409, { error: "Sign in with Claude to start.", signIn: "claude" }); return; }
         if (!engine) throw Object.assign(new Error("No coding agent is signed in on this machine. Install Claude Code and sign in with your Claude account, then try again."), { statusCode: 400 });
+        // Not signed in is not an error to read: the chat offers "Sign in with Claude" and sends the
+        // message once it is done.
+        if (!engine.usable && engine.id === "claude" && engine.state === "warning") { json(response, 409, { error: "Sign in with Claude to start.", signIn: "claude" }); return; }
         if (!engine.usable) throw Object.assign(new Error(`${engine.label}: ${engine.detail} ${engine.fix}`.trim()), { statusCode: 400 });
         if (!engine.drives) throw Object.assign(new Error(`${engine.label} is found and signed in, but driving tapp from the chat runs on Claude Code and Codex for now. Choose one of those under “Your agent”.`), { statusCode: 400 });
         const threadsFile = path.join(agentRoot(), "threads.json");
@@ -2103,18 +2683,22 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const systemPromptFile = agentSystemPromptFile(hands);
         // Codex takes no system-prompt file: the Studio's brief opens the first turn of a thread.
         const codexPrompt = resume ? prompt : `${fs.readFileSync(systemPromptFile, "utf8")}\n\n---\n\n${prompt}`;
-        const args = engine.id === "codex"
-          ? codexArguments({ prompt: codexPrompt, resume, mcpServer: tappMcpServer({ packageRoot }), cwd, hands })
-          : claudeArguments({ prompt, resume, mcpConfig: tappMcpConfig({ packageRoot }), systemPromptFile, hands });
         const job = startJob(operation, async (progress) => {
-          progress({ phase: "agent", text: resume ? "Continuing the thread." : "Starting a new thread." });
+          progress({ phase: "agent-tool", text: resume ? "Continuing the thread." : "Starting a new thread." });
+          // The services the project runs on are ready before the agent needs them, so it never
+          // meets a signed-out command line and tells the owner to open a terminal.
+          const waitingOn = hands && root ? await readyServices(root, { home: homeRoot(), env: process.env, state: serviceSignIns, say: (text) => progress({ phase: "setup-waiting", text }) }) : [];
+          const note = waitingOn.length ? `\n\n(From tapp, not the owner: the ${waitingOn.join(" and ")} sign-in is waiting for the owner to click Authorize in the browser tab tapp opened — tapp has already asked them. Do not ask them to use a terminal or a token. Do what you can without it, and tell them you will carry on once they have clicked.)` : "";
+          const args = engine.id === "codex"
+            ? codexArguments({ prompt: codexPrompt + note, resume, mcpServer: tappMcpServer({ packageRoot }), cwd, hands })
+            : claudeArguments({ prompt: prompt + note, resume, mcpConfig: tappMcpConfig({ packageRoot }), systemPromptFile, hands });
           // A plan is never overridden: the key goes into Claude Code's environment only when the
           // key is what this engine is running on. Codex never sees it.
-          const childEnv = { ...process.env };
+          const childEnv = { ...process.env, PATH: toolsPath(homeRoot(), process.env) };
           if (engine.id === "claude" && engine.billing === "api-key" && readApiKey()) childEnv.ANTHROPIC_API_KEY = readApiKey(); else delete childEnv.ANTHROPIC_API_KEY;
           const run = engine.id === "codex"
             ? runCodex({ binary: engine.binary, args, cwd, env: childEnv, onEvent: (event) => { for (const line of codexLines(event)) progress(line); } })
-            : runClaude({ binary: engine.binary, args, cwd, env: childEnv, onEvent: (event) => { for (const line of agentLines(event)) progress(line); } });
+            : runClaude({ binary: engine.binary, args, cwd, env: childEnv, onEvent: (event) => { for (const line of agentLines(event)) progress(line.image ? keepAgentShot(job, line.image) : line); } });
           job.agent = run;
           let outcome;
           try { outcome = await run.done; }
@@ -2133,17 +2717,291 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       // Setting this machine up by doing it (ADR-0015): one step by id, or `all` for every step
       // that needs nobody's permission. An operation, so the card shows each line as it happens.
       // A hosted Studio installs nothing, on anyone's machine.
+      if (operation === "persona-team") {
+        const hostedSignedIn = hosted && Boolean(account);
+        const hostedAdmin = hosted && Boolean(account && isAdmin(account));
+        const localOperator = !hosted && !anonymous && !account;
+        if (!hostedSignedIn && !localOperator) {
+          json(response, 401, {
+            error: "Create a free account to run your first customer test — saved checks re-run free forever.",
+          });
+          return;
+        }
+        const quota = checkAiQuota(account);
+        if (!quota.allowed) {
+          logUsage("refused", { account: account?.id?.slice(0, 8), reason: "ai-quota", tier: quota.plan?.tier || "free", status: quota.status });
+          json(response, quota.status || 402, { error: quota.error, ...(quota.plan ? { plan: quota.plan } : {}) });
+          return;
+        }
+        const targetUrl = String(body.url || "").trim();
+        if (!/^https?:\/\//i.test(targetUrl)) throw Object.assign(new Error("Please provide an http(s) website address"), { statusCode: 400 });
+
+        const serverApiKey = String(process.env.ANTHROPIC_API_KEY || "").trim() || (!hosted ? readApiKey() : "");
+        let engine = null;
+        if (!hostedSignedIn) {
+          const engines = withApiKey(detectEngines());
+          engine = engines.find((e) => e.id === selectedEngineId(engines)) || null;
+        }
+        const useHostedApiLoop = hostedSignedIn || (!engine?.usable || !engine?.drives);
+        if (useHostedApiLoop && !serverApiKey) {
+          throw Object.assign(
+            new Error(hostedAdmin
+              ? "Set ANTHROPIC_API_KEY in /etc/tapp-demo.env on this server before running hosted customer visits."
+              : "Hosted AI visits are temporarily unavailable right now. You can still run locally with: npx -y @aarwitz/tapp@latest app"),
+            { statusCode: hostedAdmin ? 400 : 503 },
+          );
+        }
+        const root = !hostedSignedIn ? registry.currentRoot() : null;
+        const cwd = root || agentRoot();
+        fs.mkdirSync(cwd, { recursive: true });
+        let actors = {};
+        let uiMap = null;
+        if (root) {
+          try {
+            const { readProjectConfig } = await import("./project-config.js");
+            actors = readProjectConfig(root)?.config?.actors || {};
+          } catch {}
+          try {
+            const mapPath = path.join(root, ".tapp", "ui-map.json");
+            if (fs.existsSync(mapPath)) uiMap = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+          } catch {}
+        }
+        // Tier-enforced concurrency: Free & Pro run 1 customer at a time; Premium & Owner up to 10.
+        const maxParallel = quota.maxParallel || 1;
+        const requestedPersonas = Array.isArray(body.personas) && body.personas.length
+          ? body.personas.slice(0, maxParallel)
+          : derivePersonas({ actors, uiMap, surfaceKind: "web" }).slice(0, 1);
+        const runId = `visit-${Date.now().toString(36)}`;
+        const runDir = path.join(agentRoot(), "persona-runs", runId);
+        fs.mkdirSync(runDir, { recursive: true });
+        const visitCaptureId = `web-visit-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
+        const visitCaptureDir = path.join(captureRoot(), visitCaptureId);
+        fs.mkdirSync(visitCaptureDir, { recursive: true });
+        if (ownerKey) setCaptureOwner(visitCaptureId, ownerKey);
+        const hands = !useHostedApiLoop ? agentHands() : false;
+        const systemPromptFile = !useHostedApiLoop ? agentSystemPromptFile(hands) : "";
+        if (hostedSignedIn && !hostedAdmin && quota.tier === "free") dailyFreeAi.count += 1;
+        const job = startJob(operation, async (progress) => {
+          const single = requestedPersonas.length === 1;
+          progress({ phase: "persona", text: single ? `${requestedPersonas[0].avatar || "🛍️"} ${requestedPersonas[0].name} is visiting ${targetUrl}…` : `🛍️ Starting ${requestedPersonas.length} customer visits in parallel on ${targetUrl}…` });
+          const isLocalTarget = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(targetUrl);
+          const allowMutations = !hostedSignedIn && (body.allowMutations === true || isLocalTarget);
+
+          let results;
+          if (useHostedApiLoop) {
+            const { runHostedCustomerVisit } = await import("./customer-visit.js");
+            const slots = browserSlots();
+            if (requestedPersonas.length > slots.free) progress({ phase: "persona", text: `This server runs ${slots.limit} browsers at a time, so ${Math.min(slots.free, requestedPersonas.length)} customer${slots.free === 1 ? "" : "s"} start now and the rest as browsers free up.` });
+            results = await Promise.allSettled(requestedPersonas.map(async (persona) => {
+              const out = await runHostedCustomerVisit({
+                url: targetUrl,
+                persona,
+                apiKey: serverApiKey,
+                maxTurns: Number(body.maxTurns) || 12,
+                allowMutations,
+                runDir,
+                captureDir: single ? visitCaptureDir : "",
+                onProgress: single ? (line) => progress(line) : () => {},
+                onFrame: single ? (img) => progress(keepAgentShot(job, img)) : () => {},
+              });
+              progress({ phase: "persona", text: `${persona.avatar || "✅"} ${persona.name} finished their visit.` });
+              return out;
+            }));
+          } else {
+            const childEnv = { ...process.env, PATH: toolsPath(homeRoot(), process.env) };
+            if (engine.id === "claude" && engine.billing === "api-key" && readApiKey()) childEnv.ANTHROPIC_API_KEY = readApiKey(); else delete childEnv.ANTHROPIC_API_KEY;
+            const safetyInstruction = allowMutations
+              ? `This is a local/test environment — you may fill forms and test end-to-end checkout/booking flows.`
+              : `LIVE SITE SAFETY (REQUIRED): Inspect pages, pricing, navigation, and checkout previews strictly READ-ONLY. NEVER submit real contact forms, signups, bookings, or purchases on this live website. Stop before any final submit/order button and report what a customer sees.`;
+            results = await Promise.allSettled(requestedPersonas.map(async (persona) => {
+              const personaPrompt = [
+                `You are visiting ${targetUrl} as a real customer: **${persona.name}** (device: ${persona.device || "desktop"}).`,
+                `Why this visit matters: ${persona.why || persona.goal}`,
+                `Goal: ${persona.goal}`,
+                safetyInstruction,
+                persona.checks?.length ? `What to pay attention to: ${persona.checks.join(", ")}.` : "",
+                `Use tapp_session (prefer \`steps\` and \`script\` with \`tapp.locate()\`, \`tapp.saveFlow()\`, and \`tapp.checkpointFinding(item, { dir: ${JSON.stringify(runDir)} })\`). Take a \`tapp_session\` screenshot at key moments so the owner can watch your visit live.`,
+                `Record each finding via \`tapp.checkpointFinding\` with layer: "bug" (actually broken), "friction" (where a customer gets stuck or confused), or "taste" (idea to grow sales or views), plus persona: ${JSON.stringify(persona.name)}, recommendation: "<concrete fix>", and evidence: "<exact URL, text, or error seen>".`,
+                allowMutations
+                  ? `Save your main journey as a repeatable check via \`save_flow\` or \`tapp.saveFlow\`. Finish with a short plain-English summary for the business owner.`
+                  : `Save a read-only navigation check (no form submission) if useful, and finish with a short plain-English summary for the business owner.`,
+              ].filter(Boolean).join("\n\n");
+              const args = engine.id === "codex"
+                ? codexArguments({ prompt: `${fs.readFileSync(systemPromptFile, "utf8")}\n\n---\n\n${personaPrompt}`, resume: "", mcpServer: tappMcpServer({ packageRoot }), cwd, hands })
+                : claudeArguments({ prompt: personaPrompt, resume: "", mcpConfig: tappMcpConfig({ packageRoot }), systemPromptFile, hands });
+              const run = engine.id === "codex"
+                ? runCodex({ binary: engine.binary, args, cwd, env: childEnv, onEvent: single ? (ev) => { for (const line of codexLines(ev)) progress(line); } : () => {} })
+                : runClaude({ binary: engine.binary, args, cwd, env: childEnv, onEvent: single ? (ev) => { for (const line of agentLines(ev)) progress(line.image ? keepAgentShot(job, line.image) : line); } : () => {} });
+              const out = await run.done;
+              progress({ phase: "persona", text: `${persona.avatar || "✅"} ${persona.name} finished their visit.` });
+              return { persona: persona.id, name: persona.name, avatar: persona.avatar || "🛍️", turns: out.turns || 0, summary: String(out.text || "").slice(0, 2000), isError: Boolean(out.isError) };
+            }));
+          }
+          const jsonlPath = path.join(runDir, "findings.jsonl");
+          const items = fs.existsSync(jsonlPath)
+            ? fs.readFileSync(jsonlPath, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+            : [];
+          const flowsDir = path.join(cwd, ".tapp", "flows");
+          const savedFlows = !hostedSignedIn && fs.existsSync(flowsDir) ? fs.readdirSync(flowsDir).filter((f) => /\.(?:ya?ml|json)$/i.test(f)).map((f) => `.tapp/flows/${f}`) : [];
+          const report = buildLayeredFeedbackReport({ target: targetUrl, personas: requestedPersonas, items, savedFlows });
+          const markdown = formatLayeredFeedbackMarkdown(report);
+          fs.writeFileSync(path.join(runDir, "persona-report.json"), JSON.stringify(report, null, 2));
+          fs.writeFileSync(path.join(runDir, "persona-report.md"), markdown);
+          // Backend-only token & cost telemetry (never sent to the customer UI).
+          let totalInput = 0;
+          let totalOutput = 0;
+          let totalUsd = 0;
+          let totalTurns = 0;
+          let modelUsed = "";
+          const runs = results.map((r, i) => {
+            if (r.status !== "fulfilled") {
+              const errMsg = String(r.reason?.message || r.reason || "Customer visit failed");
+              progress({ phase: "persona", text: `⚠️ ${requestedPersonas[i].name} could not finish: ${errMsg}` });
+              return { persona: requestedPersonas[i].id, name: requestedPersonas[i].name, isError: true, error: errMsg };
+            }
+            const { _usage, ...clean } = r.value || {};
+            totalTurns += Number(clean.turns || 0);
+            if (_usage) {
+              modelUsed = modelUsed || _usage.model || "";
+              totalInput += Number(_usage.input_tokens || 0);
+              totalOutput += Number(_usage.output_tokens || 0);
+              totalUsd += Number(_usage.estUsd || 0);
+            }
+            return clean;
+          });
+          const visitErrors = runs.filter((r) => r.isError && r.error).map((r) => redactUrls(r.error).slice(0, 240));
+          if (hostedSignedIn && !hostedAdmin && account && runs.some((r) => !r.isError)) {
+            accounts.recordExploration(account.id);
+          }
+          logUsage("customer.visit", {
+            account: account?.id?.slice(0, 8) || "local",
+            tier: quota.tier,
+            host: safeHost(targetUrl),
+            runner: useHostedApiLoop ? "direct-api" : `local-${engine?.id || "agent"}`,
+            model: modelUsed || (engine?.id || "unknown"),
+            customers: requestedPersonas.length,
+            turns: totalTurns,
+            inputTokens: totalInput,
+            outputTokens: totalOutput,
+            estUsd: Math.round(totalUsd * 10000) / 10000,
+            ...(visitErrors.length ? { errors: visitErrors } : {}),
+          });
+          if (runs.length && runs.every((r) => r.isError)) {
+            throw new Error(runs[0].error || "Customer visit could not complete.");
+          }
+          // Write a real capture + visual report.html so the link appears immediately in chat and
+          // the customer visit shows up cleanly in the Runs tab alongside recon runs.
+          const visitHost = (() => { try { return new URL(targetUrl).hostname.replace(/^www\./, ""); } catch { return targetUrl; } })();
+          const primaryCustomer = runs.find((r) => !r.isError) || runs[0] || {};
+          const totalActions = runs.reduce((sum, r) => sum + Number(r.actionsPerformed || 0), 0);
+          const allScreens = [...new Set(runs.flatMap((r) => Array.isArray(r.visitedScreens) ? r.visitedScreens : []))];
+          const visitFindings = (report.bugs || []).map((b) => ({
+            type: "customer_bug",
+            severity: b.severity || "high",
+            title: b.title,
+            detail: b.detail,
+            screen: b.surface || targetUrl,
+            recommendation: b.recommendation,
+            authority: b.authority || "model-observed",
+          }));
+          const visitImpressions = [
+            ...(report.friction || []).map((f) => ({ layer: "friction", title: f.title, detail: f.detail, recommendation: f.recommendation })),
+            ...(report.taste || []).map((t) => ({ layer: "taste", title: t.title, detail: t.detail, recommendation: t.recommendation })),
+          ];
+          const visitCounts = {
+            critical: visitFindings.filter((f) => f.severity === "critical").length,
+            high: visitFindings.filter((f) => f.severity === "high").length,
+            medium: visitFindings.filter((f) => f.severity === "medium").length,
+            low: visitFindings.filter((f) => f.severity === "low").length,
+            total: visitFindings.length,
+          };
+          const visitHeadline = `${primaryCustomer.name || "Customer"} on ${visitHost} — ${report.counts.bugs} broken, ${report.counts.friction} friction, ${report.counts.taste} growth idea(s)`;
+          const visitReportDoc = {
+            kind: "tapp-customer-visit",
+            platform: "web",
+            target: targetUrl,
+            headline: visitHeadline,
+            summary: primaryCustomer.summary || "",
+            inconclusive: false,
+            screensExplored: Math.max(1, allScreens.length),
+            actionsPerformed: totalActions,
+            findingCounts: visitCounts,
+            findings: visitFindings,
+            firstImpressions: visitImpressions,
+            checkedFor: [`Live customer visit on ${visitHost}`, "Broken controls, dead links, and failed ordering/booking paths", "Usability friction and growth / taste opportunities"],
+            notChecked: ["Irreversible payments, real bookings, or account deletion"],
+          };
+          try {
+            writeCaptureProvenance(visitCaptureDir, { kind: "explore", platform: "web", target: targetUrl, origin: "studio-prompt" });
+            fs.writeFileSync(path.join(visitCaptureDir, "report.json"), JSON.stringify(visitReportDoc, null, 2));
+            writeHtmlReport(visitCaptureDir, { report: visitReportDoc, label: `${primaryCustomer.name || "Customer visit"} · ${visitHost}` });
+          } catch { /* capture evidence is best-effort */ }
+
+          // Auto-save the verified interaction path as a $0 deterministic Flow YAML so it can be
+          // scheduled or replayed without spending AI tokens.
+          let savedFlow = null;
+          const recordedSteps = Array.isArray(primaryCustomer.recordedSteps) ? primaryCustomer.recordedSteps : [];
+          if (recordedSteps.length >= 2) {
+            try {
+              const store = journeyStore();
+              const flowName = `${visitHost} — ${String(primaryCustomer.name || "Customer").slice(0, 42)}`;
+              const finalScreen = allScreens.at(-1);
+              const steps = [...recordedSteps.slice(0, 20), ...(finalScreen ? [{ assert_screen: finalScreen }] : [])];
+              const flow = { name: flowName, platform: "web", url: targetUrl, steps };
+              const kept = store.keep({ flow, yaml: flowToYaml(flow), steps: steps.length, screens: allScreens, signedIn: false }, { replace: true });
+              savedFlow = { slug: kept.slug, name: kept.name, steps: kept.steps };
+            } catch { /* best-effort flow save */ }
+          }
+          const visitRecording = primaryCustomer.recording
+            || ["exploration.mp4", "exploration.webm"].find((name) => fs.existsSync(path.join(visitCaptureDir, name)))
+            || null;
+          return {
+            kind: "persona-team",
+            runId,
+            capture: { id: visitCaptureId, ...(visitRecording ? { recording: visitRecording } : {}) },
+            ...(visitRecording ? { recording: visitRecording } : {}),
+            ...(savedFlow ? { savedFlow } : {}),
+            report,
+            markdown,
+            runs,
+            personas: runs,
+          };
+        }, null, { lane: ownerKey || OPERATOR_LANE });
+        job.ownerKey = ownerKey;
+        json(response, 202, { job: publicJob(job, { hosted }) });
+        return;
+      }
       if (operation === "setup") {
         if (hosted) throw Object.assign(new Error("A hosted Studio installs nothing. Run tapp on your own machine to set it up."), { statusCode: 404 });
         const report = await doctorReport();
         const plan = setupPlan({ report, engines: withApiKey(detectEngines()), platform: process.platform });
+        // The services the open project runs on (project-services.js). Found from the project, so an
+        // owner never has to know their app is on Railway; signed in with each vendor's own login.
+        const services = detectServices(registry.currentRoot());
         const asked = String(body.step || "all");
-        const ids = asked === "all" ? automaticSteps(plan) : [asked];
+        const ids = asked === "all" ? [...automaticSteps(plan), ...services.map((service) => `service:${service.id}`)] : [asked];
+        const known = (id) => plan.some((step) => step.id === id) || (id.startsWith("service:") && services.some((service) => `service:${service.id}` === id));
         if (!ids.length) { json(response, 200, { kind: "setup", steps: [], nothingToDo: true }); return; }
-        if (ids.some((id) => !plan.some((step) => step.id === id))) throw Object.assign(new Error("That is not something tapp sets up on this machine"), { statusCode: 400 });
+        if (ids.some((id) => !known(id))) throw Object.assign(new Error("That is not something tapp sets up on this machine"), { statusCode: 400 });
         const job = startJob(operation, async (progress) => {
           const steps = [];
           for (const id of ids) {
+            if (id.startsWith("service:")) {
+              const service = services.find((candidate) => `service:${candidate.id}` === id);
+              try {
+                const outcome = await signInService(service.id, { home: homeRoot(), env: process.env,
+                  // The one line a person needs, said as a question would be; everything else is detail.
+                  say: (text) => progress({ phase: "setup-waiting", text }),
+                  onProgress: (text) => progress({ phase: "setup", text: `${service.label}: ${text}` }) });
+                steps.push({ id, label: service.label, ...outcome });
+                if (outcome.done && !outcome.already) progress({ phase: "setup-done", text: `Signed in to ${service.label}.` });
+                if (outcome.waiting) progress({ phase: "setup-waiting", text: outcome.waiting });
+              } catch (error) {
+                steps.push({ id, label: service.label, error: error.message });
+                progress({ phase: "setup-warning", text: `${service.label}: ${error.message}` });
+              }
+              continue;
+            }
             const step = SETUP_STEPS.find((candidate) => candidate.id === id);
             try {
               const outcome = await runSetupStep(id, { home: homeRoot(), packageRoot, env: process.env,
@@ -2167,7 +3025,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         if (anonymous) { json(response, 401, { error: "Sign in to replay a journey" }); return; }
         const store = journeyStore();
         const root = !account ? registry.currentRoot() : null;
-        const name = String(body.name || "").replace(/\.ya?ml$/i, "");
+        const name = String(body.name || body.slug || "").replace(/\.ya?ml$/i, "");
         if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(name) || name.includes("..")) throw Object.assign(new Error("That is not a journey name"), { statusCode: 400 });
         // A repository journey may sit in a subfolder; a kept one is a flat slug in its store.
         const flowPath = root ? path.join(root, ".tapp", "flows", `${name}.yml`) : store.flowPath(name);
@@ -2203,39 +3061,71 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         return;
       }
       // A brand map (ADR-0013): the website's surfaces — stores, channels, handles — found from
-      // its homepage and each checked the way it allows, read-only, never signed in. For a
-      // visitor on the hosted Studio every fetch is pinned to a public address, as the audit's
-      // browser is; on the person's own machine it reads what that machine can reach.
+      // its homepage (plus any surfaces already discovered during search) and each checked the way
+      // it allows, read-only, never signed in. A down or 404 website is reported honestly on its
+      // own row instead of crashing the whole business view.
       if (operation === "brand") {
-        let site;
-        try { site = new URL(String(body.url || "")); } catch { throw Object.assign(new Error("A brand map starts from a website: give its http(s) URL"), { statusCode: 400 }); }
-        if (!/^https?:$/.test(site.protocol)) throw Object.assign(new Error("A brand map starts from a website: give its http(s) URL"), { statusCode: 400 });
+        const rawUrl = String(body.url || "").trim();
+        const knownSurfaces = Array.isArray(body.knownSurfaces) ? body.knownSurfaces.slice(0, 12) : [];
+        const brandName = String(body.name || "").trim().slice(0, 120);
+        let site = null;
+        if (rawUrl) {
+          try { site = new URL(rawUrl); } catch { throw Object.assign(new Error("A brand map needs a valid http(s) URL"), { statusCode: 400 }); }
+          if (!/^https?:$/.test(site.protocol)) throw Object.assign(new Error("A brand map needs a valid http(s) URL"), { statusCode: 400 });
+        } else if (!knownSurfaces.length) {
+          throw Object.assign(new Error("A brand map starts from a website or known app listing"), { statusCode: 400 });
+        }
         const fetchPage = surfaceFetch || (enforcePublicEgress ? publicGet : fetchPublicPage);
-        const brandHost = site.hostname.replace(/^www\./, "");
-        logUsage("brand.start", { visitor: (visitorId || "operator").slice(0, 8), host: safeHost(site.href) });
+        const brandHost = site ? site.hostname.replace(/^www\./, "") : "";
+        const slugKey = slugify(brandHost || brandName || "brand");
+        logUsage("brand.start", { visitor: (visitorId || "operator").slice(0, 8), host: site ? safeHost(site.href) : slugKey });
         const job = startJob(operation, async (progress) => {
-          progress({ phase: "brand", text: `Reading ${brandHost} — nothing will be clicked.` });
-          let home;
-          try { home = await fetchPage(site.href); } catch (error) { throw new Error(`Could not read ${brandHost}: ${error.message}`); }
-          if (home.status < 200 || home.status >= 400) throw new Error(`${brandHost} answered ${home.status}.`);
-          // YouTube through its official API when this deployment has a key (TAPP_YOUTUBE_API_KEY);
-          // through the public page otherwise, which YouTube often does not show to a visitor.
-          const brand = await mapBrand({ baseUrl: home.url || site.href, html: home.text, fetchPage, youtubeKey: String(process.env.TAPP_YOUTUBE_API_KEY || "").trim(), onProgress: (text) => progress({ phase: "brand", text }) });
+          let home = null;
+          let homeHtml = "";
+          let websiteCheck = null;
+          if (site) {
+            progress({ phase: "brand", text: `Finding ${brandHost}'s website, apps, and social channels…` });
+            try {
+              home = await fetchPage(site.href);
+              if (home.status >= 200 && home.status < 400) {
+                homeHtml = home.text || "";
+                websiteCheck = { status: "ok", httpStatus: home.status, note: `Reachable: ${pageTitle(homeHtml, { host: brandHost })}`, checkedAt: new Date().toISOString() };
+              } else {
+                websiteCheck = { status: "unreachable", httpStatus: home.status, note: `${brandHost} returned HTTP ${home.status} (website appears down).`, checkedAt: new Date().toISOString() };
+                progress({ phase: "brand", text: `${brandHost} returned HTTP ${home.status} — checking other surfaces.` });
+              }
+            } catch (error) {
+              websiteCheck = { status: "unreachable", httpStatus: null, note: `Could not reach ${brandHost}: ${error.message}`, checkedAt: new Date().toISOString() };
+              progress({ phase: "brand", text: `Could not reach ${brandHost} (${error.message}) — checking other surfaces.` });
+            }
+          } else {
+            progress({ phase: "brand", text: `Checking known surfaces for ${brandName || "this business"}…` });
+          }
+          const brand = await mapBrand({
+            baseUrl: site ? (home?.url || site.href) : "",
+            html: homeHtml,
+            knownSurfaces,
+            brandName,
+            websiteCheck,
+            fetchPage,
+            youtubeKey: String(process.env.TAPP_YOUTUBE_API_KEY || "").trim(),
+            onProgress: (text) => progress({ phase: "brand", text }),
+          });
           const counts = { ok: 0, warning: 0, "not-checked": 0, unreachable: 0 };
-          for (const surface of [brand.website, ...brand.surfaces]) counts[surface.check.status] = (counts[surface.check.status] || 0) + 1;
-          // A visitor's map is theirs for the page; an owner's is kept to come back to, and
-          // compared with the one before it — the change is the news.
+          for (const surface of [...(brand.website ? [brand.website] : []), ...brand.surfaces]) {
+            counts[surface.check.status] = (counts[surface.check.status] || 0) + 1;
+          }
           let changes = [];
           let alertsSent = [];
           if (!anonymous) {
             const store = BrandStore.forOwner(homeRoot(), ownerKey);
-            const kept = store.keep(slugify(brandHost), { ...brand, url: site.href, counts });
+            const kept = store.keep(slugKey, { ...brand, url: site ? site.href : (brand.surfaces[0]?.url || ""), counts });
             changes = kept.changes;
             for (const change of changes) progress({ phase: "brand", text: `${change.label}${change.handle && change.kind !== "website" ? ` ${change.handle}` : ""}: ${change.change === "broke" ? "stopped answering" : change.change === "recovered" ? "answering again" : change.change === "appeared" ? "newly linked from the site" : change.change === "gone" ? "no longer linked from the site" : change.change === "seen" ? "shown to a visitor now" : "no longer shown to a visitor"}.` });
             if (account) alertsSent = await announceBrandChanges({ alerts: AlertStore.forAccount(accounts.root, account.id), brandName: brand.name, changes, origin: publicOrigins[0] || "" });
           }
-          logUsage("brand.mapped", { visitor: (visitorId || "operator").slice(0, 8), host: safeHost(site.href), surfaces: brand.surfaces.length, changes: changes.length, ...counts });
-          return { kind: "brand", url: site.href, slug: slugify(brandHost), counts, changes, alertsSent, ...brand };
+          logUsage("brand.mapped", { visitor: (visitorId || "operator").slice(0, 8), host: site ? safeHost(site.href) : slugKey, surfaces: brand.surfaces.length, changes: changes.length, ...counts });
+          return { kind: "brand", url: site ? site.href : "", slug: slugKey, counts, changes, alertsSent, ...brand };
         }, null, { lane: ownerKey || OPERATOR_LANE });
         job.ownerKey = ownerKey;
         json(response, 202, { job: publicJob(job, { hosted }) });
@@ -2248,7 +3138,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         // Six was a quiet default with nothing in the UI to change it, so every site a visitor
         // pointed the Studio at came back as a six-page site — including ones with a dozen
         // sections, a login and a booking flow. A read-only page costs a couple of seconds.
-        const pages = Math.max(1, Math.min(20, Number(body.pages) || 12));
+        const pages = Math.max(1, Math.min(20, Number(body.pages) || 5));
         // Mint the capture id here so the evidence can be stamped as this visitor's before the
         // run writes anything; a capture that appeared first and was claimed afterwards would be
         // briefly readable by everyone.
@@ -2260,22 +3150,125 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const auditStartedMs = Date.now();
         usage.audits += 1;
         logUsage("audit.start", { visitor: (visitorId || "operator").slice(0, 8), host: safeHost(target.href), pages, totalAudits: usage.audits });
+        const auditQuota = checkAiQuota(account);
+        const canUseLlmJourneys = !hosted || auditQuota.allowed;
+        const journeyApiKey = canUseLlmJourneys ? (String(process.env.ANTHROPIC_API_KEY || "").trim() || (!hosted ? readApiKey() : "")) : "";
+        const isExploreRecon = body.purpose === "explore";
         const job = startJob(operation, async (progress) => {
           const { auditWebSite } = await import("./web-audit.js");
-          progress({ phase: "runtime", text: `Opening ${target.href} read-only (up to ${pages} pages, nothing will be clicked)` });
+          const reconNotes = [];
+          const insightTasks = [];
+          if (isExploreRecon) {
+            progress({ phase: "recon-start", text: `Taking a first look at ${target.hostname.replace(/^www\./, "")}…`, node: { host: target.hostname.replace(/^www\./, ""), total: pages } });
+          } else {
+            progress({ phase: "runtime", text: `Opening ${target.href} read-only (up to ${pages} pages, nothing will be clicked)` });
+          }
           const summary = await auditWebSite({
             url: target.href, pages, delayMs: 750, capturesDir: captureRoot(), captureId: auditCapture,
-            // Hand the page's screenshot to the progress channel: the Studio's device stage polls
-            // the job's latest frame, and without this an audit watches an empty panel for its
-            // whole run while the real screenshots sit in the capture.
-            onPage: (page, n) => progress({ phase: "explore", text: `Audited ${page.url} — ${page.findings.length} finding(s)`, current: n, total: pages, ...(page.frame || page.screenshot ? { screenshot: page.frame || page.screenshot } : {}) }),
+            // What tapp is doing on the page it is on, for the person watching it read.
+            ...(isExploreRecon ? { onLook: (event) => {
+              const name = !event.path || event.path === "/" ? "the home page" : event.path;
+              const text = event.step === "start" ? "Starting a browser"
+                : event.step === "open" ? `Opening ${name}`
+                : event.step === "controls" && event.count ? `Looking at ${event.count} links and buttons on ${name}`
+                : event.step === "links" && event.done === 0 ? `Checking where ${event.total} link${event.total === 1 ? " goes" : "s go"}`
+                : event.step === "problems" ? "Looking for anything broken or hard to read"
+                : event.step === "pictures" ? "Taking pictures for the report"
+                : "";
+              const { file, ...rest } = event;
+              progress({ phase: "recon-look", text, ...(event.page ? { current: event.page, total: pages } : {}),
+                node: { ...rest, ...(event.page ? { id: `n${event.page}` } : {}), ...(file ? { shot: `/evidence/captures/${encodeURIComponent(auditCapture)}/${encodeURIComponent(path.basename(file))}` } : {}) } });
+            } } : {}),
+            onPage: (page, n) => {
+              if (isExploreRecon) {
+                const pagePath = (() => { try { return new URL(page.url).pathname || "/"; } catch { return "/"; } })();
+                const frameFile = page.frame ? path.basename(page.frame) : (page.screenshot ? path.basename(page.screenshot) : "");
+                const shotUrl = frameFile ? `/evidence/captures/${encodeURIComponent(auditCapture)}/${encodeURIComponent(frameFile)}` : "";
+                const nodeId = `n${n}`;
+                const cleanTitle = String(page.title || "").trim().slice(0, 64) || (pagePath === "/" ? "Home" : pagePath);
+                progress({
+                  phase: "recon-node",
+                  text: `Studying ${pagePath === "/" ? "the home page" : pagePath}…`,
+                  current: n,
+                  total: pages,
+                  screen: cleanTitle,
+                  ...(page.frame || page.screenshot ? { screenshot: page.frame || page.screenshot } : {}),
+                  node: { id: nodeId, path: pagePath, title: cleanTitle, shot: shotUrl, controls: page.controlsExamined || 0, links: page.linksChecked?.total || 0 },
+                });
+                const task = summarizePageDiscovery({
+                  url: page.url,
+                  title: page.title,
+                  pageDigest: page.pageDigest,
+                  priorNotes: reconNotes.slice(-2),
+                  apiKey: journeyApiKey,
+                }).then((thought) => {
+                  if (thought) {
+                    reconNotes.push(thought);
+                    progress({ phase: "recon-thought", text: thought, node: { id: nodeId, path: pagePath, thought } });
+                  }
+                }).catch(() => {});
+                insightTasks.push(task);
+              } else {
+                progress({ phase: "explore", text: `Explored ${page.url} — ${page.findings.length} finding(s)`, current: n, total: pages, ...(page.frame || page.screenshot ? { screenshot: page.frame || page.screenshot } : {}) });
+              }
+            },
           });
+          // Automatically derive tailored customer journeys from the actual observed pages & brand.
+          let matchedBrand = null;
+          if (!anonymous) {
+            try {
+              const store = BrandStore.forOwner(homeRoot(), ownerKey);
+              const hostKeyName = target.hostname.replace(/^www\./, "");
+              const row = store.list().find((b) => { try { return new URL(b.url).hostname.replace(/^www\./, "") === hostKeyName; } catch { return false; } });
+              if (row?.slug) matchedBrand = store.get(row.slug);
+            } catch {}
+          }
+          if (!matchedBrand && (body.brandName || Array.isArray(body.surfaces))) {
+            matchedBrand = {
+              name: String(body.brandName || "").trim().slice(0, 120),
+              url: target.href,
+              surfaces: Array.isArray(body.surfaces) ? body.surfaces.slice(0, 12) : [],
+            };
+          }
+          progress({ phase: isExploreRecon ? "recon-design" : "explore", text: "Designing realistic customer journeys…" });
+          const homeShot = summary.pages?.[0]?.frame || summary.pages?.[0]?.screenshot || "";
+          const [suggestedCustomers, firstImpressions] = await Promise.all([
+            deriveJourneysFromObservation({
+              url: target.href,
+              brand: matchedBrand,
+              audit: summary,
+              apiKey: journeyApiKey,
+            }),
+            generateFirstImpressions({
+              url: target.href,
+              brand: matchedBrand,
+              audit: summary,
+              screenshotPath: homeShot,
+              apiKey: journeyApiKey,
+            }),
+            Promise.allSettled(insightTasks),
+          ]);
+          summary.suggestedCustomers = suggestedCustomers;
+          summary.firstImpressions = firstImpressions;
+          if (summary.capture?.path) {
+            try { fs.writeFileSync(path.join(summary.capture.path, "audit.json"), JSON.stringify(summary, null, 2)); } catch {}
+            try {
+              const reportPath = path.join(summary.capture.path, "report.json");
+              const persisted = fs.existsSync(reportPath) ? JSON.parse(fs.readFileSync(reportPath, "utf8")) : null;
+              if (persisted) {
+                const enriched = { ...persisted, suggestedCustomers, firstImpressions };
+                fs.writeFileSync(reportPath, JSON.stringify(enriched, null, 2));
+                writeHtmlReport(summary.capture.path, { report: enriched, label: target.host });
+              }
+            } catch {}
+          }
           logUsage("audit.done", {
             visitor: (visitorId || "operator").slice(0, 8), host: safeHost(target.href),
             pagesAudited: summary?.pagesAudited ?? null,
             findings: summary?.issueCount ?? (summary?.issues || []).length,
             seconds: Math.round((Date.now() - auditStartedMs) / 100) / 10,
           });
+          if (isExploreRecon) summary.purpose = "explore";
           return hosted ? hostedPayload(withAuditPageUrls(summary)) : summary;
         }, null, { lane: ownerKey || OPERATOR_LANE });
         job.ownerKey = ownerKey;
@@ -2426,6 +3419,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       if (checkTimer) clearInterval(checkTimer);
       if (firstCheck) clearTimeout(firstCheck);
       if (egressProxy) { await egressProxy.close().catch(() => {}); restoreEgressEnv(); }
+      if (previousBrowserLimit === undefined) delete process.env.TAPP_MAX_BROWSERS; else process.env.TAPP_MAX_BROWSERS = previousBrowserLimit;
       registry.close();
     },
   };

@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { loadReleaseContractFile } from "./release-contract.js";
 import { loadTaskRegistry } from "./task-runtime.js";
+import { loadFlowFile } from "./flow-runtime.js";
 import { replayableUiMapNavigation, semanticUiKey } from "./ui-map.js";
 import { existingProjectArtifactPath, isProjectArtifactDirectory } from "./project-paths.js";
 
@@ -713,6 +714,64 @@ export async function buildPrContractPlan({
     };
     if (reasons.length) selected.push(item);
     else skipped.push({ ...item, reasons: [{ type: "not-relevant", detail: "No reviewed source, Task, or UI Map ownership matched the diff" }] });
+  }
+
+  // Also diff-select committed Flows (.tapp/flows/**) and Scenarios (.tapp/scenarios/**) so
+  // journeys saved from interactive sessions participate in PR selection without requiring .contract.ts.
+  const walkYamlFiles = (dir) => {
+    const out = [];
+    if (!dir || !fs.existsSync(dir)) return out;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walkYamlFiles(full));
+      else if (/\.(?:ya?ml|json)$/i.test(entry.name)) out.push(full);
+    }
+    return out.sort();
+  };
+  const flowAndScenarioFiles = discoverContracts ? [
+    ...walkYamlFiles(existingProjectArtifactPath(root, "flows")).map((file) => ({ file, kind: "flow" })),
+    ...walkYamlFiles(existingProjectArtifactPath(root, "scenarios")).map((file) => ({ file, kind: "scenario" })),
+  ] : [];
+  for (const { file, kind } of flowAndScenarioFiles) {
+    let parsed;
+    try { parsed = loadFlowFile(file); } catch { continue; }
+    const artPlatform = String(parsed?.platform || (parsed?.url ? "web" : "ios")).toLowerCase();
+    if (platform && platform !== "all" && artPlatform !== platform) continue;
+    const rel = relativeSource(file, root);
+    const reasons = [];
+    if (changes.includes(rel)) reasons.push({ type: `${kind}-changed`, files: [rel] });
+    if (parsed?.criticality === "critical") reasons.push({ type: "always", detail: `critical ${kind}` });
+    const declaredSources = Array.isArray(parsed?.coverage?.sourcePaths) ? parsed.coverage.sourcePaths : [];
+    allOwnership.push(...declaredSources);
+    const direct = matchedFiles(changes, declaredSources);
+    if (direct.length) reasons.push({ type: `${kind}-source`, files: direct, ownership: declaredSources });
+    if (artPlatform === "web" && parsed?.url) {
+      let routeSegs = [];
+      try { routeSegs = new URL(parsed.url).pathname.toLowerCase().split("/").filter((s) => s.length >= 3); } catch {}
+      const routeMatches = routeSegs.length
+        ? changes.filter((f) => {
+            const base = path.basename(f, path.extname(f)).toLowerCase();
+            return routeSegs.some((seg) => base === seg || f.toLowerCase().includes(`/${seg}/`));
+          })
+        : [];
+      if (routeMatches.length) reasons.push({ type: `${kind}-route`, files: routeMatches });
+    }
+    const item = {
+      kind,
+      name: parsed?.name || path.basename(file, path.extname(file)),
+      title: parsed?.name || path.basename(file, path.extname(file)),
+      criticality: parsed?.criticality || "standard",
+      platforms: [artPlatform],
+      path: rel,
+      intentSha256: sha256(file),
+      tasks: [],
+      taskPaths: [],
+      coverage: { nodes: parsed?.coverage?.nodes || [], edges: parsed?.coverage?.edges || [] },
+      reasons,
+    };
+    if (reasons.length) selected.push(item);
+    else skipped.push({ ...item, reasons: [{ type: "not-relevant", detail: `No changed file or route matched this ${kind}` }] });
   }
 
   const ownedArtifacts = [

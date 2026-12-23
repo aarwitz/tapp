@@ -337,3 +337,22 @@ test("TM-897: a tap whose centre is under the tab bar scrolls, and fails as cove
   assert.match(source, /private func coveredByTabBar[\s\S]*barFrame\.contains\(CGPoint\(x: elFrame\.midX, y: elFrame\.midY\)\)/);
   assert.match(source, /isTabItem/, "tapping a tab bar item itself must stay allowed");
 });
+
+test("TM-1464: a late iOS 'Save Password?' offer is declined before it can fail the steps after sign-in", () => {
+  const body = source.slice(source.indexOf("private func dismissPasswordSaveOffer"));
+  const helper = body.slice(0, body.indexOf("private func sessionBack"));
+  assert.match(helper, /com\.apple\.springboard/, "the sheet is SpringBoard's, so it is looked for there");
+  assert.match(helper, /label CONTAINS\[c\] 'password'/, "only an offer about a password is declined in SpringBoard");
+  assert.match(helper, /label BEGINSWITH\[c\] 'Save Password'/, "inside the app only beside the offer's own text, never an app's own Not Now");
+  const flow = source.slice(source.indexOf("var lastLoginAt: Date? = nil"));
+  assert.match(flow, /handleSystemAlert\(mode: "dismiss"\) \?\? dismissPasswordSaveOffer\(within: 1\.5\)/, "sign-in waits briefly for the offer");
+  assert.match(flow, /if status == "pass" \{ lastLoginAt = Date\(\) \}/, "a successful sign-in starts the watch");
+  assert.match(flow, /Date\(\)\.timeIntervalSince\(at\) < 20, let pressed = dismissPasswordSaveOffer\(\)/, "each step of the next 20 seconds checks first");
+  assert.match(flow, /if tapStatus != "ok", let pressed = dismissPasswordSaveOffer\(\) \{[\s\S]{0,400}tapStatus = sessionTapById\(target\)/, "a covered tap declines the offer and taps again");
+});
+
+test("TM-1464: iOS honours optional: true like web, Android and macOS (a failed optional step is a skip)", () => {
+  assert.match(source, /if status == "fail" && isOptionalFlowStep\(step\) \{\s*status = "skip"\s*detail = "optional — \\\(detail\)"/);
+  const appDeath = source.indexOf("// App-death is a hard failure for any step");
+  assert.ok(source.indexOf("isOptionalFlowStep(step) {") < appDeath, "an app crash is never turned into a skip");
+});

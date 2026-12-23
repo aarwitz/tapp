@@ -15,7 +15,29 @@ export function operationIsPending(status) {
   return ["queued", "claimed", "running"].includes(String(status || ""));
 }
 
-// What a person typed into "What should tapp test?" — classified the same way on the server.
+const WEB_TLDS = "com|org|net|io|co|ai|app|dev|shop|store|edu|gov|us|uk|ca|de|fr|se|gg|xyz|so|me|ly|tv|fm|news|tech|health|fit|club|nyc|site|online|info|biz";
+const EMBEDDED_URL_RE = new RegExp(`(?:https?:\\/\\/[^\\s,;"'()<>]+|(?:^|[\\s(\"'@])((?:[A-Za-z0-9-]+\\.)+(?:${WEB_TLDS})(?:\\/[^\\s,;"'()<>]*)?))(?=$|[\\s.,;!?)\"'])`, "i");
+const NL_INTENT_RE = /\b(check|test|try|see if|find|buy|order|book|booking|sign ?up|log ?in|login|checkout|cart|pretend|act as|as a|visit|explore|audit|review|why|broken|bugs?|ux|on iphone|on mobile|on phone|on desktop|customer|shopper|first[- ]time|pricing|flow|journey)\b/i;
+
+function extractDeviceFromText(text) {
+  return /\b(iphone|ios|mobile|phone|android)\b/i.test(text) ? "iPhone 13" : "desktop";
+}
+
+function extractCustomerNameFromText(text) {
+  const asMatch = text.match(/\bas (?:a |an )?([^,.;!?]{3,42}?)(?:\s+(?:on|at|to|trying|who|buying|booking|ordering|checking|testing)\b|[.,;!?]|$)/i);
+  if (asMatch?.[1]) {
+    const label = asMatch[1].trim();
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
+  const pretendMatch = text.match(/\b(?:pretend(?: you(?:'re| are))?|act as)\s+(?:a |an )?([^,.;!?]{3,42}?)(?:\s+(?:on|at|to|trying|who|buying|booking|ordering)\b|[.,;!?]|$)/i);
+  if (pretendMatch?.[1]) {
+    const label = pretendMatch[1].trim();
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
+  return "Custom Visitor";
+}
+
+// What a person typed into "Point tapp at your app." — classified the same way on the server.
 // Order matters: a GitHub URL is a URL, so it is checked before the generic http(s) rule.
 export function classifyPrompt(raw) {
   const input = String(raw || "").trim();
@@ -24,13 +46,44 @@ export function classifyPrompt(raw) {
   if (github && !/^https?:\/\/(?!(?:www\.)?github\.com)/i.test(input) && !input.startsWith("/") && !input.startsWith("~")) {
     return { kind: "github", value: github[1].replace(/\.git$/, "") };
   }
-  if (/^https?:\/\//i.test(input)) return { kind: "url", value: input };
+  if (/^https?:\/\/\S+$/i.test(input)) return { kind: "url", value: input };
   if (/\.apk$/i.test(input)) return { kind: "apk", value: input };
   if (/\.app\/?$/i.test(input) && /[\/~]/.test(input)) return { kind: "app", value: input.replace(/\/$/, "") };
   // Reverse-DNS reads as a bundle id (com.company.app); a hostname puts the TLD last (company.com).
   if (/^(?:com|org|net|io|co|dev|app|ai|me|us|uk|de|fr|se|edu|gov)\.[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+$/i.test(input)) return { kind: "bundle", value: input };
-  if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(input)) return { kind: "url", value: `https://${input}` };
+  if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(?:\/\S*)?$/.test(input)) return { kind: "url", value: `https://${input}` };
   if (input.startsWith("/") || input.startsWith("~") || input.startsWith("./") || input.startsWith("../")) return { kind: "path", value: input };
+  // Natural language containing an explicit URL or domain (e.g. "check checkout on yourshop.com on iPhone").
+  const embedded = input.match(EMBEDDED_URL_RE);
+  if (embedded) {
+    const rawTarget = (embedded[1] || embedded[0]).trim().replace(/[.,;!?)\"']+$/, "");
+    if (!/@/.test(rawTarget) && !/^(?:com|org|net|io|co|dev|app|ai)\.[a-z0-9-]+\.[a-z0-9-]+$/i.test(rawTarget)) {
+      const normalizedUrl = /^https?:\/\//i.test(rawTarget) ? rawTarget : `https://${rawTarget}`;
+      const surrounding = input.replace(rawTarget, " ").replace(/\s+/g, " ").trim();
+      if (surrounding.length >= 3) {
+        return {
+          kind: "url",
+          value: normalizedUrl,
+          goal: input,
+          customerName: extractCustomerNameFromText(input),
+          device: extractDeviceFromText(input),
+          naturalLanguage: true,
+        };
+      }
+      return { kind: "url", value: normalizedUrl };
+    }
+  }
+  const words = input.split(/\s+/).filter(Boolean);
+  if (words.length >= 5 || (words.length >= 3 && NL_INTENT_RE.test(input))) {
+    return {
+      kind: "business",
+      value: input,
+      goal: input,
+      customerName: extractCustomerNameFromText(input),
+      device: extractDeviceFromText(input),
+      naturalLanguage: true,
+    };
+  }
   return { kind: "business", value: input };
 }
 
@@ -62,15 +115,29 @@ const RULES = [
 ];
 
 export function narrate(entry = {}, { platform = "" } = {}) {
-  const text = String(entry.text || "").trim().replace(/\s+/g, " ");
-  if (!text) return null;
+  const raw = String(entry.text || "").trim();
+  if (!raw) return null;
+  // The agent writes Markdown, so its line breaks are its lists and paragraphs: keep them.
+  // Everything else is one line of status.
+  const text = /^agent(?:-done)?$/.test(entry.phase || "") ? raw.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n") : raw.replace(/\s+/g, " ");
   // The person's own agent talking (ADR-0012): its words, the tapp tool it reached for, a tool
   // that answered with an error, and its final answer — each told apart at a glance.
   if (entry.phase === "agent") return { kind: "agent", icon: "🤖", text };
-  if (entry.phase === "agent-tool") return { kind: "step", icon: "🛠️", text };
-  if (entry.phase === "agent-warning") return { kind: "warning", icon: "⚠️", text };
+  // How the agent got there — the commands it ran and the ones that failed on the way — is kept
+  // on the job, not said in the chat: an owner is told what they must do or decide, and sees the
+  // rest when they ask. A failed command mid-turn is usually the agent finding its way; a turn that
+  // could not finish is still said.
+  if (entry.phase === "agent-tool") return { kind: "behind", icon: "🛠️", text };
+  if (entry.phase === "agent-warning") return { kind: /^Tool error:/.test(text) ? "behind" : "warning", icon: "⚠️", text };
+  // A screenshot one of tapp's tools showed the agent: the owner sees what the agent saw.
+  if (entry.phase === "agent-shot" && entry.shot) return { kind: "shots", icon: "📸", text, shots: [{ src: entry.shot, href: entry.shot, caption: text }] };
   if (entry.phase === "agent-done") return { kind: "agent", icon: "✅", text };
   // Mapping a brand's surfaces (ADR-0013): each line is one surface and what was seen of it.
+  if (entry.phase === "recon-start") return { kind: "step", icon: "✨", text };
+  if (entry.phase === "recon-look") return { kind: "step", icon: "👀", text };
+  if (entry.phase === "recon-node") return { kind: "step", icon: "🧭", text };
+  if (entry.phase === "recon-thought") return { kind: "step", icon: "💬", text };
+  if (entry.phase === "recon-design") return { kind: "step", icon: "✨", text };
   if (entry.phase === "brand") return { kind: "step", icon: "🧭", text };
   // Setting the machine up (ADR-0015): what tapp is installing, what is now ready, and the few
   // things only the person can finish.
@@ -90,6 +157,22 @@ export function narrate(entry = {}, { platform = "" } = {}) {
   return { kind: entry.phase && !["explore", "runtime"].includes(entry.phase) ? "phase" : "step", icon: entry.phase === "runtime" ? "⚙️" : "•", text };
 }
 
+// The line a running job shows in its banner: the newest one a person is meant to read.
+export function latestSaid(progress = []) {
+  return [...progress].reverse().find((entry) => String(entry.text || "").trim() && narrate(entry)?.kind !== "behind") || null;
+}
+
+// One short line for a status bar. The full words belong in the chat and nowhere else; a bar
+// that repeats them is the same paragraph twice. The agent's own words are never a status.
+export function statusLine(name = "", progress = []) {
+  if (name === "agent") {
+    const waiting = [...progress].reverse().find((entry) => entry.phase === "setup-waiting");
+    return waiting ? "Waiting for you" : "Working on it…";
+  }
+  const text = String(latestSaid(progress)?.text || "").replace(/\s+/g, " ").replace(/\*\*/g, "").trim();
+  return text.length > 70 ? `${text.slice(0, 67)}…` : text;
+}
+
 export function narrateFinding(finding = {}) {
   const severity = String(finding.severity || "info").toLowerCase();
   const icon = { critical: "🔴", high: "🟠", medium: "🟡", low: "⚪️" }[severity] || "•";
@@ -103,6 +186,16 @@ export function summarize(name, result = {}, { access = "" } = {}) {
   const report = result?.report || result;
   const gateOutcome = report?.gate?.outcome || (report?.gate?.failed === true ? "fail" : report?.gate ? "pass" : null);
   if (name === "audit") {
+    if (result.purpose === "explore") {
+      const count = (result.suggestedCustomers || []).length;
+      return {
+        tone: "ready",
+        pill: `${count || 3} customer tests ready`,
+        text: count
+          ? `Read ${result.pagesAudited || 0} key page(s) and prepared ${count} customer test${count === 1 ? "" : "s"}. Press play on any customer in the window to watch them try your site.`
+          : `Read ${result.pagesAudited || 0} key page(s).`,
+      };
+    }
     const issues = result.issueCount || 0;
     // A visitor only ever gets the read-only look; say what the next step is, because the
     // interesting part of any real application is behind its sign-in.
@@ -122,8 +215,15 @@ export function summarize(name, result = {}, { access = "" } = {}) {
   // reasons in the rows. Never "all good" about a page that was not shown.
   if (name === "brand") {
     const counts = result?.counts || {};
-    const total = (result?.surfaces || []).length + 1;
+    const hasWebsite = result?.website !== null;
+    const total = (result?.surfaces || []).length + (hasWebsite ? 1 : 0);
     const unseen = (counts["not-checked"] || 0) + (counts.unreachable || 0);
+    const webDown = result?.website?.check?.status === "unreachable";
+    if (webDown) {
+      const pill = `Website down · ${counts.ok || 0} of ${total} live`;
+      const text = `${result?.name || "This business"}: ${result.website.check?.note || "Website could not be reached."}${counts.ok ? ` ${counts.ok} other surface${counts.ok === 1 ? " is" : "s are"} live.` : ""}`;
+      return { tone: "caution", pill, text };
+    }
     const pill = `${counts.ok || 0} of ${total} seen${counts.warning ? ` · ${counts.warning} missing` : ""}`;
     const text = `${result?.name || "This brand"}: ${(result?.surfaces || []).length} surface${(result?.surfaces || []).length === 1 ? "" : "s"} found from the website.${unseen ? ` ${unseen} could not be checked — each row says why; tapp never signs in to a social account.` : ""}`;
     return { tone: counts.warning ? "caution" : "neutral", pill, text };
@@ -141,10 +241,36 @@ export function summarize(name, result = {}, { access = "" } = {}) {
       failed.length ? `Could not finish: ${failed.map((step) => step.error).join("; ")}` : ""].filter(Boolean).join(" ");
     return { tone: failed.length ? "caution" : waiting.length ? "caution" : "ready", pill, text };
   }
+  if (name === "persona-team") {
+    const runs = Array.isArray(result?.runs) ? result.runs : [];
+    const failedRuns = runs.filter((r) => r?.isError);
+    if (runs.length && failedRuns.length === runs.length) {
+      return {
+        tone: "caution",
+        pill: "Customer test interrupted",
+        text: failedRuns[0]?.error || "The customer test stopped unexpectedly before finishing.",
+      };
+    }
+    const counts = result?.report?.counts || {};
+    const bugs = counts.bugs || 0;
+    const friction = counts.friction || 0;
+    const taste = counts.taste || 0;
+    const pill = bugs ? `${bugs} broken · ${friction} friction · ${taste} growth` : friction ? `${friction} friction · ${taste} growth` : "✓ Customer test complete";
+    const summaryBase = runs.map((r) => r.summary || (r.isError && r.error ? `Error: ${r.error}` : "")).filter(Boolean).join("\n\n").slice(0, 2200)
+      || `Customer test finished — ${bugs} broken, ${friction} friction, ${taste} growth idea(s).`;
+    const layers = result?.report?.layers || {};
+    const highlights = [
+      ...(layers.bugs || []).slice(0, 3).map((item) => `- Broken: ${item.title}`),
+      ...(layers.friction || []).slice(0, 3).map((item) => `- Friction: ${item.title}`),
+      ...(layers.taste || []).slice(0, 3).map((item) => `- Growth idea: ${item.title}`),
+    ];
+    const summaryText = highlights.length ? `${summaryBase}\n\n${highlights.join("\n")}` : summaryBase;
+    return { tone: bugs || failedRuns.length ? "caution" : "ready", pill, text: summaryText };
+  }
   // A chat turn with the agent: what it said last, and how many turns it took. Never a verdict.
   if (name === "agent") {
     const turns = Number(result?.turns) || 0;
-    return { tone: result?.isError ? "caution" : "ready", pill: result?.isError ? "Stopped" : `✓ ${turns} turn${turns === 1 ? "" : "s"}`, text: String(result?.text || "Done.").slice(0, 600) };
+    return { tone: result?.isError ? "caution" : "ready", pill: result?.isError ? "Stopped" : `✓ ${turns} turn${turns === 1 ? "" : "s"}`, text: String(result?.text || "Done.").slice(0, 4000) };
   }
   if (gateOutcome) {
     const tone = { pass: "ready", fail: "blocked", inconclusive: "caution" }[gateOutcome] || "caution";

@@ -128,7 +128,7 @@ function parseFlowLog(logPath) {
   const name = logPath.split("/").pop().replace(/\.log$/, "");
   if (!fs.existsSync(logPath)) return { name, passed: false, total: 0, failed: 0, steps: [], missing: true, modelObserved: false, deterministicFailed: false };
   const steps = [];
-  let total = 0, executed = 0, failed = 0, passed = false, sawResult = false, flowName = null, kind = "flow", contract = "", criticality = "", url = "";
+  let total = 0, executed = 0, failed = 0, passed = false, sawResult = false, flowName = null, kind = "flow", contract = "", criticality = "", url = "", blocked = null;
   for (const raw of fs.readFileSync(logPath, "utf8").split(/\r?\n/)) {
     const line = raw.trim();
     if (line.startsWith("OCQA_FLOW_STEP:{")) {
@@ -148,6 +148,7 @@ function parseFlowLog(logPath) {
         if (o.contract) contract = o.contract;
         if (o.criticality) criticality = o.criticality;
         if (o.url) url = o.url; // the page the flow actually opened (diagnosable from the report)
+        if (o.blocked) blocked = o.blocked; // TM-1487: a bot check stopped it
         sawResult = true;
       } catch { /* ignore malformed */ }
     }
@@ -163,7 +164,7 @@ function parseFlowLog(logPath) {
   // default deterministic gate. evaluateGate reads these flags, never the raw action string.
   const modelObserved = steps.some((s) => s.action === "assert_ai");
   const deterministicFailed = steps.some((s) => s.action !== "assert_ai" && s.status === "fail");
-  return { name: flowName || name, kind, ...(contract ? { contract, criticality } : {}), ...(url ? { url } : {}), passed, total, executed, failed, steps, modelObserved, deterministicFailed };
+  return { name: flowName || name, kind, ...(contract ? { contract, criticality } : {}), ...(url ? { url } : {}), ...(blocked ? { blocked } : {}), passed, total, executed, failed, steps, modelObserved, deterministicFailed };
 }
 
 function loadBaseline(baselinePath) {
@@ -457,12 +458,14 @@ function renderMarkdown(report, regression, flows, scenarios, contracts, prPlan,
   }
   if (flows.length) {
     lines.push("");
-    const failedFlows = flows.filter((f) => !f.passed);
-    lines.push(`### Flows — ${failedFlows.length ? `🔴 ${failedFlows.length}/${flows.length} failed` : `🟢 ${flows.length}/${flows.length} passed`}`);
+    const failedFlows = flows.filter((f) => !f.passed && !f.blocked);
+    const blockedFlows = flows.filter((f) => f.blocked);
+    lines.push(`### Flows — ${failedFlows.length ? `🔴 ${failedFlows.length}/${flows.length} failed` : blockedFlows.length ? `🛡️ ${blockedFlows.length}/${flows.length} not testable (bot protection)` : `🟢 ${flows.length}/${flows.length} passed`}`);
     for (const f of flows) {
       const firstFail = f.steps.find((s) => s.status === "fail");
-      lines.push(`- ${f.passed ? "✅" : "❌"} **${f.name}** — ${f.steps.filter((s) => s.status === "pass").length}/${f.total} steps` +
+      lines.push(`- ${f.passed ? "✅" : f.blocked ? "🛡️" : "❌"} **${f.name}** — ${f.steps.filter((s) => s.status === "pass").length}/${f.total} steps` +
         (f.url ? ` — \`${f.url}\`` : "") +
+        (f.blocked ? ` — ${f.blocked.message || "stopped by bot protection"}` : "") +
         (firstFail ? ` — failed at \`${firstFail.action} ${firstFail.target}\`${firstFail.detail ? `: ${firstFail.detail}` : ""}` : "") +
         (f.missing ? " — log missing (flow did not run)" : ""));
     }
@@ -570,6 +573,12 @@ if (collapsed.length) {
   report.headline = `${collapsed.length} screen(s) regressed vs. baseline (content collapsed or became unreachable).`;
 }
 const regression = args.flowsOnly ? null : computeRegression(report.findings, baseline?.findings ?? null);
+if (regression?.hadBaseline) {
+  report.comparison = regression;
+  if (Array.isArray(report.notChecked)) {
+    report.notChecked = report.notChecked.filter((item) => !/regressions require a baseline/i.test(String(item)));
+  }
+}
 // A baseline captured at a different device/viewport is a layout comparison, not a regression
 // signal: a phone run legitimately hides desktop nav links, so its "resolved" list lies. Keep
 // the diff (new findings still gate) but stamp the mismatch so every consumer can see it.

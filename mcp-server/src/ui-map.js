@@ -355,11 +355,11 @@ export function buildUiMapFromMarkers({ markersPath, platform = "ios", target = 
         const route = platform === "web" ? observedWebRoute(raw?.url || raw?.route || "") : null;
         const sameWebRoute = !!best && platform === "web" && !explicitVariant && !!route
           && (best.candidate.routes || []).some((item) => item.platform === "web" && item.path === route.path);
-        // SPA forms commonly reveal fields/actions in-place while retaining the same heading and
-        // route. Treat that as one screen unless the driver supplies an explicit state identity.
-        // Native same-title subsets remain distinct because a disappeared prerequisite (for
-        // example Checkout on an empty Cart) materially changes what can be done.
-        if (best && (best.score >= 0.35 || best.intersection >= 2 || (sameWebRoute && best.intersection >= 1)) && (!strictSamePlatformSubset || sameWebRoute)) node = best.candidate;
+        // Require meaningful structural overlap on same-URL web states so modals, tabs, and
+        // multi-step wizards become distinct view-tree nodes rather than collapsing onto one anchor.
+        // Still allow pure additive same-route form expansion (all previous controls preserved + new controls added).
+        const sameWebAdditiveExpansion = sameWebRoute && strictSamePlatformSubset && anchors.length > candidateAnchors.length && best.intersection === candidateAnchors.length;
+        if (best && (best.score >= 0.35 || best.intersection >= 2 || (sameWebRoute && best.score >= 0.65) || sameWebAdditiveExpansion) && (!strictSamePlatformSubset || (sameWebRoute && best.score >= 0.65) || sameWebAdditiveExpansion)) node = best.candidate;
         // A first observation from another platform is a platform variant of the same semantic
         // state, not evidence for a new state merely because its native controls differ.
         else node = candidates.find((candidate) => !(candidate.platforms || []).includes(platform)) || null;

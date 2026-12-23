@@ -16,12 +16,20 @@ import sys
 
 
 def load_flow(path):
+    if os.path.isdir(path):
+        sys.exit(f"Expected a Flow file (.yml/.yaml/.json), got a directory: {path}")
     raw = open(path, encoding="utf-8").read()
     if path.endswith(".json"):
         return json.loads(raw)
     try:
         import yaml
     except ModuleNotFoundError:
+        # A Flow saved on a machine without PyYAML is written as JSON (valid YAML), so it
+        # must replay on that same machine too.
+        try:
+            return json.loads(raw)
+        except ValueError:
+            pass
         # Hosted macOS runners ship python3 without PyYAML (field issue #16); a raw
         # ModuleNotFoundError reads like a tapp crash instead of a one-line fix.
         sys.exit("tapp flow replay needs PyYAML to read YAML Flows: run `python3 -m pip install pyyaml` "
@@ -32,7 +40,6 @@ def load_flow(path):
 
 def to_yaml(json_str):
     """Emit a recorded/inline Flow (JSON string) as tidy YAML for saving to .tapp/flows/*.yml."""
-    import yaml
     flow = json.loads(json_str)
     # Order keys for readability. `platform` + `url` make the same repository-native
     # Flow format portable across the XCUITest, Playwright, and Android drivers.
@@ -41,6 +48,14 @@ def to_yaml(json_str):
         if flow.get(k):
             ordered[k] = flow[k]
     ordered["steps"] = flow.get("steps", [])
+    try:
+        import yaml
+    except ModuleNotFoundError:
+        # No PyYAML (stock macOS python3): saving a journey must not fail on a formatting
+        # library. JSON is valid YAML, every tapp reader accepts it, and load_flow reads it
+        # back without PyYAML.
+        print(json.dumps(ordered, indent=2, ensure_ascii=False))
+        return
     print(yaml.safe_dump(ordered, sort_keys=False, default_flow_style=False, allow_unicode=True, width=100).rstrip())
 
 
@@ -152,6 +167,11 @@ def report(path, as_json=False):
     failed = (result or {}).get("failed", sum(1 for s in steps if s.get("status") == "fail"))
     passed = (result or {}).get("passed", failed == 0 and bool(steps))
 
+    # TM-1487: a bot check stopped the journey. Not a pass, and not a fault in the app either.
+    blocked = (result or {}).get("blocked") or None
+    if blocked:
+        passed = False
+
     executed = (result or {}).get("executed", len(steps))
     passed_steps = sum(1 for s in steps if s.get("status") == "pass")
 
@@ -177,10 +197,10 @@ def report(path, as_json=False):
 
     if as_json:
         print(json.dumps({"name": name, "kind": kind, "passed": passed, "total": total, "executed": executed, "failed": failed,
-                          **({"abortReason": abort_reason} if abort_reason else {}), "steps": steps}))
-        return 0 if passed else 1
+                          **({"abortReason": abort_reason} if abort_reason else {}), **({"blocked": blocked} if blocked else {}), "steps": steps}))
+        return 3 if blocked else (0 if passed else 1)
 
-    icon = {"pass": "✅", "fail": "❌", "skip": "⚪️"}
+    icon = {"pass": "✅", "fail": "❌", "skip": "⚪️", "blocked": "🛡️"}
     verb = {"tap": "👆 tap", "type": "⌨️  type", "login": "🔐 sign in", "swipe": "↔️  swipe", "back": "◀️  back",
             "wait": "⏳ wait", "wait_for": "⏳ wait for", "assert_screen": "🔎 screen is",
             "assert_exists": "🔎 exists", "assert_absent": "🔎 absent", "assert_text": "🔎 text",
@@ -188,6 +208,8 @@ def report(path, as_json=False):
     label = "RELEASE CONTRACT" if kind == "release-contract" else ("SCENARIO" if kind == "scenario" else "FLOW")
     progress = f"{passed_steps}/{total} steps" if passed else f"{passed_steps} passed · {failed} failed · {executed}/{total} executed"
     head = f"### {'🟢 ' + label + ' PASSED' if passed else '🔴 ' + label + ' FAILED'} — {name}  ·  {progress}"
+    if blocked:
+        head = f"### 🛡️ {label} NOT TESTABLE — {name}  ·  {passed_steps}/{total} steps, then {blocked.get('vendor', 'bot protection')} stopped it"
     print(head)
     print("")
     for s in steps:
@@ -199,6 +221,10 @@ def report(path, as_json=False):
         if st != "pass" and s.get("detail"):
             line += f" — {s['detail']}"
         print(line)
+    if blocked:
+        print("")
+        print(f"**Not a failure:** {blocked.get('message', 'bot protection refuses automated browsers by design')}")
+        return 3
     if not passed:
         print("")
         bad = next((s for s in steps if s.get("status") == "fail"), None)

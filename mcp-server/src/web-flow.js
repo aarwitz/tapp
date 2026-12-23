@@ -5,6 +5,7 @@ import path from "node:path";
 import { FlowLog, flowVariables, normalizeFlowStep, substituteFlowValue, isOptionalStep } from "./flow-runtime.js";
 import { loadPlaywright, webContextOptions } from "./web-explorer.js";
 import { findSignInSubmit } from "./sign-in.js";
+import { botProtectionOn } from "./bot-protection.js";
 
 const DEFAULT_TIMEOUT = 6000;
 
@@ -22,11 +23,113 @@ async function visibleLabelsHint(page, limit = 8) {
   } catch { return ""; }
 }
 
+// Sites often ship the same control twice (a desktop and a mobile copy) with the hidden one
+// first in the document; taking only the first match called a visible "Accept all" missing
+// (real-web probe, 2026-12-20). Look at the first few matches for one that is visible.
+const MATCHES_TO_TRY = 5;
 async function firstVisible(candidates) {
   for (const locator of candidates) {
     try {
-      const first = locator.first();
-      if ((await first.count()) > 0 && (await first.isVisible())) return first;
+      if (typeof locator.nth !== "function") {
+        const first = locator.first();
+        if ((await first.count()) > 0 && (await first.isVisible())) return first;
+        continue;
+      }
+      const n = Math.min(await locator.count(), MATCHES_TO_TRY);
+      for (let i = 0; i < n; i += 1) {
+        const el = locator.nth(i);
+        if (await el.isVisible()) return el;
+      }
+    } catch { /* try the next semantic locator */ }
+  }
+  return null;
+}
+
+// Click the way a person would when the plain click is refused. Real sites put a decorative
+// image over the edge of a link, keep a submenu item under its menu bar until the menu is
+// hovered, or animate a control into place; Playwright's click then waits out its timeout.
+// A person clicks an uncovered part of the control, or opens the menu first.
+// WP Rocket, Perfmatters, LiteSpeed and similar plugins hold every script until the visitor's
+// first mouse move, scroll or key. A person moves the mouse long before clicking, so the page is
+// awake by then; an automated click arrives cold, wakes the scripts, and the click itself is
+// often lost (a WP Rocket site navigated on 2 of 6 plain clicks — real-web probe, 2026-12-20).
+const DELAYED_SCRIPTS = "script[type=rocketlazyloadscript],script[type=pmdelayedscript],script[type='litespeed/javascript'],script[data-no-optimize][type=lazyload],script[type='text/lazyload']";
+export async function wakeDelayedScripts(page, { waitMs = 4000 } = {}) {
+  const frame = typeof page.mainFrame === "function" ? page.mainFrame() : page;
+  if (typeof frame?.evaluate !== "function") return false; // not a Playwright page (tests, fakes)
+  const pending = await frame.evaluate((sel) => document.querySelectorAll(sel).length, DELAYED_SCRIPTS).catch(() => 0);
+  if (!pending) return false;
+  await page.mouse?.move(5, 5).catch?.(() => {});
+  await page.mouse?.move(40, 40).catch?.(() => {});
+  await page.mouse?.wheel(0, 1).catch?.(() => {});
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(200);
+    const left = await frame.evaluate((sel) => document.querySelectorAll(sel).length, DELAYED_SCRIPTS).catch(() => 0);
+    if (!left) break;
+  }
+  await page.waitForLoadState?.("load", { timeout: 2000 }).catch(() => {});
+  return true;
+}
+
+export async function humanClick(page, locator, { timeout = 10_000 } = {}) {
+  await wakeDelayedScripts(page);
+  const first = Math.min(timeout, 4000);
+  try { await locator.click({ timeout: first }); return; }
+  catch (error) {
+    const message = String(error?.message || error);
+    if (!/intercepts pointer events|not stable|Timeout/i.test(message)) throw error;
+    // A disabled control stays unclickable: a dead button must fail, not be pressed by force.
+    if (/not enabled/i.test(message) || !(await locator.isEnabled().catch(() => true))) throw error;
+    // 1. A sticky header or footer over the control: Playwright scrolls it just into view, which is
+    //    under a fixed bar (WordPress.com's marketing bar, a sticky nav). A person scrolls it to
+    //    the middle of the screen first.
+    if (/intercepts pointer events/i.test(message)) {
+      await locator.evaluate((el) => el.scrollIntoView({ block: "center", inline: "center" })).catch(() => {});
+      await page.waitForTimeout(300);
+      try { await locator.click({ timeout: 2000 }); return; } catch { /* keep trying */ }
+    }
+    // 2. An uncovered point inside the control.
+    const box = await locator.boundingBox().catch(() => null);
+    const spot = await locator.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      for (const fy of [0.5, 0.25, 0.75, 0.1, 0.9]) for (const fx of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+        const hit = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy);
+        if (hit && (hit === el || el.contains(hit))) return { fx, fy };
+      }
+      return null;
+    }).catch(() => null);
+    if (box && spot) { await page.mouse.click(box.x + box.width * spot.fx, box.y + box.height * spot.fy); return; }
+    // 3. A submenu item: hover the menu item that owns it, then click.
+    const owner = await locator.evaluateHandle((el) => el.closest("ul,[role=menu]")?.closest("li,[role=menuitem]") || null).catch(() => null);
+    const ownerEl = owner?.asElement?.();
+    if (ownerEl) {
+      await ownerEl.hover({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(400);
+      try { await locator.click({ timeout: 3000 }); return; } catch { /* fall through */ }
+    }
+    // 4. A blocking overlay in front of everything.
+    const { dismissBlockingOverlay } = await import("./web-explorer.js");
+    if (await dismissBlockingOverlay(page).catch(() => false)) { await locator.click({ timeout: 3000 }); return; }
+    throw error;
+  }
+}
+
+// A field a person can type into or choose in. A typing step whose target names both a link and
+// a field (a header "Search" icon link and the shop's "Search paper goods" box) took the link and
+// failed with "Element is not an <input>" — 2026-12-19 benchmark. Typing prefers a real field.
+export const EDITABLE_SELECTOR = "input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),textarea,select,[contenteditable]:not([contenteditable=false]),[role=textbox],[role=searchbox],[role=combobox]";
+
+async function firstVisibleEditable(candidates) {
+  for (const locator of candidates) {
+    try {
+      const all = locator;
+      const n = Math.min(await all.count(), 5);
+      for (let i = 0; i < n; i += 1) {
+        const el = all.nth(i);
+        if (!(await el.isVisible())) continue;
+        if (await el.evaluate((node, sel) => node.matches(sel), EDITABLE_SELECTOR)) return el;
+      }
     } catch { /* try the next semantic locator */ }
   }
   return null;
@@ -52,16 +155,25 @@ function sameOriginFrames(page) {
   });
 }
 
+function cssAttr(attribute, value) {
+  return `[${attribute}="${String(value || "").replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"]`;
+}
+
 function targetCandidates(scope, target) {
   const exact = { exact: true };
+  const hasPlaceholder = typeof scope.getByPlaceholder === "function";
   return [
     scope.getByTestId(target),
     scope.locator(cssId(target)),
+    scope.locator(cssAttr("name", target)),
+    scope.locator(cssAttr("aria-label", target)),
     scope.getByLabel(target, exact),
+    ...(hasPlaceholder ? [scope.getByPlaceholder(target, exact)] : []),
     scope.getByRole("button", { name: target, exact: true }),
     scope.getByRole("link", { name: target, exact: true }),
     scope.getByText(target, exact),
     scope.getByLabel(target),
+    ...(hasPlaceholder ? [scope.getByPlaceholder(target)] : []),
     scope.getByText(target),
   ];
 }
@@ -125,7 +237,125 @@ export async function elementText(el) {
   return String(await el.innerText());
 }
 
-export async function locateWebElement(page, target) {
+// Choose a dropdown option the way a person reads it: by its visible text first, then its value,
+// then a case-insensitive match on the text, so `select: {field: Project, value: website launch}`
+// works without the author knowing the option's internal value.
+async function chooseOption(el, wanted) {
+  const want = String(wanted ?? "");
+  for (const option of [{ label: want }, { value: want }]) {
+    try { await el.selectOption(option, { timeout: 1000 }); return; } catch { /* try the next form */ }
+  }
+  const match = await el.evaluate((node, w) => {
+    const lower = w.trim().toLowerCase();
+    const opt = [...node.options].find((o) => o.textContent.trim().toLowerCase() === lower)
+      || [...node.options].find((o) => o.textContent.trim().toLowerCase().includes(lower));
+    return opt ? opt.value : null;
+  }, want);
+  if (match === null) {
+    const choices = await el.evaluate((node) => [...node.options].map((o) => o.textContent.trim()).filter(Boolean).slice(0, 8));
+    throw new Error(`no option ‘${want}’ — choices: ${choices.join(", ")}`);
+  }
+  await el.selectOption({ value: match });
+}
+
+// TM-1504: the sign-in forms real sites actually have. `login` used to find an email field and a
+// password field in the top document at the moment the step began, and press the first sign-in
+// button. A probe of nine ordinary patterns found it signed in on four. It now also handles:
+//   - a form drawn late by a slow single-page app (it waits);
+//   - a "Log in" button that opens the form in a modal (it presses it, once);
+//   - a cookie wall or promo pop-up in front of the form (it presses the overlay's own way out,
+//     never "Accept all" — dismissBlockingOverlay's rule — and retries a click it intercepted);
+//   - email first, password on the next screen (it fills the email, continues, then waits);
+//   - the form inside a same-origin iframe;
+//   - fields named only by placeholder or autocomplete.
+const EMAIL_FIELD = [
+  "input[type=email]", "input[autocomplete=username]", "input[autocomplete=email]",
+  "input[name*=mail i]", "input[name*=user i]", "input[name*=login i]", "input[id*=mail i]", "input[id*=user i]",
+  "input[placeholder*=mail i]", "input[placeholder*=user i]", "input[placeholder*=phone i]",
+];
+const SIGN_IN_OPENER = /^\s*(sign ?in|log ?in|login|my account|account)\s*$/i;
+
+async function signInFields(scope) {
+  const email = await firstVisible([...EMAIL_FIELD.map((css) => scope.locator(css)), scope.getByLabel(/e-?mail|user ?name|username|login/i)]);
+  const password = await firstVisible([scope.locator("input[type=password]"), scope.getByLabel(/password|passcode/i)]);
+  return { email, password };
+}
+
+async function clickPastOverlay(page, locator) {
+  try { await locator.click({ timeout: 3000 }); return; }
+  catch (error) {
+    if (!/intercept|timeout/i.test(String(error?.message || error))) throw error;
+    const { dismissBlockingOverlay } = await import("./web-explorer.js");
+    if (!await dismissBlockingOverlay(page)) throw error;
+    await locator.click({ timeout: 3000 });
+  }
+}
+
+export async function signInOnPage(page, emailValue, passwordValue, budget = DEFAULT_TIMEOUT) {
+  const deadline = Date.now() + Math.max(budget, 0);
+  let openerPressed = false;
+  let emailSent = false;
+  let overlaysCleared = 0;
+  const scopes = () => [page, ...sameOriginFrames(page)];
+  for (;;) {
+    for (const scope of scopes()) {
+      let fields;
+      try { fields = await signInFields(scope); } catch { continue; }
+      const { email, password } = fields;
+      if (password && (email || emailSent)) {
+        if (email && !emailSent) await email.fill(emailValue);
+        await password.fill(passwordValue);
+        const submit = await findSignInSubmit(scope);
+        if (!submit) throw new Error("could not identify a sign-in control");
+        await clickPastOverlay(page, submit.locator);
+        await page.waitForTimeout(400);
+        if (await password.isVisible().catch(() => false)) {
+          // A slow server: give the form a moment to go away before calling it a failure.
+          const gone = await pollFor(page, async () => !(await password.isVisible().catch(() => false)), 2500);
+          if (!gone) throw new Error("submit left the app on the login screen");
+        }
+        return;
+      }
+      if (email && !password && !emailSent) {
+        // Email first, password on the next screen.
+        await email.fill(emailValue);
+        const next = await findSignInSubmit(scope);
+        if (next) { await clickPastOverlay(page, next.locator); emailSent = true; break; }
+      }
+    }
+    if (overlaysCleared < 2) {
+      const { dismissBlockingOverlay } = await import("./web-explorer.js");
+      if (await dismissBlockingOverlay(page).catch(() => null)) { overlaysCleared += 1; continue; }
+    }
+    if (!openerPressed && !emailSent) {
+      const opener = await firstVisible([page.getByRole("button", { name: SIGN_IN_OPENER }), page.getByRole("link", { name: SIGN_IN_OPENER })]);
+      if (opener) { openerPressed = true; await clickPastOverlay(page, opener).catch(() => {}); continue; }
+    }
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(150);
+  }
+  throw new Error(`could not identify ${emailSent ? "the password field after entering the email" : "email and password fields"}${await visibleLabelsHint(page)}`);
+}
+
+// Third-party frames (a cookie panel, a booking widget): a person can press their controls, so a
+// replayed journey can too, but only for acting steps and only after the page's own frames.
+// Assertions never read them (see sameOriginFrames).
+function crossOriginFrames(page) {
+  if (typeof page.frames !== "function") return [];
+  const same = new Set(sameOriginFrames(page));
+  const main = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+  return page.frames().filter((frame) => frame !== main && !same.has(frame));
+}
+
+export async function locateWebElement(page, target, { act = false, field = false } = {}) {
+  if (field) {
+    for (const scope of [page, ...sameOriginFrames(page), ...(act ? crossOriginFrames(page) : [])]) {
+      try {
+        const editable = await firstVisibleEditable(targetCandidates(scope, target));
+        if (editable) return editable;
+      } catch { /* detached */ }
+    }
+  }
   const top = await firstVisible(targetCandidates(page, target));
   if (top) return top;
   // A modal rendered into a same-origin <iframe> is visibly on screen but invisible to a
@@ -136,6 +366,14 @@ export async function locateWebElement(page, target) {
       const inFrame = await firstVisible(targetCandidates(frame, target));
       if (inFrame) return inFrame;
     } catch { /* a frame can detach mid-search — keep looking */ }
+  }
+  if (act) {
+    for (const frame of crossOriginFrames(page)) {
+      try {
+        const inFrame = await firstVisible(targetCandidates(frame, target));
+        if (inFrame) return inFrame;
+      } catch { /* detached */ }
+    }
   }
   return null;
 }
@@ -191,6 +429,22 @@ async function waitForElement(page, target, timeout) {
     await page.waitForTimeout(150);
   }
   return null;
+}
+
+// TM-1504: an acting step looks for its target until the step's timeout, the way wait_for always
+// has. tap/type/login used to look exactly once, so a sign-in form a slow single-page app drew a
+// moment after load failed with "no field ‘Email’ to type into" — 24 of the failed flows in the
+// realistic benchmark, every one at step 1 on a perfectly ordinary form — and a cookie panel or
+// modal that slid in a second late could not be tapped. Playwright's own auto-wait never applied,
+// because tapp resolves the locator itself before acting on it.
+async function pollFor(page, find, timeout) {
+  const deadline = Date.now() + Math.max(0, timeout);
+  for (;;) {
+    const found = await find();
+    if (found) return found;
+    if (Date.now() >= deadline) return null;
+    await page.waitForTimeout(150);
+  }
 }
 
 async function settle(page) {
@@ -262,39 +516,72 @@ export function distillPlaywrightFailure(message) {
   return `${firstLine} — ${reason}`;
 }
 
+/** The first number in a piece of text: "$1,234.50" → 1234.5, "−$3" → -3; null when none. */
+export function parseNumber(text) {
+  const m = String(text ?? "").replace(/\u2212/g, "-").match(/-?\s*[$€£¥]?\s*-?\d[\d,]*(\.\d+)?/);
+  if (!m) return null;
+  const n = Number(m[0].replace(/[\s$€£¥,]/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Arithmetic only — numbers (money signs and commas allowed), + - * / ( ) and spaces. */
+export function evaluateArithmetic(expression) {
+  const cleaned = String(expression).replace(/[$€£¥,]/g, "");
+  if (!/^[\d\s.+\-*/()]+$/.test(cleaned)) throw new Error(`‘${expression}’ is not arithmetic (an unknown $NAME, or words)`);
+  const value = Function(`"use strict"; return (${cleaned});`)();
+  if (!Number.isFinite(value)) throw new Error(`‘${expression}’ is not a number`);
+  return value;
+}
+
+async function readPageValue(page, of, pattern, budget) {
+  let text;
+  if (of) {
+    const el = await pollFor(page, () => locateWebElement(page, of), budget);
+    if (!el) throw new Error(`could not find ‘${of}’${await visibleLabelsHint(page)}`);
+    text = await elementText(el);
+  } else text = await page.evaluate(() => document.body?.innerText || "");
+  text = String(text ?? "").trim();
+  if (!pattern) return text;
+  const m = text.match(new RegExp(pattern, "i"));
+  if (!m) throw new Error(`/${pattern}/ matched nothing in ${of ? `‘${of}’` : "the page"}`);
+  return (m[1] ?? m[0]).trim();
+}
+
 export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout = DEFAULT_TIMEOUT, stepScreenshotDir = "", flowDir = "" }) {
   const raw = normalizeFlowStep(step);
   const action = raw.action;
   const target = substituteFlowValue(raw.target, vars);
   const value = substituteFlowValue(raw.value, vars);
   const timeout = Number(raw.params.timeoutMs ?? raw.params.timeout) || defaultTimeout;
+  // How long an acting step keeps looking for its target. An optional step (a popup that only
+  // sometimes appears) gives up sooner, so a journey does not stall six seconds every time the
+  // popup is simply not there; an explicit per-step timeout always wins.
+  const explicit = raw.params.timeoutMs ?? raw.params.timeout;
+  const findBudget = isOptionalStep(raw) && explicit === undefined ? Math.min(timeout, 2000) : timeout;
+  const find = (t) => pollFor(page, () => locateWebElement(page, t, { act: true }), findBudget);
   let status = "pass";
   let detail = "";
   try {
     if (action === "tap") {
-      const el = await locateWebElement(page, target);
-      if (!el) throw new Error(`could not find ‘${target}’`);
-      await el.click();
-    } else if (action === "type") {
-      const el = await locateWebElement(page, target);
-      if (!el) throw new Error(`no field ‘${target}’ to type into`);
-      await el.fill(value);
+      const el = await find(target);
+      if (!el) throw new Error(`could not find ‘${target}’${await visibleLabelsHint(page)}`);
+      await humanClick(page, el, { timeout });
+    } else if (action === "type" || action === "select") {
+      const el = await pollFor(page, () => locateWebElement(page, target, { act: true, field: true }), findBudget);
+      if (!el) throw new Error(`no field ‘${target}’ to ${action === "select" ? "choose in" : "type into"}${await visibleLabelsHint(page)}`);
+      // TM-1504: a dropdown cannot be typed into — fill() throws on a <select> — and there was no
+      // way to choose an option at all, so journeys through an import page or a filter reported
+      // the control as untestable. `select: {field, value}` chooses by visible text or value, and
+      // `type` into a dropdown does the same rather than failing.
+      let tag = "";
+      try { tag = await el.evaluate((node) => node.tagName); } catch { /* not scriptable: treat as a text field */ }
+      if (tag === "SELECT") await chooseOption(el, value);
+      else if (action === "select") throw new Error(`‘${target}’ is not a dropdown`);
+      else await el.fill(value);
     } else if (action === "login") {
       const emailValue = substituteFlowValue(raw.params.email || "$TEST_EMAIL", vars);
       const passwordValue = substituteFlowValue(raw.params.password || "$TEST_PASSWORD", vars);
-      const email = await firstVisible([
-        page.locator("input[type=email]"), page.locator("input[name*=mail i]"),
-        page.locator("input[name*=user i]"), page.getByLabel(/email|user/i),
-      ]);
-      const password = await firstVisible([page.locator("input[type=password]"), page.getByLabel(/password|passcode/i)]);
-      if (!email || !password) throw new Error("could not identify email and password fields");
-      await email.fill(emailValue);
-      await password.fill(passwordValue);
-      const submit = await findSignInSubmit(page);
-      if (!submit) throw new Error("could not identify a sign-in control");
-      await submit.locator.click();
-      await page.waitForTimeout(400);
-      if (await password.isVisible().catch(() => false)) throw new Error("submit left the app on the login screen");
+      await signInOnPage(page, emailValue, passwordValue, findBudget);
     } else if (action === "press") {
       // TM-593: a journey could not press a key, so anything a keyboard drives — a slider, a
       // shortcut, a combobox — was unreachable. `press: ArrowRight` or
@@ -316,7 +603,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
         ? substituteFlowValue(String(raw.target || raw.params.onTarget || ""), vars)
         : "";
       const times = Math.max(1, Math.min(50, Number(raw.params.times) || 1));
-      const el = onTarget ? await locateWebElement(page, onTarget) : null;
+      const el = onTarget ? await find(onTarget) : null;
       if (onTarget && !el) throw new Error(`could not find ‘${onTarget}’ to press ${key} on`);
       if (el) await el.focus();
       for (let i = 0; i < times; i += 1) {
@@ -329,7 +616,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
       // moves it the way a person does. `drag: { from: <target>, by: [dx, dy] }` or `{ from, to }`.
       const from = substituteFlowValue(String(raw.params.from ?? target ?? ""), vars);
       if (!from) throw new Error("drag needs `from`, e.g. `drag: { from: price-min, by: [60, 0] }`");
-      const handle = await locateWebElement(page, from);
+      const handle = await find(from);
       if (!handle) throw new Error(`could not find ‘${from}’ to drag`);
       // Playwright's own click() scrolls a control into view first; raw mouse moves do not, so a
       // handle below the fold would be "dragged" at coordinates pointing somewhere else entirely —
@@ -343,7 +630,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
       let endY;
       const to = substituteFlowValue(String(raw.params.to ?? ""), vars);
       if (to) {
-        const dest = await locateWebElement(page, to);
+        const dest = await find(to);
         if (dest) await dest.scrollIntoViewIfNeeded().catch(() => {});
         const box = dest && await dest.boundingBox();
         if (!box) throw new Error(`could not find ‘${to}’ to drag onto`);
@@ -369,7 +656,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
       const dy = target.toLowerCase() === "down" ? -600 : 600;
       const within = substituteFlowValue(String(raw.params.within ?? raw.params.in ?? ""), vars);
       if (within) {
-        const box = await locateWebElement(page, within);
+        const box = await find(within);
         if (!box) throw new Error(`could not find ‘${within}’ to scroll`);
         const moved = await box.evaluate((node, y) => {
           const before = node.scrollTop;
@@ -411,7 +698,14 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
     } else if (action === "open_url") {
       // A journey starting from an email link ("tap the sign-in link in your receipt") is just a
       // navigation on web — the one-time part of the link substitutes like any other target.
-      await page.goto(target, { waitUntil: "domcontentloaded" });
+      let resolvedTarget = target;
+      if (target && !/^https?:\/\//i.test(target)) {
+        const baseUrl = typeof page.url === "function" ? page.url() : "";
+        if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
+          try { resolvedTarget = new URL(target, baseUrl).href; } catch { /* fall through */ }
+        }
+      }
+      await page.goto(resolvedTarget, { waitUntil: "domcontentloaded" });
     } else if (action === "upload") {
       // TM-1077: an admin "Import contacts" page (and certificate/newsletter uploads) starts
       // with choosing a local file — the only way to replay that journey as a committed Flow
@@ -421,7 +715,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
       if (!filePath) throw new Error("upload needs {field, file}");
       const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(flowDir || process.cwd(), filePath);
       if (!fs.existsSync(resolved)) throw new Error(`upload file not found: ${resolved}`);
-      const input = await locateFileInput(page, target);
+      const input = await pollFor(page, () => locateFileInput(page, target), findBudget);
       if (!input) throw new Error(`could not find a file picker for ‘${target}’`);
       await input.setInputFiles(resolved);
     } else if (action === "wait_for") {
@@ -449,6 +743,24 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
         if (!matched) await page.waitForTimeout(150);
       }
       if (!matched) throw new Error(`‘${of}’ did not contain ‘${needle}’`);
+    } else if (action === "remember" || action === "assert_number") {
+      // TM-1495: a kept journey could only check that some text contained other text, so it
+      // could not guard a total, a discount or an order number carried from one screen to the
+      // next. `remember` reads a value into $NAME; `assert_number` checks arithmetic over them.
+      const ofTarget = raw.params.of !== undefined ? substituteFlowValue(raw.params.of, vars) : "";
+      const read = await readPageValue(page, ofTarget, raw.params.pattern, findBudget);
+      if (action === "remember") {
+        vars[String(raw.params.as)] = read;
+        detail = `$${raw.params.as} = ${read}`;
+      } else {
+        const actual = parseNumber(read);
+        // A remembered "Subtotal $82.00" takes part in arithmetic as 82.
+        const numeric = Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, parseNumber(v) ?? v]));
+        const expected = evaluateArithmetic(substituteFlowValue(String(raw.params.equals), numeric));
+        if (actual === null) throw new Error(`no number in ‘${read}’${ofTarget ? ` (from ‘${ofTarget}’)` : ""}`);
+        if (Math.abs(actual - expected) > 0.005) throw new Error(`read ${actual}${ofTarget ? ` from ‘${ofTarget}’` : ""}, expected ${Math.round(expected * 100) / 100} (${raw.params.equals})`);
+        detail = `${actual} = ${raw.params.equals}`;
+      }
     } else if (action === "assert_ai") {
       status = "skip";
       detail = "AI assertions are advisory and are not part of deterministic browser replay";
@@ -520,6 +832,10 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
   const vars = flowVariables(flow, variables);
   let index = 0;
   let failed = false;
+  let blockedBy = null;
+  // TM-1487: whether the journey has been filling in a form on the page it is on now. A bot check
+  // explains a failure only there; a reCAPTCHA badge on every page must not excuse a dead link.
+  let fillingPage = "";
 
   const emit = (outcome) => {
     index += 1;
@@ -549,7 +865,25 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
           break;
         }
         const outcome = await executeWebFlowStep({ page, step, vars, defaultTimeout: timeout, stepScreenshotDir: screenshotDir, flowDir });
+        const here = pageKey(page);
+        if (outcome.status === "pass" && ["type", "select", "upload"].includes(outcome.action)) fillingPage = here;
+        if (outcome.status === "fail") {
+          const protection = await botProtectionOn(page);
+          if (protection && (protection.where === "page" || fillingPage === here)) {
+            // Not the site's fault and not a pass: the journey cannot be finished by a robot here.
+            blockedBy = protection;
+            outcome.status = "blocked";
+            outcome.detail = `${protection.message} (The step was: ${outcome.detail})`;
+          }
+        }
         emit(outcome);
+        if (outcome.status === "blocked") {
+          if (screenshotDir) {
+            fs.mkdirSync(screenshotDir, { recursive: true });
+            await page.screenshot({ path: path.join(screenshotDir, `flow-blocked-${index}.png`), fullPage: true }).catch(() => {});
+          }
+          break;
+        }
         if (outcome.status === "fail" && screenshotDir) {
           fs.mkdirSync(screenshotDir, { recursive: true });
           await page.screenshot({ path: path.join(screenshotDir, `flow-failure-${index}.png`), fullPage: true }).catch(() => {});
@@ -586,5 +920,10 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
       } catch { /* the replay result matters more than its recording */ }
     }
   }
-  return log.finish({ url: startUrl });
+  return log.finish({ url: startUrl, ...(blockedBy ? { blocked: { vendor: blockedBy.vendor, where: blockedBy.where, forms: blockedBy.forms, message: blockedBy.message } } : {}) });
+}
+
+// The page a step happened on, without the fragment: scrolling to #book is the same page.
+function pageKey(page) {
+  try { const url = new URL(page.url()); return url.origin + url.pathname + url.search; } catch { return ""; }
 }

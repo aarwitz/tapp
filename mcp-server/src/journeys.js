@@ -100,7 +100,10 @@ export function journeyFromCapture(captureDir, { name = "", actor = "default" } 
   }
   if (!acted) return null;
   // End on the screen the run ended on, so a replay that drifts is a failure, not a pass.
-  if (lastWaited) { steps.pop(); steps.push({ assert_screen: lastWaited }); }
+  if (lastWaited) {
+    if (steps.at(-1)?.wait_for === lastWaited) steps.pop();
+    steps.push({ assert_screen: lastWaited });
+  }
   const host = (() => { try { return new URL(target).host; } catch { return "site"; } })();
   const journeyName = String(name || "").trim() || `${host} — ${screens[0] || "start"}${screens.length > 1 ? ` to ${screens[screens.length - 1]}` : ""}`;
   const flow = { name: journeyName, platform: "web", url: target, ...(signedIn ? { actor } : {}), steps };
@@ -221,7 +224,7 @@ export class JourneyStore {
       let source = "";
       try { source = fs.readFileSync(path.join(this.root, entry.name), "utf8"); } catch { continue; }
       const scalar = (key) => { const m = source.match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, "m")); return m ? m[1].replace(/^["']|["']$/g, "") : ""; };
-      const steps = (source.match(/^- [a-z_]+:/gm) || []).length;
+      const steps = (source.match(/^\s*- [a-z_]+:/gm) || []).length;
       out.push({ name: scalar("name") || slug, slug, platform: scalar("platform") || "web", url: scalar("url"), actor: scalar("actor"), steps, status: this.status(slug), source: "kept" });
     }
     return out;
