@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { normalizeInteractiveElements, startBrowserProduct, dueJourneys, claimCheck, journeySignInPlan, withAuditPageUrls, serveFile } from "../mcp-server/src/browser-product.js";
+import { normalizeInteractiveElements, startBrowserProduct, dueJourneys, claimCheck, fileCheckLedger, journeySignInPlan, withAuditPageUrls, serveFile } from "../mcp-server/src/browser-product.js";
 import { discoverApps } from "../mcp-server/src/app-store-discovery.js";
 import { useAlertSender } from "../mcp-server/src/alerts.js";
 
@@ -806,6 +806,15 @@ test("a kept journey is due for its daily check when its last result is older th
   assert.equal(claimCheck(ledger, "acct:a|brand|claude.ai", { intervalMs: day, now: now + 3600_000 }), false, "an hour later the same site is not looked at again, whatever the store says");
   assert.equal(claimCheck(ledger, "acct:b|brand|claude.ai", { intervalMs: day, now: now + 3600_000 }), true, "another account's look is its own");
   assert.equal(claimCheck(ledger, "acct:a|brand|claude.ai", { intervalMs: day, now: now + day }), true, "a day later it is due again");
+
+  // A restart reads the same memory back: the deploy that restarts runtapp.com is not a reason
+  // to look at every site again.
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tapp-ledger-")), "check-ledger.json");
+  assert.equal(claimCheck(fileCheckLedger(file, { now }), "acct:a|brand|claude.ai", { intervalMs: day, now }), true);
+  assert.equal(claimCheck(fileCheckLedger(file, { now }), "acct:a|brand|claude.ai", { intervalMs: day, now: now + 3600_000 }), false, "after a restart the site is still not due");
+  assert.equal(claimCheck(fileCheckLedger(file, { now: now + 8 * day }), "acct:a|brand|claude.ai", { intervalMs: day, now: now + 8 * day }), true, "week-old entries are dropped");
+  fs.writeFileSync(file, "not json");
+  assert.equal(claimCheck(fileCheckLedger(file, { now }), "acct:a|brand|claude.ai", { intervalMs: day, now }), true, "an unreadable file starts empty");
 });
 
 test("a journey that types its own credentials is never handed a saved session", () => {

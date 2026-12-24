@@ -476,7 +476,7 @@ function safeCommandUsage(verb) {
     app: "tapp app [repo] [--no-open] [--port PORT] [--connect [https://app.runtapp.com]]\n  --connect: drive this machine from the hosted Studio in your browser; everything still runs here",
     report: "tapp report [captureId|latest]\n  --journeys: list the journeys you own and how each one's last check went (exit 1 if any is failing)\n    Add --studio https://app.runtapp.com (or $TAPP_STUDIO) with a token from the Studio's “Your coding agent” card ($TAPP_TOKEN) to ask your hosted Studio.",
     feedback: "tapp feedback \"short title\" [--body TEXT|--body-file FILE] [--type bug|idea|question] [--capture ID|latest|none] [--as human] [--submit] [--json]\n  Drafts a public GitHub issue on aarwitz/tapp about tapp itself; --submit files it with the authenticated gh CLI.\n  Exit codes: 0 drafted or filed · 1 gh submission failed · 2 usage error",
-    audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  Also says, apart from defects, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see).\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages); default 10, pass --pages 1 for the start page alone. Writes a capture with screenshots, evidence and report.html.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
+    audit: "tapp explore --read-only <url> [<url>...] [--urls FILE] [--pages N] [--delay MS] [--links N] [--json [FILE]] [--no-capture] [--device NAME] [--viewport WxH] [--review]\n  Read-only: renders each page and reads it, never clicks — safe to point at production or a site you do not own.\n  Finds dead controls, broken images/assets/links, 5xx/failed requests, JS exceptions, mixed content, horizontal overflow.\n  Also says, apart from defects, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see).\n  --pages N crawls same-origin links (robots.txt honoured, --delay between pages); default 10, pass --pages 1 for the start page alone. Writes a capture with screenshots, evidence and report.html.\n  --review adds a model's advisory read of what the pages are for and whether they get it across (one call on your ANTHROPIC_API_KEY); never a finding, never in the exit code.\n  Exit codes: 0 nothing broken · 1 defects found · 2 usage/infrastructure",
     session: "tapp session <start URL|tap TEXT|type TEXT --into FIELD|select OPTION --in FIELD|press KEY [--on CONTROL]|open_url PATH|wait TEXT|back|swipe up|down|left|right|login|tree|screenshot|end> [--json]\n  The tap → inspect loop: the browser opens once on `start` and stays up, so the signed-in state, an open modal and the app's own route survive between commands.\n  Under the page: `text [WORDS]` the page's words · `source [REGEX] [--file F --from N --lines N]` the site's JavaScript · `network [TEXT] [--all]` · `request PATH [--method POST --body JSON]` (same site, session cookies) · `evaluate EXPR`.\n  `start [--headed]` opens it · one action per command · `end` closes it. Web today; iOS and Android sessions are `tapp_session` over MCP.\n  Exit codes: 0 the step did what it said · 1 it did not (not found, timed out)",
     doctor: "tapp doctor [--json] [--fix] [--install] [--ios-team TEAMID]\n  --fix installs what this machine is missing and tapp can install itself — the browser build the web needs, a coding agent, Android tools (adb) — into tapp's own folder, with no administrator and no PATH changes. Run it in a project and it also signs in to the services that project runs on (Railway, Firebase, Vercel), with each one's own login. Apple's own steps (Xcode, Accessibility) are named, not performed.\n  --install prebuilds the iOS exploration harness (~2 min; otherwise it builds on first use)\n  Real iPhone: doctor checks each step (Xcode signed in, the phone trusted and in Developer Mode, tapp's runner signed and started) and names the next one; --fix does the step tapp can do (sign and start its runner); --ios-team TEAMID chooses the signing team when this Mac has more than one\n  Exit codes: 0 environment healthy · 1 blocked (fix ❌ items)",
     install: "tapp doctor --install",
@@ -1279,7 +1279,7 @@ switch (command) {
     if (!action) {
       const running = readSession(tappHome);
       if (running && sessionAlive(running)) console.log(`A session is open on ${running.url}${running.screenTitle ? ` — ${running.screenTitle}` : ""}. Act on it, or \`tapp session end\`.`);
-      else console.log(`No session is open. Start one: tapp session start <url>\n\n${USAGE.session}`);
+      else console.log(`No session is open. Start one: tapp session start <url>\n\n${safeCommandUsage("session")}`);
       break;
     }
     if (!SESSION_ACTIONS.includes(action)) {
@@ -2109,6 +2109,8 @@ switch (command) {
   case "audit": {
     const { flags, positionals } = parseVerbArgs(rest);
     const urls = [...positionals];
+    // A bare switch before the URL (`--review https://…`) would otherwise eat the URL as its value.
+    if (typeof flags.review === "string") { urls.unshift(flags.review); flags.review = true; }
     if (typeof flags.urls === "string") {
       try {
         for (const line of fs.readFileSync(flags.urls, "utf8").split(/\r?\n/)) {
@@ -2121,7 +2123,7 @@ switch (command) {
       }
     }
     if (!urls.length || urls.some((u) => !/^https?:\/\//i.test(u))) {
-      console.error(`usage: ${USAGE.audit}`);
+      console.error(`usage: ${safeCommandUsage("audit")}`);
       process.exit(2);
     }
     const jsonMode = flags.json === true || typeof flags.json === "string";
@@ -2154,6 +2156,30 @@ switch (command) {
           site = { kind: "tapp-structural-audit", readOnly: true, url, error: error.message || String(error), pagesAudited: 0, findingCounts: { critical: 0, high: 0, medium: 0, low: 0, total: 0 }, pages: [], capture: null };
           say(`   ❌ ${site.error}`);
         }
+        // TM-1417: what the pages are for and whether they get it across. A model's opinion, so
+        // it is asked for (--review), billed to the caller's own key, labelled advisory, and kept
+        // out of the findings, the counts and the exit code.
+        if (flags.review === true && !site.error) {
+          const apiKey = String(process.env.ANTHROPIC_API_KEY || "").trim();
+          if (!apiKey) say("   💬 --review needs ANTHROPIC_API_KEY; skipped");
+          else {
+            const { generateFirstImpressions } = await import(path.join(packageRoot, "mcp-server", "src", "personas.js"));
+            const homeShot = site.pages?.[0]?.frame || site.pages?.[0]?.screenshot || "";
+            site.firstImpressions = await generateFirstImpressions({ url, audit: site, screenshotPath: homeShot, apiKey });
+            if (!site.firstImpressions.length) say("   💬 The review did not come back (model unavailable or unreadable answer); the audit above stands on its own");
+            if (site.capture?.path) {
+              try {
+                fs.writeFileSync(path.join(site.capture.path, "audit.json"), JSON.stringify(site, null, 2));
+                const reportPath = path.join(site.capture.path, "report.json");
+                const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+                const enriched = { ...report, firstImpressions: site.firstImpressions };
+                fs.writeFileSync(reportPath, JSON.stringify(enriched, null, 2));
+                const { writeHtmlReport } = await import(path.join(packageRoot, "mcp-server", "src", "html-report.js"));
+                writeHtmlReport(site.capture.path, { report: enriched, label: "Read-only audit" });
+              } catch { /* the review is printed below either way */ }
+            }
+          }
+        }
         sites.push(site);
         if (!jsonMode) {
           const findings = site.pages.flatMap((p) => p.findings);
@@ -2173,6 +2199,13 @@ switch (command) {
           if (forAssistants.length) {
             console.log(`   🤖 For assistants (not defects): ${forAssistants.length} thing(s) an assistant acting for a customer meets`);
             for (const item of forAssistants) console.log(`      🤖 [${item.type}] ${item.title}`);
+          }
+          const review = site.firstImpressions || [];
+          if (review.length) {
+            console.log(`   💬 What the pages are for — a model's advisory read (${review[0].source || "model"}), not a finding:`);
+            for (const item of review) console.log(`      💬 ${item.page && item.page !== "/" ? `${item.page}: ` : ""}${item.title}${item.recommendation ? `\n         Try: ${item.recommendation}` : ""}`);
+          } else if (flags.review !== true && process.env.ANTHROPIC_API_KEY && !site.error) {
+            console.log("   💬 Add --review for an advisory read of what these pages are for (one model call on your ANTHROPIC_API_KEY)");
           }
           if (site.robotsBlocked?.length) console.log(`   robots.txt kept ${site.robotsBlocked.length} page(s) out of the crawl`);
           // Never let the page count go unsaid: an audit that stopped early described part of a site.

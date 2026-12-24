@@ -6,13 +6,13 @@
     "url": "https://github.com/aarwitz/tapp",
     "source": "github"
   },
-  "version": "0.35.17",
+  "version": "0.35.18",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@aarwitz/tapp",
-      "version": "0.35.17",
+      "version": "0.35.18",
       "transport": {
         "type": "stdio"
       },

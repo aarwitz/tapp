@@ -436,6 +436,28 @@ export function claimCheck(ledger, key, { intervalMs, now = Date.now() }) {
   return true;
 }
 
+// The same memory, kept in a file so a restart does not forget it. Held in memory alone, every
+// deploy or restart of runtapp.com looked at each kept site again: 7 looks at claude.ai in the
+// day after the fix above went live, one per restart (TM-1544). Entries older than a week are
+// dropped on load; a file that cannot be read or written leaves the memory working in-process.
+export function fileCheckLedger(file, { now = Date.now(), keepMs = 7 * 24 * 60 * 60 * 1000 } = {}) {
+  let entries = [];
+  try { entries = Object.entries(JSON.parse(fs.readFileSync(file, "utf8"))); } catch { /* none yet */ }
+  const memory = new Map(entries.filter(([, at]) => Number.isFinite(at) && now - at < keepMs));
+  const save = () => {
+    try {
+      const temp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(memory)), { mode: 0o600 });
+      fs.renameSync(temp, file);
+    } catch { /* in-process memory still holds */ }
+  };
+  return {
+    get: (key) => memory.get(key),
+    set: (key, at) => { memory.set(key, at); save(); return memory; },
+    delete: (key) => { const had = memory.delete(key); if (had) save(); return had; },
+  };
+}
+
 export function dueJourneys(journeys, { intervalMs, now = Date.now() }) {
   // A reported journey runs on somebody's own machine; the cloud has no flow to replay.
   return journeys.filter((j) => j.source !== "reported" && (j.platform || "web") === "web" && (!j.status || now - Date.parse(j.status.at || 0) >= intervalMs));
@@ -1178,7 +1200,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
   // Daily checks of every account's kept journeys (public Studio only; a local Studio is not
   // always running, and its journeys are the repository's to guard in CI).
   const checkIntervalMs = Math.max(1, Number(process.env.TAPP_JOURNEY_CHECK_HOURS) || 24) * 60 * 60 * 1000;
-  const checkLedger = new Map();
+  const checkLedger = accounts ? fileCheckLedger(path.join(accounts.root, "check-ledger.json")) : new Map();
   const runJourneyChecks = async () => {
     if (!accounts) return;
     const journeysRoot = path.join(accounts.root, "journeys");

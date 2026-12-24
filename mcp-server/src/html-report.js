@@ -142,7 +142,7 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
     ${firstImpressions.map((item) => `<li class="finding-card">
       <div class="finding-head">
         <span class="sev" style="background:${item.layer === "friction" ? "#9a6700" : "#2563eb"}">${esc(item.layer === "friction" ? "friction" : "growth / taste")}</span>
-        <span class="finding-title">${esc(item.title)}</span>
+        <span class="finding-title">${item.page && item.page !== "/" ? `${esc(item.page)}: ` : ""}${esc(item.title)}</span>
       </div>
       ${item.detail ? `<div class="ai">${esc(item.detail)}</div>` : ""}
       ${item.recommendation ? `<div class="ai"><strong>Try this:</strong> ${esc(item.recommendation)}</div>` : ""}

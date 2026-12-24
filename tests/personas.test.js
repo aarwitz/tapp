@@ -9,6 +9,7 @@ import {
   buildLayeredFeedbackReport,
   formatLayeredFeedbackMarkdown,
   appendFeedbackCheckpoint,
+  generateFirstImpressions,
 } from "../mcp-server/src/personas.js";
 import { checkSurface, extractYoutubeChannelId, parseYoutubeFeed } from "../mcp-server/src/surfaces.js";
 import { runHostedCustomerVisit } from "../mcp-server/src/customer-visit.js";
@@ -365,4 +366,31 @@ test("deriveJourneysFromObservation generates tailored journeys grounded in obse
   assert.ok(journeys.some((j) => /ACMEFIT/i.test(j.goal) && /Pricing|Book a Session/i.test(j.goal)), "grounds journeys in observed pages");
   assert.ok(journeys.some((j) => /app/i.test(j.name)), "includes web-to-app journey when an iOS app surface is live");
   assert.ok(journeys.every((j) => !/\bpersona\b/i.test(`${j.name} ${j.why} ${j.goal}`)), "never leaks the word persona");
+});
+
+// TM-1417: the audit's judgement of what a page is for reads what the pages say, names the dead
+// links it was given, and comes back advisory with the model and page it is about.
+test("first-impression review reads page text and dead links, and stays advisory", async () => {
+  assert.deepEqual(await generateFirstImpressions({ url: "https://example.test", audit: { pages: [] } }), []);
+  let sent = null;
+  const fetchImpl = async (_url, init) => {
+    sent = JSON.parse(init.body);
+    return { ok: true, json: async () => ({ content: [{ type: "text", text: JSON.stringify([
+      { layer: "friction", page: "/", title: "Nothing says what you sell", detail: "d", recommendation: "r" },
+      { layer: "taste", page: "javascript:x", title: "Second", detail: "", recommendation: "" },
+    ]) }] }) };
+  };
+  const audit = {
+    pages: [{ url: "https://example.test/", title: "Home", pageDigest: { headings: ["Build better"], buttons: ["Get a quote"], inputs: [], excerpt: "We help teams" } }],
+    issues: [{ type: "broken_link", title: "Get a quote → 404" }],
+  };
+  const out = await generateFirstImpressions({ url: "https://example.test/", audit, apiKey: "k", fetchImpl });
+  const prompt = sent.messages[0].content;
+  assert.match(prompt, /Build better/);
+  assert.match(prompt, /Get a quote → 404/);
+  assert.match(prompt, /purpose/);
+  assert.equal(out.length, 2);
+  assert.ok(out.every((item) => item.authority === "advisory" && item.source === sent.model));
+  assert.equal(out[0].page, "/");
+  assert.equal(out[1].page, undefined);
 });

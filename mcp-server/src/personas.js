@@ -154,7 +154,17 @@ export async function deriveJourneysFromObservation({
   const pages = (audit?.pages || []).slice(0, 12).map((p) => ({
     path: safePath(p.url),
     title: String(p.title || "").trim().slice(0, 100),
+    digest: p.pageDigest || null,
   }));
+  // What the pages actually say (TM-1417): a review that sees only titles and one screenshot
+  // cannot tell whether a page gets its purpose across or whether its buttons go anywhere.
+  const pageText = pages.filter((p) => p.digest).slice(0, 6).map((p) => [
+    `${p.path}${p.title ? ` — ${p.title}` : ""}`,
+    p.digest.headings?.length ? `  headings: ${p.digest.headings.slice(0, 4).join(" · ")}` : "",
+    p.digest.buttons?.length ? `  links and buttons: ${p.digest.buttons.slice(0, 10).join(", ")}` : "",
+    p.digest.excerpt ? `  text: ${String(p.digest.excerpt).slice(0, 400)}` : "",
+  ].filter(Boolean).join("\n"));
+  const deadLinks = (audit?.issues || []).filter((i) => i.type === "broken_link" || i.type === "dead_control").slice(0, 6);
   const homeTitle = pages.find((p) => p.path === "/" && p.title)?.title || "";
   const titleParts = homeTitle.split(/\s[|–—-]\s/).map((s) => s.trim()).filter(Boolean);
   const titleBrand = titleParts.length > 1 && titleParts.at(-1).length <= 24 && titleParts.at(-1).length < titleParts[0].length
@@ -495,7 +505,17 @@ export async function generateFirstImpressions({
   const pages = (audit?.pages || []).slice(0, 12).map((p) => ({
     path: safePath(p.url),
     title: String(p.title || "").trim().slice(0, 100),
+    digest: p.pageDigest || null,
   }));
+  // What the pages actually say (TM-1417): a review that sees only titles and one screenshot
+  // cannot tell whether a page gets its purpose across or whether its buttons go anywhere.
+  const pageText = pages.filter((p) => p.digest).slice(0, 6).map((p) => [
+    `${p.path}${p.title ? ` — ${p.title}` : ""}`,
+    p.digest.headings?.length ? `  headings: ${p.digest.headings.slice(0, 4).join(" · ")}` : "",
+    p.digest.buttons?.length ? `  links and buttons: ${p.digest.buttons.slice(0, 10).join(", ")}` : "",
+    p.digest.excerpt ? `  text: ${String(p.digest.excerpt).slice(0, 400)}` : "",
+  ].filter(Boolean).join("\n"));
+  const deadLinks = (audit?.issues || []).filter((i) => i.type === "broken_link" || i.type === "dead_control").slice(0, 6);
   const brandName = String(brand?.name || host || "this site").split(/\s[·|–—]\s/)[0].trim();
   let imageBlock = null;
   if (screenshotPath && fs.existsSync(screenshotPath)) {
@@ -517,7 +537,10 @@ export async function generateFirstImpressions({
     `You are a sharp, blunt product & conversion advisor reviewing "${brandName}" (${host || url}) from a real prospective customer's eyes.`,
     `Pages discovered during exploration:`,
     ...(pages.length ? pages.map((p) => `- ${p.path}${p.title ? ` — ${p.title}` : ""}`) : [`- / (${host})`]),
+    pageText.length ? `What those pages say:\n${pageText.join("\n")}` : "",
     (audit?.issues || []).length ? `Technical defects already caught: ${(audit.issues || []).slice(0, 4).map((i) => i.title).join("; ")}` : "",
+    deadLinks.length ? `Links or buttons that went nowhere when checked: ${deadLinks.map((i) => i.title).join("; ")}` : "",
+    `Make the first observation about purpose: what this business does, and whether a first-time visitor can tell from the home page within a few seconds. If a call to action is listed above as going nowhere, say so plainly.`,
     `Give exactly 4 genuinely useful, specific observations that could help this owner get more customers, quotes, signups, or engagement.`,
     `Split them between:`,
     `- "friction": where a real visitor hesitates, gets confused, hits an unnecessary barrier (e.g., pricing/lead-time hidden, unclear CTA, extra steps before seeing value).`,
@@ -526,13 +549,16 @@ export async function generateFirstImpressions({
     `- NEVER mention WCAG contrast ratios, font pixel sizes, tap-target pixel sizes, alt tags, or generic SEO/accessibility checklists.`,
     `- NEVER give generic advice that could apply to any website. Point to SPECIFIC headlines, buttons, sections, or missing proof visible on THIS site.`,
     `- Plain English for a founder/owner. Short, punchy, honest. Never use the word "persona".`,
-    `Return ONLY a JSON array of 4 objects with exact keys: layer ("friction" or "taste"), title (short punchy headline, <= 90 chars), detail (1-2 sentences explaining why a real visitor cares), recommendation (1 concrete fix to test).`,
+    `- Only claim what the page text or screenshot shows. If you cannot tell, say what you could not see instead of guessing.`,
+    `Return ONLY a JSON array of 4 objects with exact keys: layer ("friction" or "taste"), page (the path it is about, or "/" for the site), title (short punchy headline, <= 90 chars), detail (1-2 sentences explaining why a real visitor cares), recommendation (1 concrete fix to test).`,
   ].filter(Boolean).join("\n");
 
   try {
-    const models = [process.env.TAPP_CRITIQUE_MODEL || "claude-opus-5-5", "claude-sonnet-4-5"];
+    const models = [process.env.TAPP_CRITIQUE_MODEL || "claude-opus-5-5", "claude-sonnet-5-5"];
     let res = null;
+    let usedModel = "";
     for (const model of models) {
+      usedModel = model;
       res = await fetchImpl("https://api.anthropic.com/v1/messages", {
         method: "POST",
         signal: AbortSignal.timeout(25000),
@@ -562,6 +588,8 @@ export async function generateFirstImpressions({
       .map((item) => ({
         layer: String(item.layer || "").toLowerCase() === "friction" ? "friction" : "taste",
         authority: "advisory",
+        source: usedModel,
+        ...(typeof item.page === "string" && item.page.startsWith("/") ? { page: item.page.slice(0, 120) } : {}),
         title: String(item.title).replace(/\bpersona\b/gi, "customer").trim().slice(0, 120),
         detail: String(item.detail || "").replace(/\bpersona\b/gi, "customer").trim().slice(0, 360),
         recommendation: String(item.recommendation || "").replace(/\bpersona\b/gi, "customer").trim().slice(0, 300),

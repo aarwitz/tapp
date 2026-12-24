@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.35.18
+
+**An audit can say what a page is for.** `tapp explore --read-only <url> --review` adds a model's
+read of what the site does, whether a first-time visitor can tell, and whether its buttons go
+anywhere. It reads what the pages actually say and which links went nowhere, not just page titles,
+and the same grounding now feeds the Studio's first-impression review. It costs one call on your
+own `ANTHROPIC_API_KEY`, is labeled advisory with the model that wrote it, and never becomes a
+finding or changes the exit code. `tapp explore --read-only` with no URL prints its usage again
+instead of crashing.
+
 ## 0.35.17
 
 **Real iPhones.** tapp now drives an iPhone plugged into (or paired with) your Mac, not only the
