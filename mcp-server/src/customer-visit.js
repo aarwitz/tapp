@@ -294,6 +294,47 @@ function estimateAnthropicUsd(model = "", usage = {}) {
   return Math.round(usd * 10000) / 10000;
 }
 
+function isUnstableDomId(value) {
+  const s = String(value || "").trim();
+  if (!s) return true;
+  if (/^(?:base-ui|radix|headlessui|mui|react-aria|__next|rc_select|downshift|ember|vue)[-_]/i.test(s)) return true;
+  if (/^:[a-z0-9]+:$/i.test(s)) return true;
+  if (/_R_[a-z0-9]{4,}_/i.test(s) || /^_[a-z0-9]{8,}$/i.test(s)) return true;
+  return false;
+}
+
+async function resolveStableTargetLabel(loc, rawTarget) {
+  if (!isUnstableDomId(rawTarget)) return rawTarget;
+  try {
+    const label = await loc.evaluate((el) => {
+      const aria = el.getAttribute("aria-label") || el.getAttribute("title") || "";
+      const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      const candidate = (aria || txt).trim();
+      return candidate.length >= 2 && candidate.length <= 60 ? candidate : "";
+    });
+    if (label && !isUnstableDomId(label)) return label;
+  } catch { /* best-effort */ }
+  return "";
+}
+
+async function captureAssertableScreen(page) {
+  // Match web-flow.js screenCandidates() priority (visible h1 -> document.title -> pathname) so
+  // the auto-saved Flow's final `assert_screen` always validates against the same candidate set.
+  try {
+    const h1 = page.getByRole("heading", { level: 1 }).first();
+    if ((await h1.count()) > 0 && (await h1.isVisible())) {
+      const txt = String(await h1.innerText() || "").replace(/\s+/g, " ").trim();
+      if (txt) return txt;
+    }
+  } catch { /* fall back to page title */ }
+  try {
+    const title = String(await page.title() || "").replace(/\s+/g, " ").trim();
+    if (title) return title;
+  } catch {}
+  try { return new URL(page.url()).pathname || ""; } catch {}
+  return "";
+}
+
 export async function runHostedCustomerVisit({
   url,
   persona = {},
@@ -431,6 +472,8 @@ export async function runHostedCustomerVisit({
 
     const limit = Math.max(1, Math.min(20, maxTurns));
     let finishedVisit = false;
+    let finalScreen = initialSnap?.screenTitle || "";
+    let skippedUnstableStep = false;
     for (let step = 0; step < limit; step++) {
       turns += 1;
       pruneOlderScreenshots(messages, 2);
@@ -483,6 +526,8 @@ export async function runHostedCustomerVisit({
                 resultText = `Could not find visible control matching '${target}'. Check the screenshot — if it is an icon or inside a popup, use tap_xy(x, y) or press_key('Escape').`;
               } else {
                 onProgress({ phase: "persona", text: `👆 ${customer.name} tapped “${target}”${input.why ? ` — ${input.why}` : ""}` });
+                const beforeUrl = page.url();
+                const stableTarget = await resolveStableTargetLabel(loc, target);
                 await loc.scrollIntoViewIfNeeded({ timeout: 2_500 }).catch(() => {});
                 const tapCursor = await cursorForLocator(loc, "tap", target);
                 await pushFrame(`Tapping ${target}`, { cursor: tapCursor });
@@ -491,7 +536,27 @@ export async function runHostedCustomerVisit({
                 await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
                 await pushFrame(`Tapped ${target}`);
                 const snap = await webSessionSnapshot(page).catch(() => null);
-                recordedSteps.push({ tap: target });
+                const afterUrl = page.url();
+                let didRecord = false;
+                if (skippedUnstableStep && afterUrl !== beforeUrl && afterUrl.startsWith(targetOrigin)) {
+                  recordedSteps.push({ open_url: afterUrl });
+                  skippedUnstableStep = false;
+                  didRecord = true;
+                } else if (stableTarget) {
+                  recordedSteps.push({ tap: stableTarget });
+                  skippedUnstableStep = false;
+                  didRecord = true;
+                } else if (afterUrl !== beforeUrl && afterUrl.startsWith(targetOrigin)) {
+                  recordedSteps.push({ open_url: afterUrl });
+                  skippedUnstableStep = false;
+                  didRecord = true;
+                } else {
+                  skippedUnstableStep = true;
+                }
+                if (didRecord) {
+                  const s = await captureAssertableScreen(page);
+                  if (s) finalScreen = s;
+                }
                 if (snap?.screenTitle && visitedScreens.at(-1) !== snap.screenTitle) visitedScreens.push(snap.screenTitle);
                 const anom = drainSessionDiagnostics(diagnostics);
                 if (anom.length) hadDeterministicAnomaly = true;
@@ -549,6 +614,10 @@ export async function runHostedCustomerVisit({
               await pushFrame(`Typed in ${target}`);
               const snap = await webSessionSnapshot(page).catch(() => null);
               recordedSteps.push({ type: { field: target, value: text } });
+              if (input.submit) recordedSteps.push({ press: "Enter" });
+              skippedUnstableStep = false;
+              const s = await captureAssertableScreen(page);
+              if (s) finalScreen = s;
               if (snap?.screenTitle && visitedScreens.at(-1) !== snap.screenTitle) visitedScreens.push(snap.screenTitle);
               const anom = drainSessionDiagnostics(diagnostics);
               if (anom.length) hadDeterministicAnomaly = true;
@@ -566,6 +635,9 @@ export async function runHostedCustomerVisit({
               await pushFrame(resolved.pathname);
               const snap = await webSessionSnapshot(page).catch(() => null);
               recordedSteps.push({ open_url: resolved.href });
+              skippedUnstableStep = false;
+              const s = await captureAssertableScreen(page);
+              if (s) finalScreen = s;
               if (snap?.screenTitle && visitedScreens.at(-1) !== snap.screenTitle) visitedScreens.push(snap.screenTitle);
               const anom = drainSessionDiagnostics(diagnostics);
               if (anom.length) hadDeterministicAnomaly = true;
@@ -685,6 +757,8 @@ export async function runHostedCustomerVisit({
       } catch { /* best-effort wrap-up; never fail a completed visit */ }
     }
 
+    const finalUrl = page.url();
+    if (!finalScreen) finalScreen = await captureAssertableScreen(page);
     recordingFile = await finalizeVisitVideo(videoHandle, context, captureDir);
     context = null;
 
@@ -692,10 +766,13 @@ export async function runHostedCustomerVisit({
       persona: persona.id || "visitor",
       name: persona.name || customer.name,
       avatar: persona.avatar || "🛍️",
+      device: isPhone ? "iPhone 13" : "",
       turns,
       recordedCount,
       recordedSteps,
       visitedScreens,
+      finalScreen,
+      finalUrl,
       actionsPerformed: recordedSteps.length,
       ...(recordingFile ? { recording: recordingFile } : {}),
       summary: finalSummary || `${customer.name} finished exploring ${new URL(url).host} and noted ${recordedCount} item(s).`,

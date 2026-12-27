@@ -178,7 +178,9 @@ export function agentReadinessFindings(raw = []) {
         break;
       case "no_structured_data":
         out.push(o.home
-          ? { ...base, type: "no_structured_data", title: "Nothing on the page says, in a form a machine reads, what this business is, where it is or what it sells (no schema.org data) — an assistant has to guess from the layout", target: "ld+json" }
+          // Low, not medium (TM-1417): a missing label is an improvement to make, not a wall, and
+          // at medium it led audits of perfectly good sites as if it were the main thing wrong.
+          ? { ...base, severity: "low", type: "no_structured_data", title: "The homepage does not label what this business is, where it is or what it sells in a form machines read (schema.org) — assistants and search work it out from the wording instead", target: "ld+json" }
           : { ...base, severity: "low", type: "no_structured_data", title: "No schema.org data on the page — an assistant reads the layout and guesses what is on offer", target: "ld+json" });
         break;
       case "invisible_controls":
@@ -191,7 +193,7 @@ export function agentReadinessFindings(raw = []) {
         out.push({ ...base, type: "no_contact_path", title: "No phone, email, contact, booking or shop link on the homepage, and no form — an assistant sent to reach this business or buy from it has nothing to press", target: "homepage" });
         break;
       case "empty_without_javascript":
-        out.push({ ...base, type: "empty_without_javascript", title: `The page arrives nearly empty (${o.served} characters of text) and is drawn by JavaScript (${o.drawn} once it runs) — an assistant that reads the HTML without running it sees a blank page`, target: "html" });
+        out.push({ ...base, type: "empty_without_javascript", title: `This page's words only exist once JavaScript runs: the server sends ${o.served} characters of text and the finished page has ${o.drawn}. tapp ran it and read it all; link previews and assistants that read the HTML without running it get almost nothing`, target: "html" });
         break;
       default:
         break;

@@ -75,7 +75,7 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
   if (!r) return null;
 
   const shots = collectShots(captureDir);
-  const video = ["exploration.webm", "exploration.mov"].find((f) => fs.existsSync(path.join(captureDir, f)));
+  const video = ["exploration.mp4", "exploration.webm", "exploration.mov"].find((f) => fs.existsSync(path.join(captureDir, f)));
 
   const dedupeFindings = (list = []) => {
     const byKey = new Map();

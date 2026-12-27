@@ -123,7 +123,7 @@ test("the pass names what an assistant trips on, and leaves real controls and hi
 
   assert.ok(byType.no_structured_data, "no schema.org data");
   assert.match(byType.no_structured_data.title, /what this business is, where it is or what it sells/);
-  assert.equal(byType.no_structured_data.severity, "medium", "on the homepage it is medium");
+  assert.equal(byType.no_structured_data.severity, "low", "an improvement, never the headline of an audit");
 
   assert.ok(byType.invisible_controls, "the clickable div and span");
   assert.match(byType.invisible_controls.title, /^2 clickable things that are not a button or a link \(“Open the card”, “Also clickable”\)/);
@@ -158,7 +158,7 @@ test("a page that is empty until JavaScript runs, and a bot check, are named; a 
   });
   const shell = results.shell.find((f) => f.type === "empty_without_javascript");
   assert.ok(shell, JSON.stringify(results.shell));
-  assert.match(shell.title, /arrives nearly empty \(\d+ characters of text\) and is drawn by JavaScript/);
+  assert.match(shell.title, /the server sends \d+ characters of text and the finished page has \d+\. tapp ran it and read it all/);
   assert.deepEqual(results.ready, [], `a ready page has nothing for assistants: ${JSON.stringify(results.ready)}`);
   assert.equal(results.wall[0]?.type, "bot_check", JSON.stringify(results.wall));
   assert.match(results.wall[0].title, /^Cloudflare stood in front of the page \(“Just a moment\.\.\.”\)/);

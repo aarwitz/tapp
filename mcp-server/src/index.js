@@ -700,7 +700,10 @@ export async function resolveAppTarget(input, { cwd = process.cwd(), onStatus = 
   const t = (input || "").trim();
 
   // A built .app bundle → install it, read the bundle id from Info.plist.
-  if (t.endsWith(".app")) {
+  // Reverse-DNS bundle IDs can also end in `.app` (e.g. `com.acme.app`, `com.sockbot.app`):
+  // treat those as bundle IDs unless they include a path separator or exist on disk.
+  const looksLikeBundleIdEndingInApp = !t.includes("/") && !t.startsWith("~") && /^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+){2,}$/.test(t) && !fs.existsSync(path.resolve(cwd, t));
+  if (t.endsWith(".app") && !looksLikeBundleIdEndingInApp) {
     const appPath = path.resolve(cwd, t);
     if (!fs.existsSync(appPath)) return { error: `.app not found: ${appPath}` };
     const sim = await ensureBootedSim({ autoBoot: true, device, onStatus });

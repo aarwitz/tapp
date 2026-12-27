@@ -116,6 +116,8 @@ const q = (value) => JSON.stringify(String(value));
 export function flowToYaml(flow) {
   const lines = [`name: ${q(flow.name)}`, `platform: ${flow.platform || "web"}`];
   if (flow.url) lines.push(`url: ${q(flow.url)}`);
+  if (flow.device) lines.push(`device: ${q(flow.device)}`);
+  if (flow.viewport) lines.push(`viewport: ${q(flow.viewport)}`);
   if (flow.actor) lines.push(`actor: ${q(flow.actor)}`);
   lines.push("steps:");
   for (const step of flow.steps || []) {

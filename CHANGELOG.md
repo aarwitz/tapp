@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.35.19
+
+**Explore spreads further in signed-in web apps.** It typed into the same header boxes (a search
+field, a project switcher) on every page; now it types into a field once per screen, and into the
+site's header and navigation fields once per run. On a project-board benchmark, 150 actions reached
+70 screens, up from 48 in 0.35.18 and 6 before 0.35.17's sign-in fixes.
+
+**Audit notes for assistants read as facts about the site.** A page drawn by JavaScript now says
+tapp read the finished page and who does not (link previews, assistants reading raw HTML), and
+missing schema.org data is a low-severity improvement instead of leading the audit.
+
 ## 0.35.18
 
 **An audit can say what a page is for.** `tapp explore --read-only <url> --review` adds a model's

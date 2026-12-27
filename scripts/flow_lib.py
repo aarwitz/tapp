@@ -44,7 +44,7 @@ def to_yaml(json_str):
     # Order keys for readability. `platform` + `url` make the same repository-native
     # Flow format portable across the XCUITest, Playwright, and Android drivers.
     ordered = {}
-    for k in ("name", "platform", "app", "url", "actor", "vars", "reset"):
+    for k in ("name", "platform", "app", "url", "device", "viewport", "actor", "vars", "reset"):
         if flow.get(k):
             ordered[k] = flow[k]
     ordered["steps"] = flow.get("steps", [])
@@ -81,7 +81,7 @@ def to_json(path):
     # `alerts: allow|dismiss` says what to do with a one-time system alert (TM-497). It is a
     # flow-level setting rather than a step because the alerts it covers appear on some runs and
     # not others, so there is no step to attach it to.
-    for key in ("actors", "setup", "teardown", "timeoutMs", "taskPlan", "releaseContract", "alerts"):
+    for key in ("device", "viewport", "actors", "setup", "teardown", "timeoutMs", "taskPlan", "releaseContract", "alerts"):
         if key in flow:
             out[key] = flow[key]
     print(json.dumps(out))

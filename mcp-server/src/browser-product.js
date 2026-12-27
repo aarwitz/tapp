@@ -13,7 +13,7 @@ import { customerProductContract } from "../../browser/product-contract.js";
 import { BrowserWorkspaceRegistry } from "./browser-workspaces.js";
 import { selectApplicationTarget } from "./ci-setup.js";
 import { initializeProductProject, prepareProductTarget, readProductProject, runProductGate } from "./product-operations.js";
-import { readCaptureProvenance } from "./capture-provenance.js";
+import { readCaptureProvenance, writeCaptureProvenance } from "./capture-provenance.js";
 import { collectShots, writeHtmlReport } from "./html-report.js";
 import { classifyPrompt } from "../../browser/view-model.js";
 import { JobLanes } from "./job-lanes.js";
@@ -2483,13 +2483,17 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const prompt = classifyPrompt(body.input);
         if (liveSession?.active) throw Object.assign(new Error("End the active live session before opening another project"), { statusCode: 409 });
         if (prompt.kind === "path") {
-          if (anonymous) {
-            logUsage("self-host.answered", { visitor: visitorId.slice(0, 8), kind: "path" });
-            json(response, 200, { kind: "self-host", target: prompt.value, command: `npx -y @aarwitz/tapp@latest app ${prompt.value}`,
-              message: `A folder on your machine is not visible from the cloud. Open it with the Studio there: npx -y @aarwitz/tapp@latest app ${prompt.value}` });
+          if (anonymous || hosted) {
+            logUsage("self-host.answered", { visitor: (ownerKey || visitorId).slice(0, 13), kind: "path" });
+            json(response, 200, {
+              kind: "self-host",
+              inputKind: "path",
+              target: prompt.value,
+              command: `npx -y @aarwitz/tapp@latest app ${prompt.value}`,
+              message: `Local project folders run right on your machine so your code stays private and tapp can use your local tools (Node, Xcode, Android). Run this command — tapp checks what's installed and its agent helps you set up anything missing:`,
+            });
             return;
           }
-          if (hosted) throw Object.assign(new Error("A hosted Studio cannot open a path on your machine; run `tapp app /path/to/repo` locally"), { statusCode: 400 });
           const resolved = prompt.value.startsWith("~") ? path.join(os.homedir(), prompt.value.slice(1)) : path.resolve(prompt.value);
           if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) throw Object.assign(new Error(`No folder at ${resolved}`), { statusCode: 400 });
           const repository = registry.addExisting(resolved);
@@ -2497,10 +2501,15 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           return;
         }
         if (prompt.kind === "github") {
-          if (anonymous) {
-            logUsage("self-host.answered", { visitor: visitorId.slice(0, 8), kind: "github" });
-            json(response, 200, { kind: "self-host", target: prompt.value, command: "npx -y @aarwitz/tapp@latest app",
-              message: `Cloning and building ${prompt.value} needs a machine with your toolchain on it. Run the Studio there and paste the same thing: npx -y @aarwitz/tapp@latest app` });
+          if (anonymous || hosted) {
+            logUsage("self-host.answered", { visitor: (ownerKey || visitorId).slice(0, 13), kind: "github" });
+            json(response, 200, {
+              kind: "self-host",
+              inputKind: "github",
+              target: prompt.value,
+              command: "npx -y @aarwitz/tapp@latest app",
+              message: `Cloning and building ${prompt.value} runs on your own machine with your GitHub account and build tools. Start tapp locally and paste ${prompt.value} — tapp's agent will help you sign in to GitHub and install npm, Xcode, or anything else you need:`,
+            });
             return;
           }
           const job = startJob(operation, async (progress) => ({ kind: "repository", repository: await registry.cloneGithub(prompt.value, progress) }), null);
@@ -2956,8 +2965,10 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           try {
             writeCaptureProvenance(visitCaptureDir, { kind: "explore", platform: "web", target: targetUrl, origin: "studio-prompt" });
             fs.writeFileSync(path.join(visitCaptureDir, "report.json"), JSON.stringify(visitReportDoc, null, 2));
-            writeHtmlReport(visitCaptureDir, { report: visitReportDoc, label: `${primaryCustomer.name || "Customer visit"} · ${visitHost}` });
-          } catch { /* capture evidence is best-effort */ }
+            writeHtmlReport(visitCaptureDir, { report: visitReportDoc, label: `${primaryCustomer.name || "Customer test"} · ${visitHost}` });
+          } catch (reportErr) {
+            console.error(`tapp customer-visit report error: ${reportErr?.message || reportErr}`);
+          }
 
           // Auto-save the verified interaction path as a $0 deterministic Flow YAML so it can be
           // scheduled or replayed without spending AI tokens.
@@ -2967,12 +2978,20 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             try {
               const store = journeyStore();
               const flowName = `${visitHost} — ${String(primaryCustomer.name || "Customer").slice(0, 42)}`;
-              const finalScreen = allScreens.at(-1);
+              const finalScreen = String(primaryCustomer.finalScreen || "").trim();
               const steps = [...recordedSteps.slice(0, 20), ...(finalScreen ? [{ assert_screen: finalScreen }] : [])];
-              const flow = { name: flowName, platform: "web", url: targetUrl, steps };
+              const flow = {
+                name: flowName,
+                platform: "web",
+                url: targetUrl,
+                ...(primaryCustomer.device ? { device: primaryCustomer.device } : {}),
+                steps,
+              };
               const kept = store.keep({ flow, yaml: flowToYaml(flow), steps: steps.length, screens: allScreens, signedIn: false }, { replace: true });
-              savedFlow = { slug: kept.slug, name: kept.name, steps: kept.steps };
-            } catch { /* best-effort flow save */ }
+              savedFlow = { slug: kept.slug, name: flowName, steps: steps.length };
+            } catch (flowErr) {
+              console.error(`tapp customer-visit saveFlow error: ${flowErr?.message || flowErr}`);
+            }
           }
           const visitRecording = primaryCustomer.recording
             || ["exploration.mp4", "exploration.webm"].find((name) => fs.existsSync(path.join(visitCaptureDir, name)))
@@ -3187,6 +3206,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           }
           const summary = await auditWebSite({
             url: target.href, pages, delayMs: 750, capturesDir: captureRoot(), captureId: auditCapture,
+            ...(isExploreRecon ? { maxDurationMs: 42_000, linkCheckLimit: 12 } : {}),
             // What tapp is doing on the page it is on, for the person watching it read.
             ...(isExploreRecon ? { onLook: (event) => {
               const name = !event.path || event.path === "/" ? "the home page" : event.path;

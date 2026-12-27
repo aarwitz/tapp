@@ -726,10 +726,10 @@ function startPromptPlaceholderCycle(input) {
   state.placeholderCycleStarted = true;
   const examples = [
     "Test checkout on yourshop.com on iPhone",
+    "github.com/acme/storefront",
+    "~/code/my-ios-app",
     "John Smith sales BigCorp LLC",
     "Check if a new visitor can book a demo on acme.io",
-    "runtapp.com",
-    "Find broken links or confusing pricing on yourshop.com",
     "Business name, website, or what to test…",
   ];
   let idx = 0;
@@ -749,6 +749,7 @@ function startPromptPlaceholderCycle(input) {
 }
 
 function showPrompt() {
+  $("#self-host-panel")?.classList.add("hidden");
   $("#source-onboarding").classList.remove("hidden");
   $("#product-shell").classList.add("hidden");
   setTimeout(() => $("#prompt-input")?.focus(), 50);
@@ -1052,7 +1053,7 @@ function renderReconStage() {
     hostEl.innerHTML = `
       <figure class="read-page">
         <div class="read-bar"><span class="tap-mark" aria-hidden="true"></span><span data-read-now></span><time data-read-time></time></div>
-        <div class="read-shot"><div class="read-eyes" aria-hidden="true"><i></i></div><div class="read-wait"><span data-read-wait></span></div></div>
+        <div class="read-shot"><div class="read-scanline" aria-hidden="true"></div><div class="read-eyes" aria-hidden="true"><i><span class="read-box-label"></span></i></div><div class="read-wait"><span data-read-wait></span></div></div>
         <figcaption><strong data-read-name></strong><span data-read-title></span><span data-read-controls></span></figcaption>
       </figure>
       <p class="sr-only" role="status" data-read-status></p>`;
@@ -1143,14 +1144,25 @@ function renderReconStage() {
 function moveReconEyes(shot = $("#recon-stage .read-shot")) {
   if (!shot) return;
   const eyes = shot.querySelector(".read-eyes");
+  const scanline = shot.querySelector(".read-scanline");
   const outline = eyes.firstElementChild;
+  const labelEl = outline?.querySelector(".read-box-label");
   const look = reconOpening();
   const image = shot.querySelector("img.on");
   const src = look?.shot ? assetUrl(look.shot) : "";
   const matchingFrame = src && shot.dataset.want === src && image?.dataset.src === src && image.naturalWidth;
-  const boxes = matchingFrame && ["see", "controls", "links", "problems"].includes(look.step) ? look.boxes || [] : [];
-  if (!boxes.length) {
+  if (scanline) {
+    const scanning = Boolean(matchingFrame && ["see", "controls", "links", "problems", "pictures"].includes(look?.step));
+    scanline.classList.toggle("on", scanning);
+  }
+  const useFullScan = Boolean(matchingFrame && look.step !== "links" && Array.isArray(look.allBoxes) && look.allBoxes.length > 1);
+  const rawBoxes = !matchingFrame ? []
+    : useFullScan ? look.allBoxes
+    : ["see", "controls", "links", "problems"].includes(look.step) ? (look.boxes || [])
+    : [];
+  if (!rawBoxes.length) {
     eyes.classList.remove("on");
+    if (labelEl) labelEl.textContent = "";
     return;
   }
   // Match the screenshot's object-fit: cover and top-center positioning.
@@ -1160,23 +1172,55 @@ function moveReconEyes(shot = $("#recon-stage .read-shot")) {
   const width = image.naturalWidth * scale;
   const height = image.naturalHeight * scale;
   const left = (frameWidth - width) / 2;
-  const visible = boxes.filter((box) => left + (box.x + box.w) * width > 0 &&
+  const inFrame = rawBoxes.filter((box) => left + (box.x + box.w) * width > 0 &&
     left + box.x * width < frameWidth && box.y * height < frameHeight);
+  // Deduplicate near-identical overlapping boxes so the scanner moves coherently across distinct elements.
+  const visible = [];
+  for (const box of inFrame) {
+    const duplicate = visible.some((prev) => {
+      const ix = Math.max(0, Math.min(prev.x + prev.w, box.x + box.w) - Math.max(prev.x, box.x));
+      const iy = Math.max(0, Math.min(prev.y + prev.h, box.y + box.h) - Math.max(prev.y, box.y));
+      const inter = ix * iy;
+      const minArea = Math.min(prev.w * prev.h, box.w * box.h);
+      return minArea > 0 && inter / minArea > 0.65;
+    });
+    if (!duplicate) visible.push(box);
+  }
   if (!visible.length) {
     eyes.classList.remove("on");
+    if (labelEl) labelEl.textContent = "";
     return;
   }
-  const phase = `${src}#${look.step}`;
+  // When scanning all page elements (see -> controls -> problems), keep one continuous reading-order
+  // sweep across the screenshot instead of resetting back to element 0 on every step change.
+  const phase = useFullScan ? `${src}#scan` : `${src}#${look.step}`;
   const previousPhase = eyes.dataset.phase;
   if (phase !== previousPhase) {
     eyes.dataset.phase = phase;
     eyes.dataset.startTick = state.reconTick;
   }
-  const box = visible[Math.min(state.reconTick - Number(eyes.dataset.startTick), visible.length - 1)];
+  if (eyes.dataset.scanSrc !== src) {
+    eyes.dataset.scanSrc = src;
+    eyes.dataset.scanStartTick = state.reconTick;
+  }
+  const stepIndex = Math.max(0, state.reconTick - Number(useFullScan ? eyes.dataset.scanStartTick : eyes.dataset.startTick));
+  const box = visible.length === 1
+    ? visible[0]
+    : useFullScan
+      ? visible[stepIndex % visible.length]
+      : visible[Math.min(stepIndex, visible.length - 1)];
   const reset = !eyes.classList.contains("on") || !previousPhase?.startsWith(`${src}#`);
   if (reset) outline.style.transition = "none";
   Object.assign(eyes.style, { left: `${left}px`, width: `${width}px`, height: `${height}px` });
   Object.assign(outline.style, { left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` });
+  if (labelEl) {
+    const text = box.label
+      ? (box.kind ? `${box.kind} · ${box.label}` : box.label)
+      : (box.kind || "");
+    setText(labelEl, text);
+    labelEl.classList.toggle("below", box.y * height < 34);
+    labelEl.classList.toggle("align-right", left + (box.x + box.w) * width > frameWidth - 180);
+  }
   if (reset) {
     void outline.offsetWidth;
     outline.style.transition = "";
@@ -3044,18 +3088,213 @@ function setHeading(title, summary, { owned = false } = {}) {
 
 // Some targets simply cannot run where this Studio is running — a folder on someone's disk, a
 // simulator build, a repository that needs a toolchain. The engine answers with where they do
-// run; show that answer where it stays put, not in a toast that disappears in six seconds.
+// run; show a guided setup card with one-click copy and dependency help, not just a dead end.
 function answerSelfHost(answer) {
-  setHeading("Run this on your machine", "The cloud Studio runs public websites; this target runs on your own machine, with the same Studio.", { owned: true });
+  const isGithub = answer.inputKind === "github" || /^[^/\s]+\/[^/\s]+$/.test(String(answer.target || ""));
+  const isFolder = answer.inputKind === "folder" || answer.inputKind === "path";
+  const targetLabel = answer.folderName || answer.target || "your project";
+  const heading = isGithub
+    ? `Open ${targetLabel} on your machine`
+    : isFolder
+      ? `Run ${targetLabel} with tapp on your machine`
+      : "Run this on your machine";
+  const sub = "Public websites run in the cloud; coding projects and GitHub repos run on your own machine so your code stays private and tapp can use your local tools.";
+  setHeading(heading, sub, { owned: true });
   document.querySelector(".summary-panel")?.classList.add("hidden");
   document.querySelector(".device-stage")?.classList.add("hidden");
+  $("#brand-panel")?.classList.add("hidden");
+  const panel = $("#self-host-panel");
+  if (panel) {
+    const tags = Array.isArray(answer.detectedTags) && answer.detectedTags.length
+      ? `<div class="self-host-tags">${answer.detectedTags.map((t) => `<span class="self-host-tag">${esc(t)}</span>`).join("")}</div>`
+      : (isGithub ? `<div class="self-host-tags"><span class="self-host-tag">GitHub repository</span><span class="self-host-tag">${esc(targetLabel)}</span></div>` : "");
+    const cmd = answer.command || "npx -y @aarwitz/tapp@latest app";
+    panel.innerHTML = `
+      <div class="self-host-head">
+        <div>
+          <p class="eyebrow">${isGithub ? "GitHub repository" : isFolder ? "Local coding project" : "Runs on your machine"}</p>
+          <h2>${esc(heading)}</h2>
+          <p>${esc(answer.message || sub)}</p>
+          ${tags}
+        </div>
+        <button type="button" class="quiet" data-self-host-back>← Back</button>
+      </div>
+      <div class="self-host-cmd">
+        <code id="self-host-cmd-text">${esc(cmd)}</code>
+        <button type="button" class="primary" data-copy-cmd="${esc(cmd)}">Copy command</button>
+      </div>
+      <div class="self-host-guides">
+        <div class="self-host-guide">
+          <strong>Missing tools? tapp's agent helps</strong>
+          <small>Once tapp opens on your computer, it checks what's installed and its built-in agent walks you through installing or fixing anything missing.</small>
+        </div>
+        <div class="self-host-guide">
+          <strong>Don't have Node / npm yet?</strong>
+          <small>Install Node.js from <a href="https://nodejs.org" target="_blank" rel="noreferrer" style="color:#93c5fd">nodejs.org</a> (or run <code>brew install node</code> on Mac), then paste the command above.</small>
+        </div>
+        <div class="self-host-guide">
+          <strong>GitHub, Xcode, or Android?</strong>
+          <small>tapp prompts you to sign in to GitHub right in your browser, detects iOS/Android/web targets automatically, and tells you the exact step if Xcode or Android tools are needed.</small>
+        </div>
+      </div>`;
+    panel.classList.remove("hidden");
+  }
   state.transcript = [];
   pushLine({ kind: "step", icon: "🖥️", text: answer.message });
   if (answer.command) pushLine({ kind: "step", icon: "⌨️", text: answer.command });
+  pushLine({ kind: "step", icon: "🤖", text: "Don't worry if you're missing npm, Xcode, Android tools, or GitHub sign-in — once tapp opens locally, its agent checks your setup and walks you through installing or signing into anything you need." });
   renderChat();
   setChatCollapsed(false);
-  toast(answer.message, true);
 }
+
+function detectProjectTags(fileNames = []) {
+  const names = fileNames.map((n) => String(n || "").toLowerCase());
+  const tags = [];
+  if (names.some((n) => n.endsWith(".xcodeproj") || n.endsWith(".xcworkspace"))) tags.push("iOS / macOS (Xcode)");
+  else if (names.includes("package.swift")) tags.push("Swift");
+  if (names.some((n) => n === "build.gradle" || n === "build.gradle.kts" || n === "androidmanifest.xml")) tags.push("Android");
+  if (names.includes("pubspec.yaml")) tags.push("Flutter");
+  if (names.includes("next.config.js") || names.includes("next.config.mjs") || names.includes("next.config.ts")) tags.push("Next.js Web");
+  else if (names.some((n) => /^vite\.config\./.test(n))) tags.push("Vite Web");
+  else if (names.includes("package.json")) tags.push("Node / Web");
+  if (names.includes("pyproject.toml") || names.includes("requirements.txt")) tags.push("Python");
+  if (names.includes("cargo.toml")) tags.push("Rust");
+  if (names.includes(".git")) tags.push("Git repo");
+  return [...new Set(tags)].slice(0, 4);
+}
+
+async function handleDroppedFolder({ folderName = "", topFiles = [] } = {}) {
+  const cleanName = String(folderName || "your-project").trim() || "your-project";
+  const detectedTags = detectProjectTags(topFiles);
+  const tagNote = detectedTags.length ? ` (${detectedTags.join(" · ")})` : "";
+  const isLocal = state.session?.mode === "local";
+  showProduct();
+  activateView("overview");
+  renderDeviceChrome();
+  if (isLocal) {
+    answerSelfHost({
+      kind: "self-host",
+      inputKind: "folder",
+      folderName: cleanName,
+      target: cleanName,
+      detectedTags: detectedTags.length ? detectedTags : ["Coding project"],
+      command: `npx -y @aarwitz/tapp@latest app ./${cleanName}`,
+      message: `Saw “${cleanName}”${tagNote}. Browsers hide full folder paths for security — paste its full path (like ~/code/${cleanName}) in the prompt box or run this command from the parent folder:`,
+    });
+    return;
+  }
+  answerSelfHost({
+    kind: "self-host",
+    inputKind: "folder",
+    folderName: cleanName,
+    target: cleanName,
+    detectedTags: detectedTags.length ? detectedTags : ["Coding project"],
+    command: `cd ~/*/${cleanName} && npx -y @aarwitz/tapp@latest app .`,
+    message: `Saw “${cleanName}”${tagNote}. Open Terminal in that folder and run tapp locally — your code never leaves your machine, and tapp's agent will help you install Xcode, npm, Android tools, or sign in to GitHub if anything is missing.`,
+  });
+}
+
+async function readDroppedProject(dataTransfer) {
+  const items = [...(dataTransfer?.items || [])];
+  for (const item of items) {
+    const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
+    if (entry?.isDirectory) {
+      const topFiles = await new Promise((resolve) => {
+        try {
+          const reader = entry.createReader();
+          reader.readEntries((entries) => resolve(entries.map((e) => e.name)), () => resolve([]));
+        } catch { resolve([]); }
+      });
+      return { folderName: entry.name, topFiles };
+    }
+  }
+  const files = [...(dataTransfer?.files || [])];
+  if (files.length) {
+    const firstPath = String(files[0].webkitRelativePath || "");
+    const folderName = firstPath.includes("/") ? firstPath.split("/")[0] : files[0].name;
+    const topFiles = files.map((f) => {
+      const rel = String(f.webkitRelativePath || f.name);
+      const parts = rel.split("/").filter(Boolean);
+      return parts.length >= 2 ? parts[1] : parts[0];
+    });
+    return { folderName, topFiles: [...new Set(topFiles)].slice(0, 80) };
+  }
+  return null;
+}
+
+(function wireProjectDragAndDrop() {
+  const screen = $("#source-onboarding");
+  const overlay = $("#drop-overlay");
+  const dropzone = $("#project-dropzone");
+  const folderInput = $("#project-folder-input");
+  const githubBtn = $("#github-repo-btn");
+  if (!screen) return;
+
+  let dragDepth = 0;
+  const hasFiles = (e) => {
+    const types = [...(e.dataTransfer?.types || [])];
+    return types.includes("Files");
+  };
+  const setDragging = (on) => {
+    overlay?.classList.toggle("hidden", !on);
+    dropzone?.classList.toggle("drag-over", on);
+  };
+
+  screen.addEventListener("dragenter", (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    setDragging(true);
+  });
+  screen.addEventListener("dragover", (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+  });
+  screen.addEventListener("dragleave", (event) => {
+    if (!hasFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) setDragging(false);
+  });
+  screen.addEventListener("drop", async (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    setDragging(false);
+    const info = await readDroppedProject(event.dataTransfer);
+    if (info) handleDroppedFolder(info);
+  });
+
+  dropzone?.addEventListener("click", () => {
+    if (folderInput) { folderInput.value = ""; folderInput.click(); }
+  });
+  folderInput?.addEventListener("change", () => {
+    const files = [...(folderInput.files || [])];
+    if (!files.length) return;
+    const firstPath = String(files[0].webkitRelativePath || "");
+    const folderName = firstPath.includes("/") ? firstPath.split("/")[0] : files[0].name;
+    const topFiles = [...new Set(files.map((f) => {
+      const parts = String(f.webkitRelativePath || f.name).split("/").filter(Boolean);
+      return parts.length >= 2 ? parts[1] : parts[0];
+    }))].slice(0, 80);
+    handleDroppedFolder({ folderName, topFiles });
+  });
+
+  githubBtn?.addEventListener("click", () => {
+    const input = $("#prompt-input");
+    if (!input) return;
+    if (!input.value.trim() || !/github\.com|\//i.test(input.value)) {
+      input.value = "github.com/";
+    }
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    const hint = $("#business-hint");
+    if (hint) {
+      hint.textContent = "Paste any GitHub repo (e.g. github.com/owner/repo) and press Enter — tapp helps with GitHub sign-in & tool setup if needed.";
+      hint.classList.remove("hidden");
+    }
+  });
+})();
 
 function buildCustomerFromIntent({ customerName = "", goal = "", device = "desktop" } = {}) {
   const isPhone = /iphone|mobile|phone|android/i.test(`${device} ${customerName} ${goal}`);
@@ -3368,6 +3607,7 @@ async function exploreBrandWebsite(url) {
 }
 
 async function startFromPrompt(raw, { readOnly = false } = {}) {
+  $("#self-host-panel")?.classList.add("hidden");
   const prompt = classifyPrompt(raw);
   if (prompt.kind === "empty") return;
   if (prompt.kind === "business") return searchBusiness(prompt.value);
@@ -3861,6 +4101,18 @@ document.addEventListener("input", (event) => {
 document.addEventListener("click", (event) => {
   const button = event.target.closest("#chat-ask [data-ask]");
   if (button && button.type === "button") { event.preventDefault(); answerAsk(button.closest("#chat-ask"), button.dataset.ask); }
+  const copyCmd = event.target.closest("[data-copy-cmd]");
+  if (copyCmd) {
+    event.preventDefault();
+    const cmd = copyCmd.dataset.copyCmd || $("#self-host-cmd-text")?.textContent || "";
+    navigator.clipboard?.writeText(cmd).then(() => toast("Command copied — paste it in Terminal."), () => toast("Select and copy the command.", true));
+    return;
+  }
+  if (event.target.closest("[data-self-host-back]")) {
+    event.preventDefault();
+    showPrompt();
+    return;
+  }
   const toggleReplay = event.target.closest("[data-toggle-replay]");
   if (toggleReplay) { event.preventDefault(); toggleVisitVideo(); return; }
   const schedWeeklyFlow = event.target.closest("[data-schedule-weekly-flow]");

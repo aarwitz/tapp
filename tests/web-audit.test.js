@@ -159,7 +159,7 @@ test("crawl: follows same-origin links breadth-first, honours robots.txt, one ca
     // no page carries schema.org data — and none of it is a defect or counted as one.
     const forAssistants = result.forAssistants.map((f) => `${f.type}: ${f.title}`).join("\n");
     assert.match(forAssistants, /robots_keeps_out: robots\.txt tells 1 assistant acting for a person to stay out \(ChatGPT-User\)/, forAssistants);
-    assert.match(forAssistants, /no_structured_data: Nothing on the page says/, forAssistants);
+    assert.match(forAssistants, /no_structured_data: The homepage does not label what this business is/, forAssistants);
     assert.equal(result.forAssistants.find((f) => f.type === "no_structured_data").pages.length, 2, "one line for the site, with the pages it is true of");
     assert.equal(result.forAssistantsCount, result.forAssistants.length);
     assert.ok(result.forAssistants.every((f) => f.category === "agent"));

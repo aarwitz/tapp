@@ -435,6 +435,20 @@ const OVERLAY_NEVER = /allow|accept|enable|agree|subscribe|sign ?up|turn on|shar
 const CONSENT_BUTTON_NEVER = /accept (all )?cookies|allow (device )?location|share (my )?location|(enable|turn on) notifications|subscribe to (our )?newsletter/i;
 
 // TM-1500: a link that signs you out — by its path (/logout, /signout, ?action=logout) or its words.
+// A field is typed into once per screen, and a field that belongs to the site's chrome (a header
+// search box, a project switcher in the nav) once per run: re-filling those on every page spent 42
+// of 150 actions on a project-board app after TM-1500 stopped the sign-out loop. A field seen on
+// three screens is chrome by repetition, whatever the markup says.
+export function shouldTypeField(typed, { screen = "", name = "", chrome = false } = {}) {
+  if (!name) return true;
+  const screens = typed.get(name) || new Set();
+  if (screens.has(screen)) return false;
+  if ((chrome && screens.size >= 1) || screens.size >= 3) return false;
+  screens.add(screen);
+  typed.set(name, screens);
+  return true;
+}
+
 export function isSignOutLink(url, label = "") {
   const where = `${url.pathname} ${url.search}`.toLowerCase();
   return /log[-_ ]?out|sign[-_ ]?out|log[-_ ]?off/.test(where) || /^\s*(log ?out|sign ?out|log ?off)\b/i.test(String(label));
@@ -1282,6 +1296,8 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
   // A control already pressed on a screen with this name. Many URLs that all redirect to the same
   // login page are one screen, not seventy.
   const pressedOnScreen = new Set();
+  // Field name -> screens it was typed on (shouldTypeField).
+  const typedFields = new Map();
   // How many links differing only in sort/order/page parameters have been queued per base URL.
   const variantsQueued = new Map();
 
@@ -1726,7 +1742,7 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
  * Strictly skips any form containing a password field or payment/secret inputs so credential walls
  * remain catalogue-only when no credentials are supplied.
  */
-async function fillSafeNonAuthForms(page, { maxFields = 6 } = {}) {
+async function fillSafeNonAuthForms(page, { maxFields = 6, typed = null, screen = "" } = {}) {
   const filled = [];
   const fields = page.locator("input:visible, textarea:visible, select:visible");
   const total = Math.min(await fields.count().catch(() => 0), 24);
@@ -1743,16 +1759,18 @@ async function fillSafeNonAuthForms(page, { maxFields = 6 } = {}) {
       const current = String(node.value || "").trim();
       const name = String(node.getAttribute("name") || node.id || node.getAttribute("aria-label") || node.getAttribute("placeholder") || "").trim();
       const autocomplete = String(node.getAttribute("autocomplete") || "").trim();
+      const chrome = Boolean(node.closest("header, nav, [role=banner], [role=navigation], [role=search]"));
       if (tag === "select") {
         const opts = [...(node.options || [])].filter((o) => !o.disabled && String(o.value || "").trim());
         const needsChoice = !current || node.selectedIndex <= 0;
-        return needsChoice && opts.length ? { tag, type, name, autocomplete, optionValue: opts[0].value, optionLabel: opts[0].textContent.trim() } : null;
+        return needsChoice && opts.length ? { tag, type, name, autocomplete, chrome, optionValue: opts[0].value, optionLabel: opts[0].textContent.trim() } : null;
       }
       if (current) return null;
-      return { tag, type, name, autocomplete, min: node.min || "", max: node.max || "" };
+      return { tag, type, name, autocomplete, chrome, min: node.min || "", max: node.max || "" };
     }).catch(() => null);
     if (!meta) continue;
     if (SENSITIVE.test(`${meta.name} ${meta.autocomplete}`)) continue;
+    if (typed && !shouldTypeField(typed, { screen, name: meta.name, chrome: meta.chrome })) continue;
     try {
       if (meta.tag === "select") {
         await el.selectOption(meta.optionValue, { timeout: 1_000 });
@@ -1782,7 +1800,7 @@ async function fillSafeNonAuthForms(page, { maxFields = 6 } = {}) {
       // controls actually exercise backend mutations instead of bouncing off empty validation.
       const hasPasswordInput = (await page.locator("input[type=password]:visible").count().catch(() => 0)) > 0;
       if (!hasPasswordInput && actions < maxActions && Date.now() < deadline) {
-        const filled = await fillSafeNonAuthForms(page, { maxFields: 6 });
+        const filled = await fillSafeNonAuthForms(page, { maxFields: 6, typed: typedFields, screen: webActionScreen(ob) });
         for (const item of filled) {
           actions += 1;
           emitAction({ type: item.action, target: item.target, value: item.value, screen: webActionScreen(ob), narrative: `${item.action === "select" ? "Selected" : "Typed into"} "${item.target}"` });

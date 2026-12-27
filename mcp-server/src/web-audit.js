@@ -176,7 +176,7 @@ function healthFindings(raw = []) {
 // HEAD each same-origin link (GET when HEAD is refused). A link the server cannot answer is
 // reported low — a WAF or rate limit answers that way too — while 404/410 and 5xx are the server's
 // own word.
-async function checkLinks(context, links, { limit, pageUrl, onChecked = null }) {
+async function checkLinks(context, links, { limit, pageUrl, onChecked = null, deadline = 0 }) {
   const unique = new Map();
   for (const link of links) {
     if (!link.sameOrigin || link.href === pageUrl) continue;
@@ -189,6 +189,7 @@ async function checkLinks(context, links, { limit, pageUrl, onChecked = null }) 
   onChecked?.(0, targets.length, targets[0]?.[0]);
   const worker = async () => {
     while (cursor < targets.length) {
+      if (deadline && Date.now() >= deadline) break;
       const [href, label] = targets[cursor++];
       const where = label ? `“${label}”` : href;
       const pathOf = (() => { try { return new URL(href).pathname; } catch { return href; } })();
@@ -225,15 +226,36 @@ async function checkLinks(context, links, { limit, pageUrl, onChecked = null }) 
 // A viewport frame and the visible content within it, in normalized screenshot coordinates.
 async function firstSight(page, file) {
   try {
-    await page.screenshot({ path: file, type: "jpeg", quality: 72, timeout: 4_000 });
-    const { content, controls, links } = await page.evaluate(() => {
-      const { width, height } = window.visualViewport;
+    // Wait briefly for web fonts to settle if fast, then measure and capture in the same settled
+    // frame so bounding boxes align tightly with the visible text and controls in the screenshot.
+    await page.evaluate(() => Promise.race([document.fonts?.ready, new Promise((r) => setTimeout(r, 350))])).catch(() => {});
+    const { content, controls, all, links } = await page.evaluate(() => {
+      const width = window.innerWidth || window.visualViewport?.width || 1280;
+      const height = window.innerHeight || window.visualViewport?.height || 800;
       const content = [];
       const controls = [];
       const links = new Map();
-      const controlSelector = "a[href],button,[role=button],input,select,textarea";
+      const controlSelector = "a[href],button,[role=button],input:not([type=hidden]),select,textarea";
       const range = document.createRange();
       const round = (n) => Math.round(n * 1e4) / 1e4;
+      const cleanLabel = (el, control) => {
+        const raw = el.getAttribute("aria-label")
+          || (el.matches?.("input,textarea") ? el.getAttribute("placeholder") : "")
+          || el.innerText
+          || el.textContent
+          || "";
+        const text = String(raw).replace(/\s+/g, " ").trim();
+        if (!text) return "";
+        return text.length > 34 ? `${text.slice(0, 31).trim()}…` : text;
+      };
+      const kindFor = (el) => {
+        const tag = el.tagName.toLowerCase();
+        if (tag === "h1" || tag === "h2" || tag === "h3" || el.getAttribute("role") === "heading") return "Heading";
+        if (tag === "button" || el.getAttribute("role") === "button") return "Button";
+        if (tag === "input" || tag === "select" || tag === "textarea") return "Input";
+        if (tag === "a") return "Link";
+        return "Copy";
+      };
       for (const el of document.querySelectorAll(`h1,h2,h3,[role=heading],p,${controlSelector}`)) {
         const control = el.matches(controlSelector);
         if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
@@ -252,23 +274,36 @@ async function firstSight(page, file) {
         if (w < 12 || h < 8 || w * h > width * height * 0.4) continue;
         const front = document.elementFromPoint(left + w / 2, top + h / 2);
         if (!el.contains(front)) continue;
-        const box = { x: round(left / width), y: round(top / height), w: round(w / width), h: round(h / height) };
+        const label = cleanLabel(el, control);
+        const kind = kindFor(el);
+        const box = {
+          x: round(left / width),
+          y: round(top / height),
+          w: round(w / width),
+          h: round(h / height),
+          kind,
+          ...(label ? { label } : {}),
+        };
         (control ? controls : content).push(box);
         if (el.matches("a[href]") && /^https?:/.test(el.href)) {
           const href = el.href.split("#")[0];
           if (!links.has(href)) links.set(href, box);
         }
       }
-      const readingOrder = (boxes) => boxes.sort((a, b) => Math.round(a.y * 40) - Math.round(b.y * 40) || a.x - b.x).slice(0, 24);
-      return { content: readingOrder(content), controls: readingOrder(controls), links: [...links] };
-    }).catch(() => ({ content: [], controls: [], links: [] }));
-    return { file, content, controls, links: new Map(links) };
+      const readingOrder = (boxes) => boxes.sort((a, b) => Math.round(a.y * 24) - Math.round(b.y * 24) || a.x - b.x).slice(0, 24);
+      const sortedContent = readingOrder([...content]);
+      const sortedControls = readingOrder([...controls]);
+      const all = readingOrder([...content, ...controls]);
+      return { content: sortedContent, controls: sortedControls, all, links: [...links] };
+    }).catch(() => ({ content: [], controls: [], all: [], links: [] }));
+    await page.screenshot({ path: file, type: "jpeg", quality: 72, timeout: 4_000 });
+    return { file, content, controls, all, links: new Map(links) };
   } catch { return null; }
 }
 
 // One page, inside an already-open context. Collects everything, then (if a capture is open) shoots
 // the page and each named element and appends the markers.
-async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests = new WeakSet(), observationOnly = false, allowLink = () => true, look = null }) {
+async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests = new WeakSet(), observationOnly = false, allowLink = () => true, look = null, deadline = 0 }) {
   const page = await context.newPage();
   const bounded = Math.max(1000, Math.min(60_000, Number(timeoutMs) || NAV_TIMEOUT_MS));
   page.setDefaultTimeout(bounded);
@@ -317,7 +352,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
       : null;
     const preview = takeSight?.("preview").then((sight) => {
       if (sight && (sight.content.length || sight.controls.length)) {
-        look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls });
+        look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls, allBoxes: sight.all });
       }
       return sight;
     });
@@ -325,14 +360,14 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     const early = await preview;
     const sight = takeSight ? await takeSight("settled") || early : null;
     if (sight && !(early?.content.length || early?.controls.length)) {
-      look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls });
+      look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls, allBoxes: sight.all });
     }
-    look?.({ step: "controls", ...(sight ? { file: sight.file } : {}), boxes: sight?.controls || [] });
+    look?.({ step: "controls", ...(sight ? { file: sight.file } : {}), boxes: sight?.controls || [], ...(sight?.all?.length ? { allBoxes: sight.all } : {}) });
     const controls = await auditStructuralControls(page);
-    look?.({ step: "controls", count: controls.controlCount, boxes: sight?.controls || [] });
+    look?.({ step: "controls", count: controls.controlCount, boxes: sight?.controls || [], ...(sight?.all?.length ? { allBoxes: sight.all } : {}) });
     const health = await auditPageHealth(page);
     const allowedLinks = health.links.filter(allowLink);
-    const links = await checkLinks(context, allowedLinks, { limit: linkCheckLimit, pageUrl: page.url(), onChecked: look ? (done, total, href) => {
+    const links = await checkLinks(context, allowedLinks, { limit: linkCheckLimit, pageUrl: page.url(), deadline, onChecked: look ? (done, total, href) => {
       const box = sight?.links.get(href);
       if (total) look({ step: "links", done, total, boxes: box ? [box] : [] });
     } : null });
@@ -341,7 +376,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     const findings = [...structural, ...healthFindings(health.findings), ...loadFindings, ...links.findings];
     // Things a person would notice and not like — counted and listed apart from defects, so the
     // issue count never quietly includes opinions. See page-observations.js.
-    look?.({ step: "problems", boxes: sight?.content || [] });
+    look?.({ step: "problems", boxes: sight?.all?.length ? sight.all : (sight?.content || []), ...(sight?.all?.length ? { allBoxes: sight.all } : {}) });
     const observations = observationFindings(await collectPageObservations(page));
     // A pop-up in front of the page is the first thing a visitor meets, and the read-only pass
     // cannot press it — that is the promise. So say it is there, name it, and name the way out
@@ -503,7 +538,7 @@ export function dedupeSiteIssues(findings = []) {
 // (breadth-first, robots.txt honoured, one request at a time with a pause between pages).
 export async function auditWebSite({
   url, pages = 1, timeoutMs = NAV_TIMEOUT_MS, device = "", viewport = "",
-  linkCheckLimit = AUDIT_LINK_CHECK_LIMIT, delayMs = AUDIT_CRAWL_DELAY_MS,
+  linkCheckLimit = AUDIT_LINK_CHECK_LIMIT, delayMs = AUDIT_CRAWL_DELAY_MS, maxDurationMs = 0,
   capturesDir = "", captureId = "", onPage = null, onLook = null, observationOnly = false, recordVideo = false,
 }) {
   let start;
@@ -581,7 +616,9 @@ export async function auditWebSite({
     const queue = [start];
     let linksTotal = 0;
     let linksChecked = 0;
+    const deadline = maxDurationMs > 0 ? Date.now() + Number(maxDurationMs) : 0;
     while (queue.length && results.length < maxPages) {
+      if (results.length > 0 && deadline && Date.now() >= deadline) break;
       const target = queue.shift();
       if (observationOnly && !robotsAllows(robots, target.pathname)) {
         robotsBlocked.push(target.href);
@@ -594,7 +631,7 @@ export async function auditWebSite({
       }
       let result;
       try {
-        result = await auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests, observationOnly, allowLink,
+        result = await auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests, observationOnly, allowLink, deadline,
           look: tell ? (event) => tell({ ...event, page: results.length + 1, path: target.pathname }) : null });
       } catch (error) {
         if (results.length === 0) throw error;

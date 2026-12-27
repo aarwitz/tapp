@@ -8,10 +8,24 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { isSignOutLink, linkVariantBase } from "../mcp-server/src/web-explorer.js";
+import { isSignOutLink, linkVariantBase, shouldTypeField } from "../mcp-server/src/web-explorer.js";
 
 const browserTest = { skip: process.env.TAPP_SKIP_REAL_BROWSER_TESTS === "1", timeout: 300_000 };
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+
+// The same board after the fix above: 42 of 150 actions typed into the header's project switcher
+// and search box on every page, several times on the same dashboard.
+test("a field is typed once per screen, and header fields once per run", () => {
+  const typed = new Map();
+  assert.equal(shouldTypeField(typed, { screen: "Dashboard", name: "search" }), true);
+  assert.equal(shouldTypeField(typed, { screen: "Dashboard", name: "search" }), false, "same screen again");
+  assert.equal(shouldTypeField(typed, { screen: "Projects", name: "search" }), true);
+  assert.equal(shouldTypeField(typed, { screen: "Tasks", name: "search" }), true);
+  assert.equal(shouldTypeField(typed, { screen: "Activity", name: "search" }), false, "three screens: it is chrome");
+  assert.equal(shouldTypeField(typed, { screen: "Dashboard", name: "Display another project", chrome: true }), true);
+  assert.equal(shouldTypeField(typed, { screen: "Projects", name: "Display another project", chrome: true }), false, "header field: once per run");
+  assert.equal(shouldTypeField(typed, { screen: "New task", name: "title" }), true, "a form field elsewhere is unaffected");
+});
 
 test("sign-out links and sort/page variants are recognised", () => {
   assert.equal(isSignOutLink(new URL("http://x/logout")), true);

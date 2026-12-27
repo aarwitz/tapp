@@ -816,7 +816,9 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
   const pw = playwright || await loadPlaywright();
   const { webBrowserLaunchOptions, launchWebBrowser } = await import("./web-explorer.js");
   const browser = await launchWebBrowser(pw.chromium, webBrowserLaunchOptions());
-  const contextOptions = webContextOptions({ device, viewport, devices: pw.devices });
+  const resolvedDevice = String(device || flow.device || "").trim();
+  const resolvedViewport = String(viewport || flow.viewport || "").trim();
+  const contextOptions = webContextOptions({ device: resolvedDevice, viewport: resolvedViewport, devices: pw.devices });
   // Without an explicit size Playwright fits the recording into 800px, so a replay filmed at a
   // desktop viewport came out small and soft however large the window was. Film at the size the
   // run is actually rendered at, which is what exploration already does.
