@@ -49,7 +49,7 @@ captures/
 __pycache__/
 *.pyc
 backend/proxy/usage.jsonl
-node_modules/
+node_modules
 vscode-extension/skills/
 
 # Android / Gradle

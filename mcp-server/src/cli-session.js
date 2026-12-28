@@ -16,6 +16,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 
 import { webSessionSnapshot, actOnWebPage, WEB_INSPECT_ACTIONS } from "./web-session.js";
+import { withTapEffects } from "./web-tap-effects.js";
 import { validateFlowSteps, flowVariables, normalizeFlowStep } from "./flow-runtime.js";
 import { flowToYaml } from "./journeys.js";
 
@@ -211,10 +212,10 @@ export async function actInSession({ home, cmd, projectDir = process.cwd(), load
         let status = "ok";
         for (const [i, step] of steps.entries()) {
           const before = page.url();
-          const res = await executeWebFlowStep({ page, step, vars, defaultTimeout: 6000, flowDir: projectDir });
+          const { result: res, note: effect } = await withTapEffects(page, () => executeWebFlowStep({ page, step, vars, defaultTimeout: 6000, flowDir: projectDir }), { tap: normalizeFlowStep(step).action === "tap" });
           const moved = page.url() !== before ? ` → ${page.url()}` : "";
           const name = normalizeFlowStep(step).action;
-          log.push(`${i + 1}. ${res.status === "pass" ? "✅" : res.status === "skip" ? "⚪️" : "❌"} ${name} ${res.target || ""}${res.detail ? ` — ${res.detail}` : ""}${moved}`);
+          log.push(`${i + 1}. ${res.status === "pass" ? "✅" : res.status === "skip" ? "⚪️" : "❌"} ${name} ${res.target || ""}${res.detail ? ` — ${res.detail}` : ""}${moved}${effect ? ` ↗️ ${effect}` : ""}`);
           if (res.status !== "fail") recording.push(step);
           else { status = "failed"; break; }
         }
@@ -241,10 +242,10 @@ export async function actInSession({ home, cmd, projectDir = process.cwd(), load
         let status = "ok";
         for (const [i, step] of steps.entries()) {
           const before = page.url();
-          const res = await executeWebFlowStep({ page, step, vars, defaultTimeout: 6000, flowDir: projectDir });
+          const { result: res, note: effect } = await withTapEffects(page, () => executeWebFlowStep({ page, step, vars, defaultTimeout: 6000, flowDir: projectDir }), { tap: normalizeFlowStep(step).action === "tap" });
           const moved = page.url() !== before ? ` → ${page.url()}` : "";
           const name = normalizeFlowStep(step).action;
-          log.push(`${i + 1}. ${res.status === "pass" ? "✅" : res.status === "skip" ? "⚪️" : "❌"} ${name} ${res.target || ""}${res.detail ? ` — ${res.detail}` : ""}${moved}`);
+          log.push(`${i + 1}. ${res.status === "pass" ? "✅" : res.status === "skip" ? "⚪️" : "❌"} ${name} ${res.target || ""}${res.detail ? ` — ${res.detail}` : ""}${moved}${effect ? ` ↗️ ${effect}` : ""}`);
           if (res.status !== "fail") recording.push(step);
           else { status = "failed"; break; }
         }

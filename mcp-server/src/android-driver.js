@@ -149,6 +149,13 @@ export function isAndroidAppSnapshot(snapshot, appId) {
   return ownsActivity || ownsElements;
 }
 
+/** The package now in front when it is not the app under test, or "". */
+export function androidForeignApp(snapshot, appId) {
+  if (!snapshot || isAndroidAppSnapshot(snapshot, appId)) return "";
+  const fromActivity = String(snapshot.activity || "").split("/")[0];
+  return [fromActivity, ...(snapshot.elements || []).map((e) => e.package)].find((name) => name && name !== appId) || "";
+}
+
 function isSystemOverlayOverApp(snapshot, appId) {
   if (!snapshot || !appId || !String(snapshot.activity || "").startsWith(`${appId}/`)) return false;
   const packages = new Set((snapshot.elements || []).map((element) => element.package).filter(Boolean));

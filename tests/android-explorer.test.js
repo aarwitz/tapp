@@ -231,3 +231,26 @@ test("Android PR exploration replays one bounded UI Map path before broad crawli
   assert.match(markers, /OCQA_PR_TARGET:\{"targetId":"explore_settings","status":"observed","screen":"Settings"\}/);
   assert.equal(result.seedTargets.length, 1);
 });
+
+class HandoffDriver extends LoginDriver {
+  constructor() { super(); this.screen = "Home"; this.front = this.appId; this.pressed = []; }
+  async isProcessAlive() { return true; }
+  async snapshot() {
+    const base = { package: this.front, hittable: true, enabled: true, x: 0, y: 0, w: 100, h: 40, type: "android.widget.Button", clickable: true };
+    const names = this.front === this.appId ? ["Open in Slack", ...(this.pressed.includes("Next") ? ["Finish"] : ["Next"])] : ["Join channel"];
+    return { activity: `${this.front}/.MainActivity`, screenTitle: this.front === this.appId ? "Home" : "Slack", elements: names.map((name) => ({ ...base, id: name, label: name, text: name })) };
+  }
+  async tap(target) { this.pressed.push(target); if (target === "Open in Slack") this.front = "com.Slack"; return { status: "ok" }; }
+  async back() { this.front = this.appId; return { status: "ok" }; }
+}
+
+test("Android exploration comes back from another app and keeps going", async () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-android-handoff-"));
+  const driver = new HandoffDriver();
+  const result = await exploreAndroid({ appId: driver.appId, maxActions: 6, timeoutSec: 30, outDir, driver });
+  const markers = fs.readFileSync(result.markersPath, "utf8");
+  assert.match(markers, /"type":"left_app","target":"Open in Slack".*"destination":"com.Slack"/);
+  assert.ok(driver.pressed.includes("Next"), "the rest of the app is still explored");
+  assert.ok(!driver.pressed.includes("Join channel"), "the other app is not");
+  assert.doesNotMatch(markers, /"type":"crash"|did not respond: Open in Slack/);
+});

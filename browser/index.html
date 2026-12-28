@@ -390,8 +390,8 @@
 
     <!-- Unified floating bottom-right expandable chat & live operation status card: scrolls with the page. -->
     <aside class="chat-float" id="chat-float" aria-label="tapp chat">
-      <!-- While tapp reads a site this card unfolds into the page's right-hand column: the edge
-           drags, the list says what tapp made of each page, and folding it gives the card back. -->
+      <!-- On Overview this card unfolds into the page's right-hand column: the edge drags, and
+           folding it gives the card back. -->
       <div class="read-resize" id="read-resize" role="separator" aria-orientation="vertical" aria-label="Resize what tapp is saying" tabindex="0"></div>
       <div class="chat-head-row">
         <button class="chat-head" id="chat-toggle" type="button" aria-expanded="true" aria-controls="chat-transcript">
@@ -414,11 +414,6 @@
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="grow" d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/><path class="shrink" d="M13 7H9V3M3 9h4v4M9 7l4.5-4.5M7 9l-4.5 4.5"/></svg>
         </button>
       </div>
-      <ol class="read-list" id="read-list" aria-label="Pages tapp is reading"></ol>
-      <details class="read-steps" id="read-steps">
-        <summary><b>Steps</b><span id="read-steps-latest"></span><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4.5 9.5 8 6 11.5"/></svg></summary>
-        <ol id="read-steps-log"></ol>
-      </details>
       <div class="chat-transcript" id="chat-transcript"></div>
       <form class="chat-prompt hidden" id="chat-prompt" autocomplete="off">
         <textarea id="chat-prompt-input" name="prompt" rows="1" placeholder="Message tapp…" aria-label="Ask tapp" maxlength="4000" required></textarea>

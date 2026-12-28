@@ -7,6 +7,7 @@
 // surface and not the other (2026-12-06).
 import { signInOnPage, EDITABLE_SELECTOR, humanClick } from "./web-flow.js";
 import { botProtectionOn } from "./bot-protection.js";
+import { describeTapEffects, watchTapEffects } from "./web-tap-effects.js";
 import { readConversations, waitForConversationToSettle, conversationSummary } from "./chat-conversation.js";
 import { sourceReport, networkReport, siteRequest, evaluateInPage, runSessionScript } from "./web-inspect.js";
 
@@ -433,19 +434,25 @@ export async function actOnWebPage(page, cmd, { creds = {}, networkLog = null, s
     return /\b(password|passcode|pin|secret)\b/i.test(String(fieldLabel || ""));
   };
   let replyWait = null;
+  let effect = "";
+  // A script drives the page itself, and handles its own dialogs and tabs.
+  const effects = cmd.action === "script" || WEB_INSPECT_ACTIONS.includes(cmd.action) ? null : watchTapEffects(page);
   // TM-1491: a tap that sends a chat message is answered seconds later (17 s on one live site),
   // so read the conversation before, and after the tap wait for the reply to finish.
   const chatBefore = cmd.action === "tap" ? await readConversations(page).catch(() => []) : [];
   try {
+      await effects?.begin();
       if (cmd.action === "tap") {
         const target = cmd.id || cmd.label || "";
-        if (!target && Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) await session.page.mouse.click(cmd.x, cmd.y);
+        const tapPoint = () => session.page.mouse.click(cmd.x, cmd.y);
+        const tapControl = (control) => humanClick(session.page, control, { timeout: 10_000 });
+        if (!target && Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) await tapPoint();
         else {
           const locator = await findSoon(session.page, () => firstVisibleWebLocator(session.page, target));
           const listedEl = locator ? null : await listedElement(session.page, target);
-          if (locator) await humanClick(session.page, locator, { timeout: 10_000 });
-          else if (listedEl) await humanClick(session.page, listedEl, { timeout: 10_000 });
-          else if (Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) await session.page.mouse.click(cmd.x, cmd.y);
+          if (locator) await tapControl(locator);
+          else if (listedEl) await tapControl(listedEl);
+          else if (Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) await tapPoint();
           else { status = "not_found"; detail = "No visible web control matched the semantic target"; }
         }
       } else if (cmd.action === "type") {
@@ -574,6 +581,8 @@ export async function actOnWebPage(page, cmd, { creds = {}, networkLog = null, s
       }
     if (cmd.action === "tap" && status === "ok") await settleAfterTap(session.page);
     else if (!WEB_INSPECT_ACTIONS.includes(cmd.action)) await session.page.waitForTimeout(300);
+    // The tab stays open: it may be a sign-in popup the page is waiting on.
+    if (status === "ok" && effects && ["tap", "press", "select", "type"].includes(cmd.action)) effect = describeTapEffects(await effects.take({ waitMs: cmd.action === "tap" ? 2_500 : 0 }));
     if (status === "ok" && chatBefore.length) {
       const settled = await waitForConversationToSettle(session.page, chatBefore.map((c) => c.text).join("\n\f\n"));
       if (settled.replied) replyWait = { waitedMs: settled.waitedMs, ...(settled.timedOut ? { timedOut: true } : {}) };
@@ -581,6 +590,7 @@ export async function actOnWebPage(page, cmd, { creds = {}, networkLog = null, s
   } catch (error) {
     status = error.name === "TimeoutError" ? "timeout" : "error";
     detail = error.message || String(error);
-  }
-  return { status, detail, typedInto, ...(isSecure ? { isSecure: true } : {}), ...(data !== null ? { data } : {}), ...(replyWait ? { replyWait } : {}) };
+    if (cmd.action === "tap" && /not enabled/i.test(detail)) { status = "disabled"; detail = "That control is disabled right now. It may need something else first (a field, a choice, a sign-in)."; }
+  } finally { effects?.stop(); }
+  return { status, detail, typedInto, ...(effect ? { effect } : {}), ...(isSecure ? { isSecure: true } : {}), ...(data !== null ? { data } : {}), ...(replyWait ? { replyWait } : {}) };
 }

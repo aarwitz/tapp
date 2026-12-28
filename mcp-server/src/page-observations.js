@@ -122,6 +122,20 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
         if (el.tagName === "A" && (el.closest("header,nav,footer,[role=navigation],[role=contentinfo]") || (box.width >= 48 && box.height >= 16))) continue;
         if (box.width < 30 && box.height < 30) out.push({ kind: "tiny_tap_target", selector: tag(el), label: textOf(el).slice(0, 40) || el.getAttribute("aria-label") || el.tagName.toLowerCase(), width: Math.round(box.width), height: Math.round(box.height) });
       }
+      // Two boxes sharing space is ordinary (a full-size "expand" button under a small one). It is
+      // only a problem when one of them cannot be reached, so ask the browser which one a tap
+      // lands on, at the middle and near each corner.
+      const coveredBy = (el, other) => {
+        const x0 = window.scrollX;
+        const y0 = window.scrollY;
+        el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        const box = rect(el);
+        const hits = [[0.5, 0.5], [0.15, 0.2], [0.85, 0.2], [0.15, 0.8], [0.85, 0.8]]
+          .map(([fx, fy]) => document.elementFromPoint(box.left + box.width * fx, box.top + box.height * fy))
+          .filter(Boolean);
+        window.scrollTo({ left: x0, top: y0, behavior: "instant" });
+        return hits.length > 0 && !hits.some((hit) => el.contains(hit)) && hits.some((hit) => other.contains(hit));
+      };
       for (let i = 0; m === "phone" && i < interactive.length && count("overlapping_controls") < limits.overlap; i += 1) {
         for (let j = i + 1; j < interactive.length; j += 1) {
           const a = rect(interactive[i]);
@@ -130,7 +144,11 @@ export async function collectPageObservations(page, { caps = CAPS, phone = { wid
           const overlap = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
           const smaller = Math.min(a.width * a.height, b.width * b.height);
           if (smaller > 0 && overlap / smaller > 0.6) {
-            out.push({ kind: "overlapping_controls", selector: tag(interactive[i]), other: textOf(interactive[j]).slice(0, 30), label: textOf(interactive[i]).slice(0, 30) });
+            const under = coveredBy(interactive[i], interactive[j]) ? interactive[i] : coveredBy(interactive[j], interactive[i]) ? interactive[j] : null;
+            if (!under) continue;
+            const over = under === interactive[i] ? interactive[j] : interactive[i];
+            const nameOf = (el) => (textOf(el) || el.getAttribute("aria-label") || el.tagName.toLowerCase()).slice(0, 30);
+            out.push({ kind: "overlapping_controls", selector: tag(under), label: nameOf(over), other: nameOf(under) });
             break;
           }
         }
@@ -252,7 +270,7 @@ export function observationFindings(raw = []) {
         out.push({ ...base, severity: "medium", type: "phone_overflow", title: `On a phone the page is ${o.overflow}px wider than the ${o.viewport}px screen — it scrolls sideways`, target: `overflow:${o.overflow}` });
         break;
       case "overlapping_controls":
-        out.push({ ...base, type: "overlapping_controls", title: `Overlapping controls: “${o.label}” sits on top of “${o.other}” — one of them takes the tap`, target: o.label });
+        out.push({ ...base, type: "overlapping_controls", title: `On a phone, “${o.label}” covers “${o.other}”, so “${o.other}” cannot be tapped`, target: o.other });
         break;
       case "clipped_text":
         out.push({ ...base, type: "clipped_text", title: `${o.phone ? "On a phone, text" : "Text"} is cut off: “${o.text}” overflows its box by ${o.cut}px with nothing to show it was trimmed`, target: o.text });

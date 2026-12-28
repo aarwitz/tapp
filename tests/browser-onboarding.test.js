@@ -135,6 +135,15 @@ test("a hosted Studio is the front door: a website here, everything else on your
     assert.match(front, /MIT licensed\./);
     const platforms = await page.locator(".platform-logos li").allInnerTexts();
     assert.deepEqual(platforms.map((s) => s.trim()), ["Web", "iOS", "Android", "macOS", "Windows"]);
+    const desktop = page.viewportSize();
+    for (const width of [320, 390, 440]) {
+      await page.setViewportSize({ width, height:844 });
+      const labels = await page.locator(".platform-logos span").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()));
+      assert.equal(new Set(labels.map(label => label.top)).size, 1, `platforms share one row at ${width}px`);
+      assert.ok(labels.every((label, i) => label.width > 0 && label.right <= width &&
+        (i === 0 ? label.left >= 0 : label.left > labels[i - 1].right)), `platform names fit at ${width}px`);
+    }
+    await page.setViewportSize(desktop);
     assert.equal(await page.locator("#prompt-input").getAttribute("placeholder"), "Business name, website, or what to test…");
     await page.route("**/api/operations/open", route => route.fulfill({ json: {
       kind: "business", message: "Choose the one you want to explore:", matches: [
@@ -315,7 +324,8 @@ test("reading a site: three parts, updated in place, with a column that drags an
   const opened = (n, path) => ({ phase: "recon-node", text: `Studying ${path}`, current: n, total: 3, node: { id: `n${n}`, path, title: `Title ${n}`, shot: "", controls: 10 + n } });
   const said = (n, path, thought) => ({ phase: "recon-thought", text: thought, node: { id: `n${n}`, path, thought } });
   const job = { id: "a".repeat(20), status: "running", createdAt: new Date().toISOString(), progress: [start] };
-  const note = (text) => page.locator(".read-note.said").filter({ hasText: text });
+  const chat = page.locator("#chat-transcript");
+  const note = (text) => chat.locator(".chat-line.agent").filter({ hasText: text });
   const column = async () => Math.round((await page.locator("#chat-float").boundingBox()).width);
   try {
     await page.route("**/api/operations/audit", (route) => route.fulfill({ status: 202, json: { job } }));
@@ -323,13 +333,12 @@ test("reading a site: three parts, updated in place, with a column that drags an
     await page.goto(product.launchUrl, { waitUntil: "networkidle" });
     await page.locator("#prompt-input").fill("https://shop.test");
     await page.locator("#prompt-start").click();
-    await page.waitForFunction(() => document.querySelectorAll(".read-step").length === 2); // active step, dots, then customers
-    assert.equal(await page.locator(".read-dots-row:not(.hidden)").count(), 1, "dots sit between the active step and choosing customers");
-    assert.doesNotMatch(await page.locator("#read-list").innerText(), /Page \d/, "never reveals a fixed number of pages");
+    await chat.locator(".chat-activity").filter({ hasText: "Taking a first look" }).waitFor();
+    assert.match(await page.locator("#operation-drawer").innerText(), /Reading website/, "the panel's header says what is running, as it does in a customer test");
     await page.evaluate(() => {
       window.removed = 0;
       const watch = new MutationObserver((list) => { for (const entry of list) window.removed += [...entry.removedNodes].filter((node) => node.nodeType === 1).length; });
-      for (const id of ["recon-stage", "read-list", "read-steps-log"]) watch.observe(document.getElementById(id), { childList: true, subtree: true });
+      for (const id of ["recon-stage"]) watch.observe(document.getElementById(id), { childList: true, subtree: true });
     });
 
     // While a page is still being read the screen says what is being done to it, and where.
@@ -348,7 +357,6 @@ test("reading a site: three parts, updated in place, with a column that drags an
     await page.waitForFunction(() => document.querySelector(".read-eyes i").style.left === "50%");
     job.progress = [...job.progress, look({ step: "controls", count: 11 }, "Looking at 11 links and buttons"), look({ step: "links", done: 4, total: 9, boxes: [boxes[1]] })];
     await now.filter({ hasText: "Home · checking links · 4 of 9" }).waitFor();
-    await page.locator(".read-step.now").filter({ hasText: "Checking links · 4 of 9" }).waitFor();
     assert.match(await page.locator(".read-eyes i").getAttribute("style"), /left: 50%/);
     const clock = await page.locator("[data-read-time]").innerText();
     await page.waitForFunction((before) => document.querySelector("[data-read-time]").textContent !== before, clock);
@@ -358,23 +366,26 @@ test("reading a site: three parts, updated in place, with a column that drags an
     assert.equal(await page.locator(".read-eyes.on").count(), 0, "a link outside the screenshot has no outline");
 
     job.progress = [...job.progress, opened(1, "/")];
-    await page.locator(".read-step.now").filter({ hasText: "Writing down what it makes of it" }).waitFor();
+    await now.filter({ hasText: "Home · writing down what it makes of it" }).waitFor();
     job.progress = [...job.progress, said(1, "/", "I can see *what* it sells, but not the price."), opened(2, "/how-it-works.html"), said(2, "/how-it-works.html", "Three steps. Clear.")];
     await note("I can see what it sells, but not the price.").waitFor();
     await note("Three steps. Clear.").waitFor();
-    assert.equal(await page.locator(".read-step.shown strong").innerText(), "How it works", "the view follows along");
-    // Every step can be opened while it is happening, and keeps filling in.
-    await page.locator("#read-steps > summary").click();
-    assert.deepEqual(await page.locator("#read-steps-log li span").allInnerTexts(), ["Taking a first look", "Starting a browser", "Opening the home page", "Looking at 11 links and buttons", "Studying /", "I can see what it sells, but not the price.", "Studying /how-it-works.html", "Three steps. Clear."]);
-    job.progress = [...job.progress, { phase: "explore", text: "Checking the links" }];
-    await page.locator("#read-steps-log li").filter({ hasText: "Checking the links" }).waitFor();
-    assert.equal(await page.locator("#read-steps").getAttribute("open"), "", "it stays open as steps arrive");
-    await page.waitForTimeout(1500);
-    assert.equal(await page.evaluate(() => window.removed), 0, "several polls later, nothing has been torn down");
-    await page.locator(".read-step").first().click();
+    await page.locator("[data-read-name]").filter({ hasText: "How it works" }).waitFor(); // the view follows along
+    // Every group of steps opens while tapp is still working, and stays open as more arrive.
+    const steps = chat.locator("details.chat-activity").first();
+    await steps.locator("summary").click();
+    assert.deepEqual((await steps.locator(".chat-activity-item").allInnerTexts()).map((text) => text.trim()), ["Taking a first look", "Starting a browser", "Opening the home page", "Looking at 11 links and buttons", "Studying /"]);
+    await steps.evaluate((node) => { window.openedSteps = node; });
     await page.waitForTimeout(800);
-    assert.equal(await page.locator(".read-step.shown strong").innerText(), "Home", "a page the person picks stays picked");
+    await steps.evaluate((node) => { window.openedSteps = node; });
+    job.progress = [...job.progress, { phase: "explore", text: "Checking the links" }];
+    await chat.locator("summary").filter({ hasText: "Checking the links" }).waitFor();
+    await page.waitForTimeout(1500);
+    assert.equal(await steps.getAttribute("open"), "", "it stays open as steps arrive");
+    assert.equal(await steps.evaluate((node) => node === window.openedSteps), true, "a poll leaves a block that did not change alone");
+    assert.equal(await page.evaluate(() => window.removed), 0, "several polls later, nothing on the page being read has been torn down");
 
+    if (process.env.TAPP_SHOT_DIR) await page.screenshot({ path: path.join(process.env.TAPP_SHOT_DIR, "reading.png") });
     // The sidebar starts as icons that still say what they are.
     assert.ok((await page.locator(".sidebar").boundingBox()).width < 80);
     assert.equal(await page.getByRole("button", { name: "Findings" }).count(), 1);
@@ -393,8 +404,9 @@ test("reading a site: three parts, updated in place, with a column that drags an
 
     await page.locator("#read-fold").click();
     const card = await page.locator("#chat-float").boundingBox();
-    assert.ok(card.height < 80 && card.x + card.width > 1350 && card.y > 780, "folded, it is the small card in the corner");
-    assert.match(await page.locator("#chat-float").innerText(), /tapp\s*working/);
+    assert.ok(card.height < 110 && card.x + card.width > 1350 && card.y > 750, "folded, it is the small card in the corner");
+    assert.match(await page.locator("#chat-float").innerText(), /Reading website/);
+    if (process.env.TAPP_SHOT_DIR) await page.screenshot({ path: path.join(process.env.TAPP_SHOT_DIR, "folded.png") });
     await page.locator("#chat-toggle").click();
     assert.equal(await column(), 304, "and it opens at the width it had");
 
@@ -404,9 +416,16 @@ test("reading a site: three parts, updated in place, with a column that drags an
     await page.locator('.primary-nav [data-view="overview"]').click();
     assert.equal(await column(), 304);
 
-    // A two-page site: tapp moves on, and the line for a third page that does not exist goes.
+    // Choosing a customer keeps the same three parts: the docked chat and the folded sidebar.
+    const customer = (n) => ({ id: `c${n}`, name: `Customer ${n}`, device: "desktop", goal: "Buy a mug.", why: "" });
     job.progress = [...job.progress, { phase: "recon-design", text: "Designing realistic customer journeys…" }];
-    await page.locator(".read-step.now").filter({ hasText: "Choose customers to try it" }).waitFor();
-    assert.equal(await page.locator(".read-step").count(), 3);
+    await now.filter({ hasText: "Choosing who should try it" }).waitFor();
+    Object.assign(job, { status: "completed", result: { purpose: "explore", pagesAudited: 2, issueCount: 0, suggestedCustomers: [customer(1), customer(2), customer(3)], firstImpressions: [] } });
+    await page.locator(".picker-card").first().waitFor();
+    assert.equal(await column(), 304, "the chat stays docked at the width it had");
+    assert.ok((await page.locator(".sidebar").boundingBox()).width < 80, "the sidebar stays folded");
+    await note("Three steps. Clear.").waitFor();
+    assert.equal(await steps.getAttribute("open"), "", "and what was opened is still open");
+    if (process.env.TAPP_SHOT_DIR) await page.screenshot({ path: path.join(process.env.TAPP_SHOT_DIR, "picker.png") });
   } finally { await browser.close(); await product.close(); }
 });

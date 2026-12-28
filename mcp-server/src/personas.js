@@ -427,6 +427,12 @@ export function customerPortraitAvatar(seed = "", idx = 0, usedIds = null) {
   return { avatarUrl: `/assets/avatars/${chosen.file}`, accent: chosen.accent, avatarId: chosen.id };
 }
 
+// A model's note is shown as it was written; one that runs far too long ends at a word, not inside it.
+function wholeWords(text, max) {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max).replace(/\s+\S*$/, "").replace(/[\s,;:–—-]+$/, "")}…`;
+}
+
 /**
  * Generate a single concise, conversational first-time-visitor observation as Tapp reads a page
  * during the recon stage — plain human language, zero technical jargon.
@@ -469,14 +475,14 @@ export async function summarizePageDiscovery({
         },
         body: JSON.stringify({
           model: process.env.TAPP_JOURNEY_MODEL || "claude-haiku-4-5-20251001",
-          max_tokens: 95,
+          max_tokens: 200,
           messages: [{ role: "user", content: prompt }],
         }),
       });
       if (res.ok) {
         const data = await res.json();
         const line = (data?.content || []).filter((b) => b.type === "text").map((b) => b.text).join(" ").replace(/\s+/g, " ").replace(/^["“]|["”]$/g, "").trim();
-        if (line && line.length >= 12) return line.slice(0, 200);
+        if (line && line.length >= 12) return wholeWords(line, 400);
       }
     } catch { /* fall back cleanly */ }
   }
@@ -561,7 +567,7 @@ export async function generateFirstImpressions({
       usedModel = model;
       res = await fetchImpl("https://api.anthropic.com/v1/messages", {
         method: "POST",
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(60000),
         headers: {
           "content-type": "application/json",
           "x-api-key": apiKey,
@@ -569,18 +575,21 @@ export async function generateFirstImpressions({
         },
         body: JSON.stringify({
           model,
-          max_tokens: 1000,
+          // The model thinks before it answers and both come out of this budget; at 1000 the
+          // answer could be cut off, which reads as "no observations".
+          max_tokens: 4000,
           messages: [{ role: "user", content: imageBlock ? [imageBlock, { type: "text", text: textPrompt }] : textPrompt }],
         }),
       });
       if (res.ok) break;
       if (res.status !== 404 && res.status !== 403 && res.status !== 429 && res.status !== 529) break;
     }
-    if (!res || !res.ok) return [];
+    const gaveUp = (why) => { console.error(`first impressions: none (${why})`); return []; };
+    if (!res || !res.ok) return gaveUp(`HTTP ${res?.status ?? "no response"}`);
     const data = await res.json();
     const text = (data?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
     const match = text.match(/\[[\s\S]*\]/);
-    if (!match) return [];
+    if (!match) return gaveUp(`no list in the answer, stop_reason ${data?.stop_reason || "unknown"}`);
     const parsed = JSON.parse(match[0]);
     if (!Array.isArray(parsed)) return [];
     return parsed.slice(0, 5)
@@ -594,7 +603,8 @@ export async function generateFirstImpressions({
         detail: String(item.detail || "").replace(/\bpersona\b/gi, "customer").trim().slice(0, 360),
         recommendation: String(item.recommendation || "").replace(/\bpersona\b/gi, "customer").trim().slice(0, 300),
       }));
-  } catch {
+  } catch (error) {
+    console.error(`first impressions: none (${error?.name || "error"})`);
     return [];
   }
 }

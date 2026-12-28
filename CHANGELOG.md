@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+## 0.35.20
+
+**The website report stops calling remarks broken.** Notes such as a missing headline or no contact
+link lost their category on the way into the report and were counted as "Broken items" under a
+headline saying nothing was broken. They now sit under usability notes. Overlapping controls are
+reported only when a tap really cannot reach one of them, not whenever two boxes share space. The
+first-impression review has more room to answer, and says in the log why when it returns nothing.
+
+**One chat from the first look to the customer test.** Reading a site, choosing a customer and
+watching the test now share the same docked panel, with the sidebar folded to icons throughout.
+Reading a site used its own short list and choosing a customer dropped the chat into a corner card;
+now every step can be opened, pictures appear as they are taken, and what tapp made of each page is
+shown in full instead of being cut off mid-word.
+
+**tapp knows what a tap did when the page looks the same.** It used to compare the page before and
+after, so a button that opened a new tab, launched Slack or Zoom, copied a code, asked a question in
+a browser dialog, opened a file picker or showed the browser's own "Please fill out this field"
+looked like a dead one, and customer visits reported working buttons as broken. Now every web tap
+says what happened, in visits, `tapp session` and `tapp_session`, and `explore` counts it as an
+effect. A new tab that answers 404 is reported as a broken destination, a save the page never
+confirms is named, a disabled control says so, and a control with no effect is described as possibly
+dead rather than silently passed over. Visits can come back from another site, and a site that
+redirects to its `www.` address no longer blocks `open_url`.
+
+**Android exploration survives leaving the app.** A control that opened another app, the share sheet
+or a permission prompt ended the run. It is now recorded, and exploration goes back and continues.
+
 ## 0.35.19
 
 **Explore spreads further in signed-in web apps.** It typed into the same header boxes (a search

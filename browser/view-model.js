@@ -136,7 +136,8 @@ export function narrate(entry = {}, { platform = "" } = {}) {
   if (entry.phase === "recon-start") return { kind: "step", icon: "✨", text };
   if (entry.phase === "recon-look") return { kind: "step", icon: "👀", text };
   if (entry.phase === "recon-node") return { kind: "step", icon: "🧭", text };
-  if (entry.phase === "recon-thought") return { kind: "step", icon: "💬", text };
+  // What tapp made of a page is the point of reading it: said in full, never folded into the steps.
+  if (entry.phase === "recon-thought") return { kind: "agent", icon: "💬", text: text.replace(/[*_`]+(\S(?:.*?\S)?)[*_`]+/g, "$1") };
   if (entry.phase === "recon-design") return { kind: "step", icon: "✨", text };
   if (entry.phase === "brand") return { kind: "step", icon: "🧭", text };
   // Setting the machine up (ADR-0015): what tapp is installing, what is now ready, and the few

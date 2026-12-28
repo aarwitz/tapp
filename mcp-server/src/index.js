@@ -34,6 +34,7 @@ import { writeCaptureProvenance, readCaptureProvenance, captureBelongsToProject,
 import { chooseSignInSubmit, findSignInSubmit } from "./sign-in.js";
 import { webSessionSnapshot, firstVisibleWebLocator, actOnWebPage, WEB_INSPECT_ACTIONS } from "./web-session.js";
 import { attachNetworkLog, attachSessionDiagnostics, drainSessionDiagnostics } from "./web-inspect.js";
+import { withTapEffects } from "./web-tap-effects.js";
 import { derivePersonas, appendFeedbackCheckpoint } from "./personas.js";
 import { ChatGPTPlan } from "./chatgpt-plan.js";
 // TAPP_HOME (set by the `tapp` CLI when installed) redirects writable output to a user directory.
@@ -1300,10 +1301,10 @@ async function runStepsInSession(session, steps) {
   let status = "ok";
   for (const [i, step] of steps.entries()) {
     const before = session.page.url();
-    const outcome = await executeWebFlowStep({ page: session.page, step, vars: session.vars, defaultTimeout: 6000, flowDir: workspaceRoot });
+    const { result: outcome, note: effect } = await withTapEffects(session.page, () => executeWebFlowStep({ page: session.page, step, vars: session.vars, defaultTimeout: 6000, flowDir: workspaceRoot }), { tap: normalizeFlowStep(step).action === "tap" });
     const moved = session.page.url() !== before ? ` → ${session.page.url()}` : "";
     const name = normalizeFlowStep(step).action;
-    log.push(`${i + 1}. ${outcome.status === "pass" ? "✅" : outcome.status === "skip" ? "⚪️" : "❌"} ${name} ${name === "login" ? "" : outcome.target || ""}${outcome.detail ? ` — ${outcome.detail}` : ""}${moved}`);
+    log.push(`${i + 1}. ${outcome.status === "pass" ? "✅" : outcome.status === "skip" ? "⚪️" : "❌"} ${name} ${name === "login" ? "" : outcome.target || ""}${outcome.detail ? ` — ${outcome.detail}` : ""}${moved}${effect ? ` ↗️ ${effect}` : ""}`);
     if (outcome.status !== "fail") session.recording.push(step);
     else { status = "failed"; break; }
   }
@@ -1391,7 +1392,7 @@ async function sessionAct(cmd, targetSession = null) {
       if (snap) session.latestTree = snap;
       recordStep(recCmd, { ...treeSnapshot(session), isSecure: recCmd.isSecure === true }, session);
     };
-    const { status, detail, typedInto, isSecure, replyWait, data } = await actOnWebPage(session.page, cmd, { creds: session.creds, networkLog: session.networkLog, sourceCache: session.sourceCache, origin: session.credentialOrigin, scriptHelpers, onRecord });
+    const { status, detail, typedInto, isSecure, replyWait, data, effect } = await actOnWebPage(session.page, cmd, { creds: session.creds, networkLog: session.networkLog, sourceCache: session.sourceCache, origin: session.credentialOrigin, scriptHelpers, onRecord });
     session.latestTree = await webSessionSnapshot(session.page).catch(() => session.latestTree);
     session.treeVersion += 1;
     const snapshot = treeSnapshot(session);
@@ -1404,7 +1405,7 @@ async function sessionAct(cmd, targetSession = null) {
         new ActorStore().saveSession(session.startUrl, session.actor || "default", storageState);
       } catch { /* best-effort session persistence */ }
     }
-    return done({ status, typedInto, detail, ...(data !== undefined ? { data } : {}), ...(replyWait ? { replyWait } : {}), ...snapshot, recordedSteps:session.recording.length, url:session.latestTree?.url || "", ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
+    return done({ status, typedInto, detail, ...(data !== undefined ? { data } : {}), ...(replyWait ? { replyWait } : {}), ...(effect ? { effect } : {}), ...snapshot, recordedSteps:session.recording.length, url:session.latestTree?.url || "", ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
   }
   if (session.platform === "android") {
     const s = session;
@@ -1479,7 +1480,10 @@ async function sessionAct(cmd, targetSession = null) {
     s.treeVersion += 1;
     const snap = treeSnapshot(s);
     if (status === "ok") recordStep(cmd, snap, s);
-    return done({ status, typedInto, detail, ...snap, recordedSteps: s.recording.length, ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
+    const { androidForeignApp } = await import("./android-driver.js");
+    const foreign = cmd.action === "tap" && status === "ok" ? androidForeignApp(s.latestTree, s.driver.appId) : "";
+    const effect = foreign ? `It opened something outside the app (${foreign}). The control works. Use back to return to the app under test.` : "";
+    return done({ status, typedInto, detail, ...(effect ? { effect } : {}), ...snap, recordedSteps: s.recording.length, ...(coordinateResolvedTarget ? { coordinateResolvedTarget } : {}) });
   }
   session.seq += 1;
   const seq = session.seq;
@@ -5126,7 +5130,7 @@ function sessionMapBriefing({ projectDir, platform, target = "" } = {}) {
       ? ok ? "🔐 Signed in" : "🔐 Sign-in"
       : tgt ? `${verb} \`${tgt}\`` : verb;
     const detailNote = !ok && r.detail ? ` — ${r.detail}` : "";
-    const head = `${did}${actorTag ? ` [${actorTag}]` : ""} — ${ok ? "ok" : `⚠️ ${r.status}${detailNote}`} → now on **${r.screenTitle || "Unknown"}**`;
+    const head = `${did}${actorTag ? ` [${actorTag}]` : ""} — ${ok ? "ok" : `⚠️ ${r.status}${detailNote}`} → now on **${r.screenTitle || "Unknown"}**${r.effect ? `\n\n↗️ ${r.effect}` : ""}`;
     const rec = typeof r.recordedSteps === "number" ? `\n\n🔴 Recording — ${r.recordedSteps} step(s). \`tapp_session (action save_flow)\` to keep it as a test.` : "";
     if (action === "screenshot") {
       const result = richResult(`${head}${anomalyNote}${rec}`, { status: r.status, detail: r.detail, screenTitle: r.screenTitle, url: r.url || "", recordedSteps: r.recordedSteps, ...(actorTag ? { actor: actorTag } : {}), ...(anomalies.length ? { anomalies } : {}) });

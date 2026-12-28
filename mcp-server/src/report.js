@@ -229,7 +229,7 @@ export function buildQaReport(markersFilePath, { platform = "ios", target = null
         // Element-scoped screenshot proving the specific control the finding names is actually
         // visible — set only for web findings that name one (anchor_missing, placeholder_link).
         const evidence = typeof o.evidence === "string" && o.evidence.trim() ? o.evidence.trim() : null;
-        rawIssues.push({ type: o.type, severity: sev, title: o.title, screen: o.screen || null, target, url, step: o.step ?? null, evidence });
+        rawIssues.push({ type: o.type, ...(o.category ? { category: o.category } : {}), severity: sev, title: o.title, screen: o.screen || null, target, url, step: o.step ?? null, evidence });
       } catch {
         /* ignore malformed */
       }
@@ -310,7 +310,9 @@ export function buildQaReport(markersFilePath, { platform = "ios", target = null
     seen.add(key);
     findings.push({
       ...i,
-      category: ISSUE_CATEGORY[i.type] || i.type,
+      // A detector that says "this is a remark, not a defect" is believed: without this every
+      // observation was filed under its own type and the report listed it as broken.
+      category: i.category === "polish" || i.category === "agent" ? i.category : ISSUE_CATEGORY[i.type] || i.type,
       // Structural evidence authority (ADR-0005): marker-derived findings are deterministic. The
       // default gate consumes only deterministic-authority evidence; model-observed findings
       // (vision/assert_ai) carry authority:"model-observed" and are advisory, never gate fails.

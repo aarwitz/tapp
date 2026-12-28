@@ -120,8 +120,9 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
   const { notable: rawNotable, lint: rawLint } = splitObservations(r.findings || []);
   const notable = dedupeFindings(rawNotable);
   const lint = dedupeFindings(rawLint);
-  const broken = notable.filter((f) => f.category !== "polish" && f.category !== "assistant");
-  const polishAndAssistants = notable.filter((f) => f.category === "polish" || f.category === "assistant");
+  const isRemark = (f) => ["polish", "agent", "assistant"].includes(f.category);
+  const broken = notable.filter((f) => !isRemark(f));
+  const polishAndAssistants = notable.filter((f) => isRemark(f));
   const firstImpressions = Array.isArray(r.firstImpressions) ? r.firstImpressions : [];
   const suggestedCustomers = Array.isArray(r.suggestedCustomers) ? r.suggestedCustomers : [];
 

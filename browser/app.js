@@ -29,7 +29,7 @@ const state = {
   csrf: "", session: null, project: null, audits: [], explores: [], activeJob: null, activeView: "overview",
   selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, brands: [], landedOnBrands: false, frameTimer: null, pendingInput: null,
   chatCollapsed: false, shotScreens: new Set(), lastShotAt: 0, openActivities: new Set(), authMode: "signin",
-  stageMode: "device", reconHost: "", reconTotal: 4, reconNodes: [], reconThoughts: [], reconDesigning: false, reconPick: null, reconLog: [], reconLook: null, reconStarted: 0, reconStep: "", reconStepAt: 0, reconTick: 0, reconTimer: null, readFolded: false, readWidth: 400, railOpen: false, pickerUrl: "", premiumOpen: false, premiumContext: null, schedules: [], chatBusy: false, visitReplay: null,
+  stageMode: "device", reconHost: "", reconTotal: 4, reconNodes: [], reconDesigning: false, reconLook: null, reconStarted: 0, reconStep: "", reconStepAt: 0, reconTick: 0, reconTimer: null, readFolded: false, readWidth: 400, railOpen: false, pickerUrl: "", premiumOpen: false, premiumContext: null, schedules: [], chatBusy: false, visitReplay: null,
 };
 {
   // The runtime hands this page its address and secret in the fragment; keep them here, and take
@@ -725,12 +725,11 @@ function startPromptPlaceholderCycle(input) {
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
   state.placeholderCycleStarted = true;
   const examples = [
-    "Test checkout on yourshop.com on iPhone",
+    "Business name, website, or what to test…",
+    "mywebsite.com",
     "github.com/acme/storefront",
     "~/code/my-ios-app",
-    "John Smith sales BigCorp LLC",
     "Check if a new visitor can book a demo on acme.io",
-    "Business name, website, or what to test…",
   ];
   let idx = 0;
   window.setInterval(() => {
@@ -893,11 +892,9 @@ function setStageMode(mode = "device") {
   $("#recon-stage")?.classList.toggle("hidden", mode !== "recon");
   $("#customer-picker-stage")?.classList.toggle("hidden", mode !== "picker");
   document.querySelector(".device-stage")?.classList.toggle("hidden", mode !== "device");
-  // While reading a site or running a customer test, the chat docks cleanly as a resizable
-  // right-hand side panel (syncReading) instead of floating over the screen. Choosing a customer
-  // needs the full page, so the chat folds to the corner there.
-  if (mode === "picker") setChatCollapsed(true);
-  else if (mode === "device") { state.readFolded = false; setChatCollapsed(false); }
+  // Reading a site, choosing a customer and running their test are one conversation: the chat stays
+  // docked as the same resizable right-hand panel through all three (syncReading).
+  if (mode === "device") { state.readFolded = false; setChatCollapsed(false); }
   if (mode !== "device") { hideLiveCursor(); resetVisitActionBar(); }
   syncReading();
 }
@@ -906,20 +903,15 @@ function resetRecon(url = "", total = 4) {
   state.reconHost = (() => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url || "your site"; } })();
   state.reconTotal = Math.max(1, Number(total) || 4);
   state.reconNodes = [];
-  state.reconThoughts = [];
   state.reconDesigning = false;
-  state.reconPick = null;
   state.readFolded = false;
   state.railOpen = false;
   $("#recon-stage").replaceChildren();
-  $("#read-list").replaceChildren();
-  state.reconLog = [];
   state.reconLook = null;
   state.reconStarted = Date.now();
   state.reconStep = ""; state.reconStepAt = Date.now(); state.reconTick = 0;
   clearInterval(state.reconTimer);
   state.reconTimer = setInterval(tickRecon, 800);
-  $("#read-steps-log").replaceChildren();
   setStageMode("recon");
   renderReconStage();
 }
@@ -927,7 +919,6 @@ function resetRecon(url = "", total = 4) {
 function updateReconFromJob(job) {
   if (!job || state.stageMode !== "recon") return;
   const nodesById = new Map();
-  const thoughts = [];
   let designing = false;
   let look = null;
   for (const entry of job.progress || []) {
@@ -943,16 +934,13 @@ function updateReconFromJob(job) {
     } else if (entry.phase === "recon-thought" && entry.node?.thought) {
       const prev = nodesById.get(entry.node.id) || {};
       nodesById.set(entry.node.id, { ...prev, understood: true, thought: entry.node.thought });
-      thoughts.push(entry.node.thought);
     } else if (entry.phase === "recon-design") {
       designing = true;
     }
   }
   state.reconNodes = [...nodesById.values()];
-  state.reconThoughts = thoughts;
   state.reconDesigning = designing;
   state.reconLook = designing ? null : look;
-  state.reconLog = (job.progress || []).filter((entry) => entry.text);
   renderReconStage();
 }
 
@@ -998,29 +986,6 @@ function reconActivity() {
   return state.reconLook?.step === "start" ? "Starting a browser" : `Opening ${state.reconHost}`;
 }
 
-// What each line of the reading list says. Only real opened pages and the current step appear —
-// never numbered "Page 2 / Page 3" placeholders that expose a fixed count. Subtle dots sit between
-// the current step and "Choose customers to try it" while tapp is still exploring.
-function reconSteps() {
-  const nodes = state.reconNodes || [];
-  const look = reconOpening();
-  const writing = !state.reconDesigning && nodes.length > 0 && !nodes.at(-1).understood;
-  const pageSteps = nodes.map((node, index) => {
-    const name = reconPageName(node.path);
-    const found = node.controls ? `${node.controls} link${node.controls === 1 ? "" : "s"} and buttons found` : "";
-    if (node.understood) return { status: "done", name, note: reconNote(node.thought), said: true };
-    if (writing && index === nodes.length - 1) return { status: "now", name, note: "Writing down what it makes of it" };
-    return { status: "done", name, note: found };
-  });
-  const choosing = reconChoosing();
-  if (!choosing && !writing) {
-    if (look) pageSteps.push({ status: "now", name: reconPageName(look.path), note: reconDoing("it") });
-    else pageSteps.push({ status: "now", name: nodes.length ? "Opening the next page" : "Opening the home page", note: "" });
-  }
-  const finalStep = { status: choosing ? "now" : "later", name: "Choose customers to try it", note: choosing ? "Working out who uses a site like this, and what each of them would come to do." : "", final: true };
-  return { pageSteps, finalStep, showDots: !choosing };
-}
-
 // "/how-it-works.html" is "How it works" to the person whose site it is. An address that is not
 // made of words (an id, a code) is left as it is rather than dressed up.
 function reconPageName(path = "/") {
@@ -1033,13 +998,6 @@ function reconPageName(path = "/") {
   return words[0].toUpperCase() + words.slice(1);
 }
 
-// The notes come from a model: take the Markdown off, and never end one in the middle of a word.
-function reconNote(text = "") {
-  const note = String(text).replace(/[*_`]+(\S(?:.*?\S)?)[*_`]+/g, "$1").replace(/\s+/g, " ").trim();
-  // The engine stops a note at 200 characters wherever that lands.
-  return String(text).length < 200 || /[.!?…”"')]$/.test(note) ? note : `${note.replace(/\s+\S*$/, "").replace(/[\s,;:–—-]+$/, "")}…`;
-}
-
 const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
 
 // Built once per run, then updated in place. This runs on every poll, and rebuilding the markup
@@ -1048,7 +1006,6 @@ const setText = (node, text) => { if (node && node.textContent !== text) node.te
 function renderReconStage() {
   const hostEl = $("#recon-stage");
   if (!hostEl || state.stageMode !== "recon") return;
-  const list = $("#read-list");
   if (!hostEl.querySelector(".read-page")) {
     hostEl.innerHTML = `
       <figure class="read-page">
@@ -1058,62 +1015,10 @@ function renderReconStage() {
       </figure>
       <p class="sr-only" role="status" data-read-status></p>`;
   }
-  const nodes = state.reconNodes || [];
   const views = reconViews();
-  const { pageSteps, finalStep, showDots } = reconSteps();
-  renderReconSteps();
-  // The page on the left follows along until the person picks one; picking the newest follows again.
-  // While customers are being chosen there is no page to be on, so it looks back over them all.
-  const shown = state.reconPick != null && views[state.reconPick] ? state.reconPick
-    : reconChoosing() && views.length > 1 ? Math.floor(state.reconTick / 4) % views.length : views.length - 1;
-
-  // Persistent anchor rows (dots + final "Choose customers" step) stay mounted so nothing flashes.
-  let dotsRow = list.querySelector(":scope > li.read-dots-row");
-  let finalRow = list.querySelector(":scope > li.read-final-row");
-  if (!dotsRow) {
-    dotsRow = document.createElement("li");
-    dotsRow.className = "read-dots-row";
-    dotsRow.setAttribute("aria-hidden", "true");
-    dotsRow.innerHTML = '<span class="read-dots"><i></i><i></i><i></i></span>';
-    list.append(dotsRow);
-  }
-  if (!finalRow) {
-    finalRow = document.createElement("li");
-    finalRow.className = "read-final-row";
-    finalRow.innerHTML = '<button type="button" class="read-step"><span class="read-mark" aria-hidden="true"></span><strong></strong><span class="read-note"></span></button>';
-    list.append(finalRow);
-  }
-  const pageItems = [...list.querySelectorAll(":scope > li.read-page-row")];
-  while (pageItems.length > pageSteps.length) pageItems.pop().remove();
-  while (pageItems.length < pageSteps.length) {
-    const item = document.createElement("li");
-    item.className = "read-page-row";
-    item.innerHTML = '<button type="button" class="read-step"><span class="read-mark" aria-hidden="true"></span><strong></strong><span class="read-note"></span></button>';
-    list.insertBefore(item, dotsRow);
-    pageItems.push(item);
-  }
-  pageSteps.forEach((step, index) => {
-    const row = pageItems[index].firstElementChild;
-    const openable = Boolean(views[index]);
-    const cls = `read-step ${step.status}${openable && index === shown ? " shown" : ""}`;
-    if (row.className !== cls) row.className = cls;
-    if (row.disabled === openable) row.disabled = !openable;
-    if (openable) { row.dataset.reconPick = String(index); row.setAttribute("aria-pressed", String(index === shown)); }
-    else { delete row.dataset.reconPick; row.removeAttribute("aria-pressed"); }
-    setText(row.querySelector("strong"), step.name);
-    const note = row.querySelector(".read-note");
-    note.classList.toggle("said", Boolean(step.said));
-    setText(note, step.note);
-  });
-  dotsRow.classList.toggle("hidden", !showDots);
-  const finalBtn = finalRow.firstElementChild;
-  const finalCls = `read-step ${finalStep.status}`;
-  if (finalBtn.className !== finalCls) finalBtn.className = finalCls;
-  finalBtn.disabled = true;
-  setText(finalBtn.querySelector("strong"), finalStep.name);
-  const finalNote = finalBtn.querySelector(".read-note");
-  finalNote.classList.remove("said");
-  setText(finalNote, finalStep.note);
+  // The page on the left follows along; what tapp says about it is in the chat beside it. While
+  // customers are being chosen there is no page to be on, so it looks back over them all.
+  const shown = reconChoosing() && views.length > 1 ? Math.floor(state.reconTick / 4) % views.length : views.length - 1;
 
   const node = views[shown];
   const shot = hostEl.querySelector(".read-shot");
@@ -1137,8 +1042,7 @@ function renderReconStage() {
   setText(hostEl.querySelector("[data-read-name]"), node ? reconPageName(node.path) : "");
   setText(hostEl.querySelector("[data-read-title]"), node ? `${state.reconHost}${node.path === "/" ? "" : node.path}` : "");
   setText(hostEl.querySelector("[data-read-controls]"), node?.controls ? `${node.controls} links and buttons` : "");
-  const now = [...pageSteps, finalStep].find((step) => step.status === "now");
-  setText(hostEl.querySelector("[data-read-status]"), now ? `${now.name}.` : "");
+  setText(hostEl.querySelector("[data-read-status]"), node ? `${reconPageName(node.path)}.` : "");
 }
 
 function moveReconEyes(shot = $("#recon-stage .read-shot")) {
@@ -1245,31 +1149,6 @@ function tickRecon() {
   else { moveReconEyes(); sayReconNow(); }
 }
 
-// Every step as it happens, for anyone who wants to watch closely: closed, the row shows the newest
-// one; open, the whole log, kept at its end unless the person has scrolled back to read.
-function renderReconSteps() {
-  const log = $("#read-steps-log");
-  const entries = state.reconLog || [];
-  const began = Date.parse(entries[0]?.at || "");
-  const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 12;
-  for (const entry of entries.slice(log.children.length)) {
-    const item = document.createElement("li");
-    const seconds = Math.max(0, Math.round((Date.parse(entry.at || "") - began) / 1000));
-    if (Number.isFinite(seconds)) {
-      const time = document.createElement("time");
-      time.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-      item.append(time);
-    }
-    const text = document.createElement("span");
-    text.textContent = reconNote(entry.text);
-    item.append(text);
-    log.append(item);
-    if (atEnd) log.scrollTop = log.scrollHeight;
-  }
-  setText($("#read-steps-latest"), reconNote(entries.at(-1)?.text || "Starting…"));
-}
-$("#read-steps").addEventListener("toggle", () => { const log = $("#read-steps-log"); log.scrollTop = log.scrollHeight; });
-
 // Swap only when the wanted picture has arrived, so the old page stays up until the new one is in.
 function showReconShot(shot) {
   const images = [...shot.querySelectorAll("img")];
@@ -1281,13 +1160,13 @@ function showReconShot(shot) {
 }
 
 // ——— The reading page's three parts ——————————————————————————————————————————————————————————
-// Left: the sidebar, folded to its icons. Middle: the page tapp is on. Right: what tapp makes of
-// it, which is the chat card unfolded into a column, so folding the column gives the card back.
-// All of it applies only while a site is being read and Overview is the view on screen.
+// Left: the sidebar, folded to its icons. Middle: the page tapp is on, the customers to choose
+// from, or the test being run. Right: the chat card unfolded into a column, so folding the column
+// gives the card back. All of it applies only while Overview is the view on screen.
 const READ_WIDTH = { base: 400, min: 240, view: 300, fold: 170 };
 
 function isReading() { return state.stageMode === "recon" && state.activeView === "overview"; }
-function isDocked() { return (state.stageMode === "recon" || state.stageMode === "device") && state.activeView === "overview"; }
+function isDocked() { return ["recon", "picker", "device"].includes(state.stageMode) && state.activeView === "overview"; }
 
 function syncReading() {
   const shell = $("#product-shell");
@@ -2305,6 +2184,23 @@ function renderActivityGroup(group, key, { active = false } = {}) {
   return `<details class="chat-activity" data-activity-key="${esc(key)}"${isOpen}><summary>${iconHtml}<span class="chat-activity-label">${esc(label)}</span>${ACTIVITY_CHEV}</summary><div class="chat-activity-list">${rows}</div></details>`;
 }
 
+// This runs on every poll. Rebuilding the whole transcript each time could swallow a click on a row
+// and reloaded every picture, so only the blocks whose markup changed are replaced.
+const transcriptMarkup = new WeakMap();
+function patchTranscript(node, blocks) {
+  blocks.forEach((markup, index) => {
+    const current = node.children[index];
+    if (current && transcriptMarkup.get(current) === markup) return;
+    const template = document.createElement("template");
+    template.innerHTML = markup;
+    const next = template.content.firstElementChild;
+    transcriptMarkup.set(next, markup);
+    if (current) current.replaceWith(next);
+    else node.append(next);
+  });
+  while (node.children.length > blocks.length) node.lastElementChild.remove();
+}
+
 function renderChat() {
   const node = $("#chat-transcript");
   // While an ask is on screen the transcript is rebuilt on every poll, and rebuilding it throws
@@ -2340,8 +2236,7 @@ function renderChat() {
     else blocks.push(`<div class="chat-line ${esc(entry.kind || "")}"><span class="chat-icon">${entry.icon || "•"}</span><span>${entry.kind === "agent" ? said(entry.text) : esc(entry.text)}${entry.detail ? ` <em>— ${esc(entry.detail)}</em>` : ""}</span></div>`);
   }
   flushActivity(true);
-  const lines = blocks.join("") + renderAskCard() + renderClaudeCard() + renderKeepCard() + ((state.activeJob && !state.pendingInput) || state.chatBusy ? '<div class="chat-line typing"><span class="chat-icon">✨</span><span>tapp is thinking<i>…</i></span></div>' : "");
-  node.innerHTML = lines;
+  patchTranscript(node, [...blocks, renderAskCard(), renderClaudeCard(), renderKeepCard(), (state.activeJob && !state.pendingInput) || state.chatBusy ? '<div class="chat-line typing"><span class="chat-icon">✨</span><span>tapp is thinking<i>…</i></span></div>' : ""].filter(Boolean));
   if (stickToBottom) node.scrollTop = node.scrollHeight;
   renderChatPrompt();
   const progress = [...state.transcript].reverse().find((entry) => entry.kind === "progress");
@@ -3815,13 +3710,6 @@ document.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("click", (event) => {
-  const reconPick = event.target.closest("[data-recon-pick]");
-  if (reconPick) {
-    const index = Number(reconPick.dataset.reconPick);
-    state.reconPick = index === reconViews().length - 1 ? null : index;
-    renderReconStage();
-    return;
-  }
   const selectBusiness = event.target.closest("[data-select-business]");
   if (selectBusiness) {
     const match = state.businessMatches?.[Number(selectBusiness.dataset.selectBusiness)];

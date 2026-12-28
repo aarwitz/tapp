@@ -3,7 +3,7 @@
 // not know or care which platform produced the evidence.
 import fs from "node:fs";
 import path from "node:path";
-import { AndroidDriver, androidElementKey, isAndroidAppSnapshot } from "./android-driver.js";
+import { AndroidDriver, androidElementKey, androidForeignApp, isAndroidAppSnapshot } from "./android-driver.js";
 import { semanticUiKey } from "./ui-map.js";
 
 const ERROR_RE = /\b(something went wrong|internal server error|an error occurred|failed to load|unhandled exception|has stopped)\b/i;
@@ -227,8 +227,15 @@ export async function exploreAndroid({ appId, apkPath, serial, maxActions = 40, 
       const after = stateHash(snap);
       emit("ACTION", { type: loginSubmit ? "login_submit" : "tap", target, reason: "untried_control", step: actions, screen, status: r.status });
       if (!isAndroidAppSnapshot(snap, appId)) {
-        await reportProcessExit(screen, actions);
-        break;
+        if (await reportProcessExit(screen, actions)) break;
+        // The control handed over to another app, the share sheet or a permission prompt. That is
+        // what it is for, so note where it went, come back, and keep exploring (iOS does the same).
+        const destination = androidForeignApp(snap, appId);
+        emit("ACTION", { type: "left_app", target, screen, step: actions, destination, narrative: `"${target}" opened ${destination || "another app"} — returning to the app under test.` });
+        for (let i = 0; i < 2 && !isAndroidAppSnapshot(snap, appId); i++) { await d.back(); snap = await d.settle(); }
+        if (!isAndroidAppSnapshot(snap, appId)) snap = await d.launch();
+        if (!isAndroidAppSnapshot(snap, appId)) break;
+        continue;
       }
       emit("TRANSITION", { from: screen, to: snap.screenTitle, action: target, changed: before !== after });
       const authFailed = loginSubmit && inputDescriptors(snap.elements).some((input) => input.secure);

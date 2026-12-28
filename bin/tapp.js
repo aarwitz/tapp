@@ -1290,6 +1290,7 @@ switch (command) {
       if (flags.json) { console.log(JSON.stringify(result, null, 2)); return; }
       if (typeof result.data === "string") { console.log(result.data); if (result.detail) console.error(`   ${result.detail}`); return; }
       if (result.screenTitle || result.elements) console.log(engine.formatScreen(result.screenTitle, result.elements || result.controls || []));
+      if (result.effect) console.log(`↗️  ${result.effect}`);
       if (result.botProtection) console.log(`🛡️  ${result.botProtection.message}`);
       if (result.conversation) console.log(`💬 Chat${result.replyWait ? ` (reply after ${(result.replyWait.waitedMs / 1000).toFixed(1)} s${result.replyWait.timedOut ? ", still writing when tapp stopped waiting" : ""})` : ""}:\n${result.conversation.text.split("\n").map((line) => `   ${line}`).join("\n")}`);
       if (result.detail) console.error(`   ${result.detail}`);

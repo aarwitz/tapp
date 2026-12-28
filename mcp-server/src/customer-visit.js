@@ -12,6 +12,7 @@ import { webBrowserLaunchOptions, launchWebBrowser } from "./web-explorer.js";
 import { firstVisibleWebLocator, webSessionSnapshot } from "./web-session.js";
 import { attachSessionDiagnostics, drainSessionDiagnostics } from "./web-inspect.js";
 import { appendFeedbackCheckpoint, customerPortraitAvatar } from "./personas.js";
+import { describeTapEffects, sameSite, watchTapEffects } from "./web-tap-effects.js";
 
 async function finalizeVisitVideo(videoHandle, context, captureDir) {
   if (!videoHandle || !captureDir) {
@@ -390,6 +391,35 @@ export async function runHostedCustomerVisit({
     const page = await context.newPage();
     videoHandle = captureDir && typeof page.video === "function" ? page.video() : null;
     const diagnostics = attachSessionDiagnostics(context, page, targetOrigin);
+    const tapEffects = watchTapEffects(page);
+    // The site under test is the address given and wherever it redirects to (acme.com → www.acme.com).
+    let landedUrl = url;
+    const onSite = (href) => sameSite(href, url) || sameSite(href, landedUrl);
+    // A person follows a link into its new tab, so the visit does too: another page of this site
+    // is opened in the filmed tab, another site is looked at and closed. Returns the words and
+    // the picture the model gets; without them it reports the control as doing nothing.
+    const followLinkOut = async ({ tap = false } = {}) => {
+      const outs = await tapEffects.take({ close: true, screenshot: true, waitMs: tap ? 2_500 : 0 });
+      let note = describeTapEffects(outs);
+      let image = null;
+      const inside = outs.findLast((out) => out.kind === "tab" && !out.closed && /^https?:/i.test(out.url) && onSite(out.url));
+      const outside = outs.findLast((out) => out.kind === "tab" && out.external && !onSite(out.url));
+      if (inside) {
+        await page.goto(inside.url, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
+        await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
+        await pushFrame("New tab");
+        recordedSteps.push({ open_url: inside.url });
+        note += "\nYou are now on that page.";
+      } else if (outside) {
+        image = outside.image;
+        if (image) onFrame({ data: image.toString("base64"), mediaType: "image/jpeg", label: `New tab: ${new URL(outside.url).host}` });
+        onProgress({ phase: "persona", text: `↗️ That opened ${outside.title || outside.url} in a new tab` });
+        note += `\n${image ? "The first image is that new tab; the second is the original page. " : ""}The new tab says: ${outside.text || "(no text)"}\nYou are back on the original page.`;
+      } else if (/^https?:/i.test(page.url()) && !onSite(page.url())) {
+        note += `${note ? "\n" : ""}The link works and took you to another site (${page.url()}). Use open_url("/") to return to the site you are visiting.`;
+      }
+      return { note: note ? `\n↗️ ${note}` : "", image };
+    };
 
     const clamp01 = (v) => Math.max(0.02, Math.min(0.98, Number(v) || 0.5));
     const makeCursor = (nx, ny, action, target = "") => ({
@@ -438,6 +468,7 @@ export async function runHostedCustomerVisit({
     onProgress({ phase: "persona", text: `${persona.avatar || "🛍️"} ${customer.name} opened ${new URL(url).host}…` });
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.waitForLoadState("networkidle", { timeout: 4_000 }).catch(() => {});
+    landedUrl = page.url();
     await pushFrame("Landing");
 
     const initialSnap = await webSessionSnapshot(page).catch(() => ({ screenTitle: "", url: page.url(), elements: [] }));
@@ -453,6 +484,7 @@ export async function runHostedCustomerVisit({
         : "ACT LIKE A REAL CUSTOMER: handle any pop-ups/modals first (location prompts, cookie banners, promo/newsletter overlays, tutorials, create-account walls) using tap, press_key('Escape'), or tap_xy on any unlabeled '×' close icon you see in the screenshot. Then click buttons and links, type realistic sample queries or zip codes (e.g. '10001') into search/filter inputs, open listings, browse pricing, and follow the journey as far as a real visitor goes. Only stop right before an irreversible real-world transaction (paying with a real card, submitting a real lead/booking form, or deleting an account) — and report what the user sees at that point.",
       "Do NOT finish on Turn 1 unless the site fails to load. Take at least 4–8 concrete interactive steps (tapping controls, searching/filtering, scrolling, visiting inner pages) so you actually experience the site.",
       "Look for ALL THREE layers: (1) real bugs/broken things (layer: 'bug'), (2) usability/clarity/mobile friction (layer: 'friction'), and (3) matters of taste/positioning/pricing/copy keeping users from buying, booking, subscribing, or sticking around (layer: 'taste').",
+      "Many working controls leave the page looking the same: they open a tab or an app (Slack, Zoom, email), download, copy, share, print, or show a browser dialog that is not in the screenshot. The ↗️ line in the tool result says what the tap really did; trust it over the screenshot. Never report a control as broken or as doing nothing when that line says it did something.",
       "NEVER report WCAG contrast ratios, font pixel sizes, tap-target pixel measurements, or generic accessibility checklists. Focus strictly on real user experience, broken clicks/pages, pricing/quote/onboarding clarity, and matters of taste.",
       "Use record_finding as you discover concrete issues (aim for 3–6 sharp, specific findings, not generic advice), then call finish with a short plain-English summary.",
     ].join("\n\n");
@@ -515,6 +547,7 @@ export async function runHostedCustomerVisit({
         const input = call.input || {};
         let resultText = "";
         let attachImage = false;
+        let newTabImage = null;
         try {
           if (call.name === "tap") {
             const target = String(input.target || "").trim();
@@ -531,14 +564,22 @@ export async function runHostedCustomerVisit({
                 await loc.scrollIntoViewIfNeeded({ timeout: 2_500 }).catch(() => {});
                 const tapCursor = await cursorForLocator(loc, "tap", target);
                 await pushFrame(`Tapping ${target}`, { cursor: tapCursor });
+                await tapEffects.begin();
                 await loc.click({ timeout: 8_000 });
                 await page.waitForTimeout(450);
                 await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
                 await pushFrame(`Tapped ${target}`);
+                const stepsBefore = recordedSteps.length;
+                const linkOut = await followLinkOut({ tap: true });
+                newTabImage = linkOut.image;
+                const followedInside = recordedSteps.length > stepsBefore;
                 const snap = await webSessionSnapshot(page).catch(() => null);
                 const afterUrl = page.url();
                 let didRecord = false;
-                if (skippedUnstableStep && afterUrl !== beforeUrl && afterUrl.startsWith(targetOrigin)) {
+                if (followedInside) {
+                  skippedUnstableStep = false;
+                  didRecord = true;
+                } else if (skippedUnstableStep && afterUrl !== beforeUrl && onSite(afterUrl)) {
                   recordedSteps.push({ open_url: afterUrl });
                   skippedUnstableStep = false;
                   didRecord = true;
@@ -546,7 +587,7 @@ export async function runHostedCustomerVisit({
                   recordedSteps.push({ tap: stableTarget });
                   skippedUnstableStep = false;
                   didRecord = true;
-                } else if (afterUrl !== beforeUrl && afterUrl.startsWith(targetOrigin)) {
+                } else if (afterUrl !== beforeUrl && onSite(afterUrl)) {
                   recordedSteps.push({ open_url: afterUrl });
                   skippedUnstableStep = false;
                   didRecord = true;
@@ -560,7 +601,7 @@ export async function runHostedCustomerVisit({
                 if (snap?.screenTitle && visitedScreens.at(-1) !== snap.screenTitle) visitedScreens.push(snap.screenTitle);
                 const anom = drainSessionDiagnostics(diagnostics);
                 if (anom.length) hadDeterministicAnomaly = true;
-                resultText = `Tapped '${target}'.\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
+                resultText = `Tapped '${target}'.${linkOut.note}\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
                 attachImage = true;
               }
             }
@@ -570,26 +611,32 @@ export async function runHostedCustomerVisit({
             const whyLabel = String(input.why || `point (${x}, ${y})`).slice(0, 60);
             onProgress({ phase: "persona", text: `👆 ${customer.name} tapped ${whyLabel}` });
             await pushFrame(`Tapping ${whyLabel}`, { cursor: cursorForPoint(x, y, "tap", whyLabel) });
+            await tapEffects.begin();
             await page.mouse.click(x, y);
             await page.waitForTimeout(450);
             await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
             await pushFrame(`Tapped ${whyLabel}`);
+            const linkOut = await followLinkOut({ tap: true });
+            newTabImage = linkOut.image;
             const snap = await webSessionSnapshot(page).catch(() => null);
             const anom = drainSessionDiagnostics(diagnostics);
             if (anom.length) hadDeterministicAnomaly = true;
-            resultText = `Tapped viewport point (${x}, ${y}).\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
+            resultText = `Tapped viewport point (${x}, ${y}).${linkOut.note}\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
             attachImage = true;
           } else if (call.name === "press_key") {
             const key = String(input.key || "Escape").trim().slice(0, 32) || "Escape";
             onProgress({ phase: "persona", text: `⌨️ ${customer.name} pressed ${key}${input.why ? ` — ${input.why}` : ""}` });
+            await tapEffects.begin();
             await page.keyboard.press(key);
             await page.waitForTimeout(450);
             await pushFrame(`Pressed ${key}`);
-            const snap = await webSessionSnapshot(page).catch(() => null);
             recordedSteps.push({ press: key });
+            const linkOut = await followLinkOut();
+            newTabImage = linkOut.image;
+            const snap = await webSessionSnapshot(page).catch(() => null);
             const anom = drainSessionDiagnostics(diagnostics);
             if (anom.length) hadDeterministicAnomaly = true;
-            resultText = `Pressed '${key}'.\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
+            resultText = `Pressed '${key}'.${linkOut.note}\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
             attachImage = true;
           } else if (call.name === "type") {
             const target = String(input.target || "").trim();
@@ -606,28 +653,31 @@ export async function runHostedCustomerVisit({
               await loc.scrollIntoViewIfNeeded({ timeout: 2_500 }).catch(() => {});
               const typeCursor = await cursorForLocator(loc, "type", target);
               await pushFrame(`Typing in ${target}`, { cursor: typeCursor });
+              await tapEffects.begin();
               await loc.click({ timeout: 6_000 });
               await loc.fill(text, { timeout: 6_000 });
               if (input.submit) await loc.press("Enter");
               await page.waitForTimeout(450);
               await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
               await pushFrame(`Typed in ${target}`);
-              const snap = await webSessionSnapshot(page).catch(() => null);
               recordedSteps.push({ type: { field: target, value: text } });
               if (input.submit) recordedSteps.push({ press: "Enter" });
+              const linkOut = await followLinkOut();
+              newTabImage = linkOut.image;
+              const snap = await webSessionSnapshot(page).catch(() => null);
               skippedUnstableStep = false;
               const s = await captureAssertableScreen(page);
               if (s) finalScreen = s;
               if (snap?.screenTitle && visitedScreens.at(-1) !== snap.screenTitle) visitedScreens.push(snap.screenTitle);
               const anom = drainSessionDiagnostics(diagnostics);
               if (anom.length) hadDeterministicAnomaly = true;
-              resultText = `Typed '${text}' into '${target}'${input.submit ? " and pressed Enter" : ""}.\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
+              resultText = `Typed '${text}' into '${target}'${input.submit ? " and pressed Enter" : ""}.${linkOut.note}\n${compactTreeText(snap)}${anom.length ? `\n⚠️ Diagnostics: ${anom.join(" · ")}` : ""}`;
               attachImage = true;
             }
           } else if (call.name === "open_url") {
-            const resolved = new URL(String(input.url || "/"), page.url());
-            if (resolved.origin !== targetOrigin) {
-              resultText = `Refused cross-origin navigation to ${resolved.href}; stay on ${targetOrigin}.`;
+            const resolved = new URL(String(input.url || "/"), onSite(page.url()) ? page.url() : landedUrl);
+            if (!/^https?:$/.test(resolved.protocol) || !onSite(resolved.href)) {
+              resultText = `Did not open ${resolved.href}: open_url stays on ${new URL(landedUrl).origin}. This says nothing about whether the link works; tap it on the page to see where it goes.`;
             } else {
               onProgress({ phase: "persona", text: `🧭 ${customer.name} opened ${resolved.pathname}` });
               await page.goto(resolved.href, { waitUntil: "domcontentloaded", timeout: 25_000 });
@@ -686,7 +736,9 @@ export async function runHostedCustomerVisit({
             resultText = `Unknown tool '${call.name}'.`;
           }
         } catch (err) {
-          resultText = `Tool error: ${err?.message || String(err)}`;
+          resultText = /not enabled/i.test(String(err?.message))
+            ? `'${input.target}' is disabled right now. It may need something else first (a field, a choice, a sign-in).`
+            : `Tool error: ${err?.message || String(err)}`;
         }
 
         if (attachImage) {
@@ -695,6 +747,7 @@ export async function runHostedCustomerVisit({
             type: "tool_result",
             tool_use_id: call.id,
             content: [
+              ...(newTabImage ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: newTabImage.toString("base64") } }] : []),
               ...(shot ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: shot.toString("base64") } }] : []),
               { type: "text", text: `${resultText}${paceNote}` },
             ],

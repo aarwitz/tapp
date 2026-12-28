@@ -521,7 +521,7 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 @keyframes heroLog3 { 0%,41% { opacity:0; transform:translateY(4px); } 45%,95% { opacity:1; transform:none; } 99%,100% { opacity:0; } }
 @keyframes heroLog4 { 0%,63% { opacity:0; transform:translateY(4px); } 67%,95% { opacity:1; transform:none; } 99%,100% { opacity:0; } }
 @keyframes heroLog5 { 0%,75% { opacity:0; transform:translateY(4px); } 79%,95% { opacity:1; transform:none; } 99%,100% { opacity:0; } }
-.prompt-block { grid-area:prompt; align-self:start; width:100%; max-width:640px; padding-bottom:28px; display:grid; gap:14px; justify-items:stretch; }
+.prompt-block { grid-area:prompt; align-self:start; width:100%; max-width:640px; container-type:inline-size; padding-bottom:28px; display:grid; gap:14px; justify-items:stretch; }
 .prompt-form { display:flex; align-items:center; gap:8px; padding:8px 8px 8px 18px; border:1px solid var(--tapp-border-strong); border-radius:999px; background:var(--tapp-panel); box-shadow:var(--tapp-shadow-small); }
 .prompt-form:focus-within { border-color:var(--tapp-blue); box-shadow:0 0 0 3px rgba(31,121,255,.18); }
 .prompt-field { flex:1; } .prompt-field input { width:100%; border:0; background:transparent; color:var(--tapp-text); font:15.5px/1.4 var(--tapp-font); outline:none; }
@@ -649,6 +649,15 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 }
 .platform-logos li:hover { border-color:rgba(96,165,250,.38); background:rgba(59,130,246,.08); color:#f8fafc; }
 .platform-logos svg { width:15px; height:15px; color:#93c5fd; flex:none; }
+/* The prompt can be narrow on a phone or beside the desktop preview. */
+@container (max-width: 500px) {
+  .platform-logos { display:grid; grid-template-columns:repeat(5, 1fr); gap:clamp(4px, 1.6cqi, 8px); }
+  .platform-logos li {
+    flex-direction:column; gap:4px; padding:8px 0; border-radius:12px;
+    font-size:clamp(11px, 3.4cqi, 12px); line-height:1.25;
+  }
+  .platform-logos svg { width:18px; height:18px; }
+}
 .front-footer {
   display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 20px;
   padding:14px 4px 16px; border-top:1px solid var(--line-subtle); font-size:12px; color:var(--tapp-text-faint);
@@ -1095,6 +1104,12 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
   .prompt-suggestions button { grid-template-columns:28px 1fr; }
   .prompt-suggestions button small { display:none; }
 }
+@media (max-width: 360px) {
+  .onboarding-topbar { padding:0; gap:8px; }
+  .onboarding-left { gap:8px; }
+  .onboarding-nav { padding-left:8px; }
+  .onboarding-right .account-slot button { padding-inline:8px; }
+}
 
 .chat-transcript { padding:8px 16px 16px; gap:12px; align-content:start; }
 .chat-line { font-size:14px; line-height:1.55; }
@@ -1139,7 +1154,7 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 @media (prefers-reduced-motion: reduce) { .chat-float { transition:none; } }
 @media (max-width: 900px) { .chat-float, .chat-float.expanded { right:12px; bottom:12px; width:calc(100vw - 24px); height:auto; max-height:76vh; } }
 
-/* ---- Reading a site (#recon-stage, #read-list) ------------------------------------------------
+/* ---- Reading a site (#recon-stage) ------------------------------------------------
    Three parts: the sidebar folded to icons, the page tapp is on, and a column with what tapp makes
    of each page. The column is the chat card unfolded; folding it gives the card back. Everything
    is built once per run and updated in place (renderReconStage), so nothing blinks. */
@@ -1190,43 +1205,11 @@ dialog::backdrop { background:rgba(0,0,0,.6); }
 .read-wait { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; gap:12px; color:var(--tapp-text-soft); font-size:14px; }
 .read-page figcaption { display:flex; align-items:baseline; flex-wrap:wrap; gap:2px 14px; min-height:22px; margin-top:12px; color:var(--tapp-text-soft); font-size:13px; }
 .read-page figcaption strong { color:var(--tapp-text); font-size:14px; font-weight:600; }
-.tap-mark, .read-step.now .read-mark { width:9px; height:9px; flex:none; border-radius:50%; background:var(--tapp-blue); animation:reconPulse 1.9s ease-out infinite; }
+.tap-mark { width:9px; height:9px; flex:none; border-radius:50%; background:var(--tapp-blue); animation:reconPulse 1.9s ease-out infinite; }
 
-.read-list, .read-steps, .read-resize, .read-fold, .rail-toggle { display:none; }
-.read-list { list-style:none; margin:0; padding:4px 10px 20px; }
-.read-step { display:grid; grid-template-columns:9px minmax(0, 1fr); gap:3px 14px; width:100%; padding:12px; border:0; border-radius:10px; background:transparent; color:var(--tapp-text); text-align:left; font-weight:400; }
-.read-step:disabled { cursor:default; opacity:1; }
-button.read-step:not(:disabled):hover { background:rgba(255,255,255,.04); }
-button.read-step.shown, button.read-step.shown:hover { background:rgba(88,166,255,.1); }
-.read-mark { width:9px; height:9px; margin-top:6px; border-radius:50%; border:1.5px solid var(--tapp-border-strong); }
-.read-step.done .read-mark { border-color:var(--tapp-green); background:var(--tapp-green); }
-.read-step.now .read-mark { border:0; }
-.read-step strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; line-height:21px; font-weight:600; }
-.read-step.later strong { color:var(--tapp-text-soft); font-weight:500; }
-.read-note { grid-column:2; max-width:68ch; color:var(--tapp-text-soft); font-size:13.5px; line-height:1.55; text-wrap:pretty; }
-.read-note.said { color:var(--tapp-text); font-size:14.5px; animation:readNoteIn .4s ease both; }
-.read-note:empty { display:none; }
-.read-dots-row { list-style:none; padding:2px 12px 4px; }
-.read-dots { display:inline-flex; flex-direction:column; align-items:center; gap:5px; width:9px; }
-.read-dots i { display:block; width:3.5px; height:3.5px; border-radius:50%; background:var(--tapp-border-strong); opacity:.7; }
-.read-steps { flex:none; border-top:1px solid var(--tapp-border-subtle); font-size:13px; }
-.read-steps > summary { display:flex; align-items:center; gap:10px; padding:12px 18px 12px 22px; list-style:none; cursor:pointer; color:var(--tapp-text-soft); }
-.read-steps > summary::-webkit-details-marker { display:none; }
-.read-steps > summary:hover { background:rgba(255,255,255,.04); color:var(--tapp-text); }
-.read-steps > summary b { color:var(--tapp-text); font-weight:600; }
-.read-steps > summary span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.read-steps > summary svg { flex:none; transform:rotate(-90deg); transition:transform .16s ease; }
-.read-steps[open] > summary svg { transform:rotate(90deg); }
-.read-steps[open] > summary span { visibility:hidden; }
-.read-steps ol { list-style:none; margin:0; padding:0 18px 14px 22px; max-height:min(34vh, 320px); overflow-y:auto; display:grid; gap:8px; }
-.read-steps li { display:grid; grid-template-columns:34px minmax(0, 1fr); gap:8px; color:var(--tapp-text-soft); line-height:1.5; overflow-wrap:anywhere; }
-.read-steps li:last-child { color:var(--tapp-text); }
-.read-steps time { font-variant-numeric:tabular-nums; }
-@keyframes readNoteIn { from { opacity:0; } to { opacity:1; } }
-
-/* The reading page says how it is going, so its status pill, progress header and transcript stay hidden. */
-.reading #phase-pill, .reading #operation-drawer, .reading .chat-avatar, .reading .chat-transcript { display:none!important; }
-.reading .chat-head:has(#operation-drawer) .chat-idle-head { display:flex; }
+.read-resize, .read-fold, .rail-toggle { display:none; }
+/* The page being read carries its own status bar, so the pill above it stays hidden. */
+.reading #phase-pill { display:none!important; }
 .docked .chat-size { display:none!important; }
 .docked .chat-title small { color:var(--tapp-text-soft); }
 .docked .command-bar { margin-bottom:18px; }
@@ -1264,27 +1247,25 @@ button.read-step.shown, button.read-step.shown:hover { background:rgba(88,166,25
   .read-resize:hover::before, .read-resize:focus-visible::before, .resizing .read-resize::before { background:var(--tapp-blue); }
   .product-shell.resizing { cursor:col-resize; user-select:none; }
 }
-.reading .chat-float:not(.collapsed) .read-list { display:block; flex:1 1 auto; min-height:0; overflow-y:auto; }
-.reading .chat-float:not(.collapsed) .read-steps { display:block; }
 .docked .chat-float:not(.collapsed) .read-fold { display:grid; place-items:center; flex:none; width:34px; height:34px; padding:0; background:transparent; color:var(--tapp-text-soft); }
 .docked .read-fold:hover { background:rgba(255,255,255,.08); color:var(--tapp-text); }
 .docked .chat-float:not(.collapsed) .chat-caret { display:none; }
 .docked .chat-float:not(.collapsed) .chat-head { padding:16px 8px 12px 22px; cursor:default; }
-.docked:not(.reading) .chat-float:not(.collapsed) .chat-transcript { flex:1 1 auto; min-height:0; max-height:none; overflow-y:auto; padding:12px 16px 14px 20px; }
-.docked:not(.reading) .chat-float:not(.collapsed) .chat-prompt { padding:10px 14px 14px 18px; background:var(--tapp-side); }
+.docked .chat-float:not(.collapsed) .chat-transcript { flex:1 1 auto; min-height:0; max-height:none; overflow-y:auto; padding:12px 16px 14px 20px; }
+.docked .chat-float:not(.collapsed) .chat-prompt { padding:10px 14px 14px 18px; background:var(--tapp-side); }
 .docked:not(.reading) .stage { height:auto; min-height:0; }
 .docked:not(.reading) .device-stage { height:auto; padding:14px; }
 .docked:not(.reading) .device-frame.web { width:min(100%, calc((100vh - 230px) * 1.45)); height:auto; max-height:calc(100vh - 210px); aspect-ratio:16/11; }
-.reading .chat-float:not(.collapsed) .chat-head-row { border-bottom:0; }
 /* On a phone the parts stack: the page, then the panel below it. */
 @media (max-width: 760px) {
   .docked .chat-float:not(.collapsed) { position:static; width:auto; height:auto; max-height:none; border:0; border-top:1px solid var(--tapp-border); border-radius:0; background:var(--tapp-side); box-shadow:none; }
   .docked .workspace { padding-bottom:24px; }
 }
-@media (prefers-reduced-motion: reduce) { .tap-mark, .read-step.now .read-mark, .read-note.said, .read-scanline.on { animation:none; } .read-shot img, .read-shot img.on, .read-eyes i { transition:none; } }
+@media (prefers-reduced-motion: reduce) { .tap-mark, .read-scanline.on { animation:none; } .read-shot img, .read-shot img.on, .read-eyes i { transition:none; } }
 
 /* ---- 4-Card Customer Picker inside Stage (#customer-picker-stage) --------------------------- */
 .customer-picker-stage {
+  container-type:inline-size;
   position:relative; width:100%; padding:24px 26px 22px; border-radius:20px;
   border:1px solid rgba(120,165,255,.2);
   background:
@@ -1399,7 +1380,8 @@ button.read-step.shown, button.read-step.shown:hover { background:rgba(88,166,25
 @keyframes reconPulse { 0% { box-shadow:0 0 0 0 rgba(96,165,250,.7), 0 0 18px #60a5fa; } 70% { box-shadow:0 0 0 10px rgba(96,165,250,0), 0 0 22px #60a5fa; } 100% { box-shadow:0 0 0 0 rgba(96,165,250,0), 0 0 18px #60a5fa; } }
 @keyframes reconFadeIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
 
-@media (max-width: 820px) {
+/* Beside the docked chat the picker can be narrow on a wide screen. */
+@container (max-width: 680px) {
   .picker-grid { grid-template-columns:1fr; }
 }
 

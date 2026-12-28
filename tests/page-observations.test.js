@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import { collectPageObservations, observationFindings, OBSERVATION_SCOPE } from "../mcp-server/src/page-observations.js";
+import { buildQaReport } from "../mcp-server/src/report.js";
+import { writeHtmlReport } from "../mcp-server/src/html-report.js";
 
 const browserTest = { skip: process.env.TAPP_SKIP_REAL_BROWSER_TESTS === "1", timeout: 90_000 };
 
@@ -85,4 +90,43 @@ test("a page the pass cannot read costs nothing", async () => {
   const broken = { evaluate: async () => { throw new Error("execution context destroyed"); }, viewportSize: () => ({ width: 1280, height: 800 }) };
   assert.deepEqual(await collectPageObservations(broken), [], "an observation pass never fails a run");
   assert.deepEqual(observationFindings([{ kind: "something-new" }]), [], "an unknown observation is dropped, not rendered half-built");
+});
+
+test("overlapping controls are reported only when one of them cannot be tapped", browserTest, async (t) => {
+  let chromium;
+  try { ({ chromium } = await import("playwright")); } catch { return t.skip("playwright not installed"); }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const overlaps = async (first, second) => {
+      // Below the fold, where a hit test needs the control scrolled into view first.
+      await page.setContent(`<body style="margin:0"><h1>Robot</h1><div style="height:2000px"></div>
+        <div style="position:relative;width:300px;height:200px">
+          <button style="position:absolute;${first}">Expand</button>
+          <button style="position:absolute;${second}">Take the shell off</button>
+        </div></body>`);
+      return observationFindings(await collectPageObservations(page)).filter((f) => f.type === "overlapping_controls");
+    };
+    // A whole-viewer button with a small one on top of it: both work.
+    assert.deepEqual(await overlaps("inset:0", "left:8px;bottom:8px;width:126px;height:30px"), []);
+    // The same two, stacked the other way round: the small one is unreachable.
+    const [covered] = await overlaps("inset:0;z-index:2", "left:8px;bottom:8px;width:126px;height:30px");
+    assert.match(covered.title, /“Expand” covers “Take the shell off”/);
+  } finally { await browser.close(); }
+});
+
+test("a remark is not counted as something broken in the report", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-remarks-"));
+  try {
+    const markers = path.join(dir, "ocqa-markers.txt");
+    const issue = (fields) => `OCQA_ISSUE:${JSON.stringify({ severity: "low", screen: "/", ...fields })}`;
+    fs.writeFileSync(markers, [
+      issue({ type: "no_headline", category: "polish", title: "No headline", target: "h1" }),
+      issue({ type: "no_contact_path", category: "agent", title: "No contact link", target: "homepage" }),
+      issue({ type: "missing_asset", title: "404 asset: /logo.png", target: "/logo.png" }),
+    ].join("\n"));
+    const html = fs.readFileSync(writeHtmlReport(dir, { report: buildQaReport(markers, { platform: "web" }) }), "utf8");
+    assert.match(html, /<strong>1<\/strong><small>Broken items/);
+    assert.match(html, /<strong>2<\/strong><small>Usability/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

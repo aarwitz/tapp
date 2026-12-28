@@ -21,6 +21,7 @@ import { createRequire } from "module";
 import { execFileSync } from "child_process";
 import { submitSignIn } from "./sign-in.js";
 import { acquireBrowserSlot } from "./browser-slots.js";
+import { tapReachedOutside, watchTapEffects } from "./web-tap-effects.js";
 
 const CLICK_SETTLE_MS = 700;
 export const NAV_TIMEOUT_MS = 15_000;
@@ -85,8 +86,8 @@ export function webPlaceholderLinkFindings(links = []) {
   return findings;
 }
 
-export function webControlHadEffect({ wired = false, before = {}, after = {} } = {}) {
-  if (wired) return true;
+export function webControlHadEffect({ wired = false, before = {}, after = {}, otherEffect = false } = {}) {
+  if (wired || otherEffect) return true;
   return ["url", "title", "heading", "dialogs", "local"]
     .some((key) => String(before?.[key] ?? "") !== String(after?.[key] ?? ""));
 }
@@ -1204,6 +1205,7 @@ export async function exploreWeb({ url, maxActions = 40, timeoutSec = 300, outDi
   if (watch) await installWebWatchUi(context);
   const page = await context.newPage();
   page.setDefaultTimeout(NAV_TIMEOUT_MS);
+  const tapEffects = watchTapEffects(page);
 
   const deadline = Date.now() + timeoutSec * 1000;
   const issues = []; // emitted immediately; kept for counting only
@@ -1845,6 +1847,7 @@ async function fillSafeNonAuthForms(page, { maxFields = 6, typed = null, screen 
         lastActionTarget = label;
         emitAction({ type: "tap", target: label, screen: webActionScreen(ob), narrative: `Tapped "${label}"` });
         let clickSucceeded = false;
+        await tapEffects.begin();
         try {
           if (watch) await showWebWatchAction(page, { locator: b, action: "Click", target: label });
           await b.click({ timeout: 3000 });
@@ -1868,6 +1871,7 @@ async function fillSafeNonAuthForms(page, { maxFields = 6, typed = null, screen 
             // Clearing the obstruction is itself a change, so anything compared against the
             // snapshot taken before it would look as though this control had done something.
             beforeState = await captureWebControlState(page, b);
+            await tapEffects.begin();
             try {
               await b.click({ timeout: 2_000 });
               clickSucceeded = true;
@@ -1877,6 +1881,7 @@ async function fillSafeNonAuthForms(page, { maxFields = 6, typed = null, screen 
               await page.goto(beforeState.url, { waitUntil: "domcontentloaded", timeout: 5_000 }).catch(() => {});
               await waitForWebStability(page, { timeoutMs: 2_000 });
               beforeState = await captureWebControlState(page, b);
+              await tapEffects.begin();
               try {
                 await b.click({ timeout: 2_000 });
                 clickSucceeded = true;
@@ -1893,6 +1898,16 @@ async function fillSafeNonAuthForms(page, { maxFields = 6, typed = null, screen 
           continue;
         }
         await waitForWebStability(page);
+        // Plenty of buttons leave this page exactly as it was: a new tab, an app, a dialog, a copy.
+        // Those are effects, and another site's address is a link to check. Only a button with no
+        // wiring of its own is worth waiting on; the rest are never called dead.
+        const effects = await tapEffects.take({ close: true, waitMs: beforeState.wired ? 0 : 2_500 });
+        for (const out of effects) {
+          if (out.kind !== "tab" || !out.external) continue;
+          const u = new URL(out.url);
+          const clean = u.origin + u.pathname + u.search;
+          if (!outboundLinks.has(clean)) outboundLinks.set(clean, { label, screen: ob.screen, sourceUrl: beforeState.url });
+        }
         if (page.url() !== beforeState.url) {
           await observe();
           // Enqueue button-reached same-origin SPA routes into the BFS frontier instead of abandoning them.
@@ -1908,7 +1923,7 @@ async function fillSafeNonAuthForms(page, { maxFields = 6, typed = null, screen 
           await waitForWebStability(page);
         } else {
           const afterState = await captureWebControlState(page, b);
-          const hadEffect = webControlHadEffect({ wired: beforeState.wired, before: beforeState, after: afterState });
+          const hadEffect = webControlHadEffect({ wired: beforeState.wired, before: beforeState, after: afterState, otherEffect: tapReachedOutside(effects) });
           if (!hadEffect) {
             issue("unresponsive_element", "medium", `Button "${label}" has no wiring or observable effect`, ob.screen, label);
           } else {
