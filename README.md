@@ -17,11 +17,11 @@ Exploration reports findings, coverage, evidence, and limits. Only the repositor
 returns `pass`, `fail`, or `inconclusive`. Tapp does not turn an autonomous crawl into a subjective
 "ship-ready" score.
 
-[![A real Tapp focus run reaches Update Profile from source and an observed route](https://runtapp.com/assets/tapp-focus-proof.png)](https://runtapp.com/#proof)
+[![A real Tapp focus run reaches Update Profile from source and an observed route](https://raw.githubusercontent.com/aarwitz/tapp/main/vscode-extension/media/tapp-focus-proof.png)](https://runtapp.com/)
 
 **Real evidence, not a mock:** this public DemoApp run reached the requested iOS surface in three
-observed route actions. [Watch 45 seconds of autonomous exploration](https://runtapp.com/assets/tapp-explore-ios.mp4)
-or [inspect a complete sanitized web evidence report](https://runtapp.com/evidence/webdemo/report.html).
+observed route actions. [Watch the Studio test a demo web app in 39 seconds](https://github.com/aarwitz/tapp/blob/main/docs/assets/tapp-studio-film.mp4)
+or [browse the screens captured in a sanitized web run](https://github.com/aarwitz/tapp/tree/main/docs/evidence/webdemo).
 
 Supported targets:
 

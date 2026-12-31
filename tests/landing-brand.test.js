@@ -89,3 +89,20 @@ test("landing discovery files point only at the canonical site", () => {
   assert.match(sitemap, /https:\/\/runtapp\.com\//);
   assert.doesNotMatch(`${robots}\n${sitemap}`, /tapp-mcp|package-migration|npmjs\.com\/package\/runtapp/i);
 });
+
+test("README media points at files the public repository holds, not at the Studio's domain", () => {
+  // runtapp.com serves the Studio, not landing/: README images hosted there became 404s.
+  const repoRoot = path.resolve(landingRoot, "..");
+  for (const readme of ["README.md", "vscode-extension/README.md"]) {
+    const text = fs.readFileSync(path.join(repoRoot, readme), "utf8");
+    assert.doesNotMatch(text, /runtapp\.com\/(assets|evidence)\//, readme);
+
+    const links = [...text.matchAll(/https:\/\/(?:raw\.githubusercontent\.com\/aarwitz\/tapp|github\.com\/aarwitz\/tapp\/(?:blob|tree))\/main\/([^)\s#]+)/g)];
+    assert.ok(links.length > 0, `${readme} links to repository media`);
+    for (const [, target] of links) {
+      // sync-public.sh merges landing/ into the public docs/.
+      const candidates = [target, target.replace(/^docs\//, "landing/")];
+      assert.ok(candidates.some((file) => fs.existsSync(path.join(repoRoot, file))), `${readme}: ${target} exists`);
+    }
+  }
+});
