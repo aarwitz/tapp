@@ -9,6 +9,7 @@ import { signInOnPage, EDITABLE_SELECTOR, humanClick } from "./web-flow.js";
 import { botProtectionOn } from "./bot-protection.js";
 import { describeTapEffects, watchTapEffects } from "./web-tap-effects.js";
 import { readConversations, waitForConversationToSettle, conversationSummary } from "./chat-conversation.js";
+import { popupsInFront } from "./web-popups.js";
 import { sourceReport, networkReport, siteRequest, evaluateInPage, runSessionScript } from "./web-inspect.js";
 
 // Actions that read the site rather than act on it (TM-1495 batch 4): they return text in
@@ -16,7 +17,14 @@ import { sourceReport, networkReport, siteRequest, evaluateInPage, runSessionScr
 export const WEB_INSPECT_ACTIONS = Object.freeze(["text", "source", "network", "request", "evaluate", "script"]);
 
 export async function webSessionSnapshot(page) {
-  const snapshot = await page.evaluate(() => {
+  // What is in front of the page, found the same way for every part of tapp (web-popups.js). Modern
+  // React/Radix/MUI portals draw a modal at the very end of <body>, so without this its controls
+  // came after everything it covers.
+  const popups = await popupsInFront(page, { minShare: 1 });
+  const front = popups.find((layer) => layer.labels.length) || popups[0] || null;
+  // A cookie bar along the bottom leaves the rest of the page usable; a modal and its backdrop do not.
+  const blocking = popups.reduce((sum, layer) => sum + layer.share, 0) >= 60;
+  const snapshot = await page.evaluate(({ frontIndex, frontHeading, blocking }) => {
     const visible = (element) => {
       const style = getComputedStyle(element);
       const rect = element.getBoundingClientRect();
@@ -34,38 +42,7 @@ export async function webSessionSnapshot(page) {
       return top !== element && !element.contains(top) && !top.contains(element);
     };
 
-    // Detect an active top-layer modal, dialog, cookie banner, or fixed overlay.
-    // Modern React/Radix/MUI portals render modals at the very end of <body>, so without
-    // top-layer detection they get truncated after background elements that are occluded.
-    const findOverlayContainer = () => {
-      const explicit = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open]')]
-        .filter((el) => el instanceof HTMLElement && visible(el));
-      if (explicit.length) return explicit[explicit.length - 1];
-      // Heuristic: probe the center of the viewport; if it lands inside a position:fixed/sticky
-      // container with elevated z-index or a full-screen backdrop, treat that as the active modal.
-      const centerHit = document.elementFromPoint(vw / 2, vh / 2);
-      let cur = centerHit instanceof HTMLElement ? centerHit : null;
-      let candidate = null;
-      while (cur && cur !== document.body && cur !== document.documentElement) {
-        const st = getComputedStyle(cur);
-        const r = cur.getBoundingClientRect();
-        const z = Number.parseInt(st.zIndex, 10);
-        if (st.position === "fixed" && (Number.isFinite(z) && z >= 10 || (r.width >= vw * 0.85 && r.height >= vh * 0.85))) {
-          candidate = cur;
-        }
-        cur = cur.parentElement;
-      }
-      if (candidate) {
-        // Ignore fixed navbars/headers/toasts that don't actually cover the center or have no backdrop.
-        const r = candidate.getBoundingClientRect();
-        const bg = getComputedStyle(candidate).backgroundColor || "";
-        const looksBlocking = (r.width >= vw * 0.85 && r.height >= vh * 0.85) || /rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0\.[2-9]/i.test(bg) || candidate.querySelector("button,a[href],input,[role=button]");
-        if (looksBlocking && r.height >= vh * 0.25) return candidate;
-      }
-      return null;
-    };
-
-    const overlayEl = findOverlayContainer();
+    const overlayEl = frontIndex === null ? null : window.__tappPopups?.[frontIndex]?.el || null;
     const inOverlay = (el) => Boolean(overlayEl && (overlayEl === el || overlayEl.contains(el)));
 
     const interactiveSel = "button,a[href],input,textarea,select,[role=button],[role=tab],[role=checkbox],[role=switch],[role=menuitem],[role=option],[role=radio],[role=combobox]";
@@ -105,7 +82,7 @@ export async function webSessionSnapshot(page) {
     const rankedInteractive = interactiveNodes.map((element, index) => {
       const rect = element.getBoundingClientRect();
       const insideOverlay = inOverlay(element);
-      const occluded = (overlayEl && !insideOverlay) || isCovered(element, rect);
+      const occluded = (blocking && overlayEl && !insideOverlay) || isCovered(element, rect);
       const inViewport = rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw;
       const fixedPopup = !occluded && inViewport && inFixedLayer(element);
       const priority = insideOverlay ? 0 : (fixedPopup ? 1 : (!occluded && inViewport ? 2 : (!occluded ? 3 : 4)));
@@ -116,7 +93,7 @@ export async function webSessionSnapshot(page) {
       ...rankedInteractive.map((entry) => entry),
       ...contentNodes.map((element, index) => {
         const insideOverlay = inOverlay(element);
-        return { element, index: 10000 + index, insideOverlay, occluded: Boolean(overlayEl && !insideOverlay), priority: insideOverlay ? 0 : 4 };
+        return { element, index: 10000 + index, insideOverlay, occluded: Boolean(blocking && overlayEl && !insideOverlay), priority: insideOverlay ? 0 : 4 };
       }),
     ];
 
@@ -199,17 +176,20 @@ export async function webSessionSnapshot(page) {
 
     let activeOverlay = null;
     if (overlayEl) {
-      const titleNode = overlayEl.querySelector("h1,h2,h3,[role=heading],strong") || overlayEl;
-      const overlayTitle = String(titleNode?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
-      const overlayControls = controls.filter((c) => c.inOverlay && c.hittable).slice(0, 15).map((c) => ({
+      let overlayControls = controls.filter((c) => c.inOverlay && c.hittable).slice(0, 15).map((c) => ({
         role: c.role,
         label: c.label || c.id || "(unlabeled)",
         cx: Math.round(c.frame.x + c.frame.width / 2),
         cy: Math.round(c.frame.y + c.frame.height / 2),
       }));
-      if (overlayControls.length || overlayTitle) {
-        activeOverlay = { title: overlayTitle || "Popup / Modal", controls: overlayControls };
+      // Drawn in a shadow root (Klaviyo, iubenda), where the list above cannot reach.
+      if (!overlayControls.length) {
+        overlayControls = (window.__tappPopups[frontIndex].controls || []).slice(0, 15).map((el) => {
+          const r = el.getBoundingClientRect();
+          return { role: el.matches("a") ? "link" : "button", label: String(el.innerText || el.getAttribute("aria-label") || "Close").replace(/\s+/g, " ").trim().slice(0, 80), cx: Math.round(r.x + r.width / 2), cy: Math.round(r.y + r.height / 2) };
+        });
       }
+      activeOverlay = { title: frontHeading || "Popup / Modal", controls: overlayControls, blocking };
     }
 
     const visibleHeading = [...document.querySelectorAll("h1,[role=heading]")].find((el) => el instanceof HTMLElement && visible(el));
@@ -221,7 +201,7 @@ export async function webSessionSnapshot(page) {
       viewport: { width: vw, height: vh },
       ...(activeOverlay ? { activeOverlay } : {}),
     };
-  });
+  }, { frontIndex: front ? front.index : null, frontHeading: front?.heading || "", blocking });
   // Also surface visible controls inside cross-origin overlay iframes (e.g., cookie consent or
   // embedded promo/support modals) so agents can see and click them without guessing.
   if (typeof page.frames === "function") {

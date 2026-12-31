@@ -24,6 +24,7 @@ import { createMailer, signInMessage } from "./mailer.js";
 import { accessConfig, createAccessVerifier } from "./access-jwt.js";
 import { oauthProviders, oauthAuthorizeUrl, oauthEmailFromCode, isOauthProvider } from "./oauth.js";
 import { journeyFromCapture, flowToYaml, JourneyStore, slugify } from "./journeys.js";
+import { keepWorkingMoment, PROOF_RUNS, runTestCarefully, runTestOnce, stepInWords, testSlug } from "./site-tests.js";
 import { AlertStore, alertForChange, alertMessage, brandAlertMessage, deliverAlert } from "./alerts.js";
 import { ENGINES, detectEngines, claudeArguments, agentLines, runClaude, startClaudeSignIn, tappMcpConfig, tappMcpServer, codexArguments, codexLines, runCodex } from "./engines.js";
 import { ChatGPTPlan } from "./chatgpt-plan.js";
@@ -34,7 +35,7 @@ import { publicGet } from "./public-network.js";
 import { platformStates, selfHostAnswer, PLATFORM_TARGETS, hostToolchain } from "./platforms.js";
 import { isMacosAppBundle } from "./macos-driver.js";
 import { discoverApps, discoverBusinesses } from "./app-store-discovery.js";
-import { derivePersonas, deriveJourneysFromObservation, generateFirstImpressions, summarizePageDiscovery, buildLayeredFeedbackReport, formatLayeredFeedbackMarkdown } from "./personas.js";
+import { derivePersonas, deriveJourneysFromObservation, understandSite, summarizePageDiscovery, buildLayeredFeedbackReport, formatLayeredFeedbackMarkdown } from "./personas.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const assetRoot = path.join(packageRoot, "browser");
@@ -219,10 +220,9 @@ function accountAllows(method, pathname) {
   if (method === "GET" && (pathname === "/api/brands" || /^\/api\/brands\/[a-z0-9-]{1,80}$/.test(pathname))) return true;
   if (method === "DELETE" && /^\/api\/brands\/[a-z0-9-]{1,80}$/.test(pathname)) return true;
   if (method === "DELETE" && /^\/api\/journeys\/[a-z0-9-]{1,60}$/.test(pathname)) return true;
-  // Hosted customer visits, follow-up chat, schedules, and live frames.
-  if (method === "GET" && (pathname === "/api/personas" || pathname === "/api/schedules" || /^\/api\/agent\/shots\/[A-Za-z0-9-]+\.(?:png|jpg|webp)$/.test(pathname))) return true;
-  if (method === "POST" && (pathname === "/api/operations/persona-team" || pathname === "/api/operations/chat" || pathname === "/api/schedules")) return true;
-  if (method === "DELETE" && /^\/api\/schedules\/[a-z0-9-]{4,40}$/.test(pathname)) return true;
+  // Hosted customer visits, follow-up chat, tests, and live frames.
+  if (method === "GET" && (pathname === "/api/personas" || /^\/api\/agent\/shots\/[A-Za-z0-9-]+\.(?:png|jpg|webp)$/.test(pathname))) return true;
+  if (method === "POST" && (pathname === "/api/operations/persona-team" || pathname === "/api/operations/chat" || pathname === "/api/operations/start-test" || /^\/api\/journeys\/[a-z0-9-]{1,60}\/off$/.test(pathname))) return true;
   return false;
 }
 
@@ -230,7 +230,7 @@ function accountAllows(method, pathname) {
 // already-saved $0 deterministic Flows stays free forever on every tier.
 function cloudRunRoute(method, pathname) {
   if (method !== "POST") return false;
-  return pathname === "/api/operations/explore" || pathname === "/api/journeys"
+  return pathname === "/api/operations/explore" || pathname === "/api/operations/start-test" || pathname === "/api/journeys"
     || /^\/api\/captures\/[A-Za-z0-9._-]{1,128}\/keep$/.test(pathname);
 }
 
@@ -290,6 +290,7 @@ function listAudits(limit = 50, owner = null, hosted = false) {
     audits.push({
       id: name, createdAt: provenance?.createdAt || fs.statSync(summaryPath).mtime.toISOString(),
       url: summary.url, pagesAudited: summary.pagesAudited || 0, pagesWithUnverifiableWiring: summary.pagesWithUnverifiableWiring || 0,
+      ...(summary.inconclusive ? { inconclusive: true, observationLimits: summary.observationLimits } : {}),
       findingCounts: summary.findingCounts || {}, issueCount: summary.issueCount ?? (summary.issues || []).length,
       issues: (summary.issues || []).slice(0, 60), checkedFor: summary.checkedFor || [], notChecked: summary.notChecked || [],
       // Things a person would notice and not like — carried through so the run detail can show
@@ -298,7 +299,7 @@ function listAudits(limit = 50, owner = null, hosted = false) {
       // And the third kind — what an assistant acting for a customer meets — under "For assistants".
       forAssistants: (summary.forAssistants || []).slice(0, 60), forAssistantsCount: summary.forAssistantsCount ?? (summary.forAssistants || []).length,
       ...(Array.isArray(summary.suggestedCustomers) ? { suggestedCustomers: summary.suggestedCustomers } : {}),
-      ...(Array.isArray(summary.firstImpressions) ? { firstImpressions: summary.firstImpressions } : {}),
+      ...(summary.understanding ? { understanding: summary.understanding } : {}),
     });
   }
   return audits.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
@@ -354,9 +355,38 @@ export function journeySignInPlan(flow = {}) {
   return { signsIn, usesSession: !!flow.actor && !signsIn };
 }
 
+function newTestEvidence(ownerKey) {
+  const captureId = `flow-web-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
+  const dir = path.join(captureRoot(), captureId);
+  fs.mkdirSync(dir, { recursive: true });
+  if (ownerKey) setCaptureOwner(captureId, ownerKey);
+  return { captureId, dir };
+}
+function dropTestEvidence({ dir }) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* evidence of a retry */ } }
+
+// Asked only when a page would not open: is that the site, or is it us?
+const SUGGESTIONS_FILE = "suggested-tests.json";
+const suggestionForScreen = ({ name, why, needs, needsKind, tried, flow }, index) => ({ index, slug: flow ? testSlug(flow) : "", name, why, needs: needs || "", needsKind: needsKind || "", tried: tried === true, steps: (flow?.steps || []).map(stepInWords) });
+
+async function canReachInternet() {
+  const response = await fetch("https://www.gstatic.com/generate_204", { signal: AbortSignal.timeout(6_000) });
+  return response.status < 500;
+}
+
+// The runner's log is marker lines; the chat wants one plain sentence per step that worked.
+function testLines(result, flow) {
+  const out = [];
+  for (const line of result?.lines || []) {
+    const match = String(typeof line === "string" ? line : line.text || "").match(/^OCQA_FLOW_STEP:(\{.*\})$/);
+    if (!match) continue;
+    try { const step = JSON.parse(match[1]); if (step.status === "pass") out.push(`✓ ${stepInWords(flow.steps[step.index - 1])}`); } catch { /* a torn line */ }
+  }
+  return out;
+}
+
 // Replay one web journey and record how it went. Shared by the Studio's Run button and the
 // daily check, so both leave the same status and the same evidence behind.
-async function replayJourney({ store, slug, flow, actorRoot = "", ownerKey = null, progress = () => {}, alerts = null, origin = "" }) {
+async function replayJourney({ store, slug, flow, actorRoot = "", ownerKey = null, progress = () => {}, alerts = null, origin = "", patient = false, email = null }) {
   // A journey that signs in does so as the test account tapp was told about for that site: the
   // values come from the encrypted actor store at replay and never from the file.
   const variables = {};
@@ -380,44 +410,60 @@ async function replayJourney({ store, slug, flow, actorRoot = "", ownerKey = nul
       if (!storageStatePath) throw new Error(`This journey starts already signed in, but tapp no longer has a session for '${flow.actor}' on this site. Explore it again and sign in, and the journey will work from the new session.`);
     }
   }
-  const captureId = `flow-web-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
-  const evidenceDir = path.join(captureRoot(), captureId);
-  fs.mkdirSync(evidenceDir, { recursive: true });
-  if (ownerKey) setCaptureOwner(captureId, ownerKey);
-  progress({ phase: "runtime", text: `Replaying ${flow.name || slug}` });
-  const { runWebFlow } = await import("./web-flow.js");
-  let result;
-  try { result = await runWebFlow({ flow, variables, storageStatePath, logPath: path.join(evidenceDir, "flow.log"), screenshotDir: evidenceDir, recordVideoDir: evidenceDir }); }
-  finally { if (storageStatePath) { try { fs.rmSync(storageStatePath, { force: true }); } catch { /* temp */ } } }
-  // The runner's log is marker lines; the chat wants one plain sentence per step.
-  for (const line of result.lines || []) {
-    const raw = typeof line === "string" ? line : (line.text || "");
-    const step = raw.match(/^OCQA_FLOW_STEP:(\{.*\})$/);
-    if (step) {
-      try {
-        const st = JSON.parse(step[1]);
-        const what = st.action === "login" ? "Signed in" : st.action === "wait_for" ? `Reached ${st.target}` : st.action === "assert_screen" ? `On ${st.target}` : st.action === "tap" ? `Tapped "${st.target}"` : `${st.action} ${st.target || ""}`.trim();
-        progress({ phase: "replay", text: st.status === "pass" ? `${what}` : `Step ${st.index}: ${what} — ${st.detail || "failed"}` });
-      } catch { progress({ phase: "replay", text: raw }); }
-      continue;
+  const settings = store.settings(slug);
+  progress({ phase: "runtime", text: `Running ${flow.name || slug}` });
+  let run;
+  try {
+    run = await runTestCarefully({
+      flow, variables, storageStatePath, allowSend: settings.allowSend === true, online: canReachInternet,
+      // A run somebody is watching looks again at once; the daily one can afford to wait a little.
+      ...(patient ? {} : { retryAfterMs: [2_000] }),
+      newDir: () => newTestEvidence(ownerKey), dropDir: dropTestEvidence,
+      onRetry: (failed) => progress({ phase: "replay", text: `${failed.failure?.text || failed.note} Looking again to be sure…` }),
+    });
+  } finally { if (storageStatePath) { try { fs.rmSync(storageStatePath, { force: true }); } catch { /* temp */ } } }
+  const { result, failure = null, attempts, evidence: { captureId, dir: evidenceDir } } = run;
+  for (const line of testLines(result, flow)) progress({ phase: "replay", text: line });
+  if (run.outcome === "needs-yes") {
+    // tapp stopped itself, so the site is not broken. Say so once and wait for the owner.
+    store.saveSettings(slug, { on: false, needsKind: "permission_to_send" });
+    progress({ phase: "replay", text: run.note });
+    if (email && patient && alerts?.read().email !== false) {
+      await email({ subject: `${safeHost(flow.url)}: “${flow.name || slug}” needs your yes`, text: `“${flow.name || slug}” is paused. ${run.note}\n\n${origin ? `Allow it here: ${origin.replace(/\/$/, "")}/#tests` : "Allow it under Tests."}` })
+        .catch((error) => logUsage("alert.email.failed", { error: String(error.message || error).slice(0, 160) }));
     }
-    if (/^OCQA_(FLOW_RESULT|ISSUE):/.test(raw)) continue;
-    if (raw) progress({ phase: "replay", text: raw });
+  }
+  if (["unknown", "needs-yes"].includes(run.outcome)) {
+    // It says nothing about the site, so it changes nothing and tells nobody.
+    progress({ phase: "replay", text: run.note });
+    return { kind: "journey", name: flow.name || slug, slug, url: flow.url || "", passed: null, note: run.note, executed: result.executed, total: result.total, failed: 0, status: store.status(slug), change: null, capture: { id: captureId, path: evidenceDir } };
+  }
+  if (failure) {
+    const goodId = store.status(slug)?.good?.captureId;
+    failure.worked = keepWorkingMoment({ failure, flow, goodDir: goodId ? path.join(captureRoot(), goodId) : "", dir: evidenceDir });
+    progress({ phase: "replay", text: failure.text });
   }
   // Read the old result before writing the new one: the news is the change, not the state.
   const previous = store.status(slug);
-  const status = store.recordRun(slug, { passed: result.passed, captureId, executed: result.executed, total: result.total, failed: result.failed });
+  const status = store.recordRun(slug, { passed: result.passed, captureId, executed: result.executed, total: result.total, failed: result.failed, attempts, failure });
   const change = alertForChange({ previous, current: status });
   let alert = null;
   if (change && alerts) {
     const settings = alerts.read();
+    // Only the daily check writes to anyone: a run they started themselves, they are watching.
+    if (email && patient && settings.email !== false) {
+      const { text } = alertMessage({ kind: change, journey: flow.name || slug, status, origin });
+      const host = safeHost(flow.url);
+      await email({ subject: change === "broke" ? `${host}: “${flow.name || slug}” stopped working` : `${host}: “${flow.name || slug}” is working again`, text: `${text}\n\nYou can turn these emails off under Tests.` })
+        .catch((error) => logUsage("alert.email.failed", { error: String(error.message || error).slice(0, 160) }));
+    }
     if (settings.webhook) {
       alert = await deliverAlert({ webhook: settings.webhook, message: alertMessage({ kind: change, journey: flow.name || slug, status, origin }) });
       alerts.write({ lastDelivery: { at: new Date().toISOString(), journey: flow.name || slug, change, ...alert } });
     }
   }
   const replayRecording = ["replay.mp4", "replay.webm", "exploration.mp4", "exploration.webm"].find((name) => fs.existsSync(path.join(evidenceDir, name))) || null;
-  return { kind: "journey", name: flow.name || slug, slug, url: flow.url || "", passed: result.passed, executed: result.executed, total: result.total, failed: result.failed, status, change, ...(alert ? { alert } : {}), ...(replayRecording ? { recording: replayRecording } : {}), capture: { id: captureId, path: evidenceDir, ...(replayRecording ? { recording: replayRecording } : {}) } };
+  return { kind: "journey", name: flow.name || slug, slug, url: flow.url || "", passed: result.passed, executed: result.executed, total: result.total, failed: result.failed, attempts, failure, status, change, ...(alert ? { alert } : {}), ...(replayRecording ? { recording: replayRecording } : {}), capture: { id: captureId, path: evidenceDir, ...(replayRecording ? { recording: replayRecording } : {}) } };
 }
 
 // "Make sure this always works": kept journeys on a public Studio are replayed on a schedule,
@@ -460,7 +506,9 @@ export function fileCheckLedger(file, { now = Date.now(), keepMs = 7 * 24 * 60 *
 
 export function dueJourneys(journeys, { intervalMs, now = Date.now() }) {
   // A reported journey runs on somebody's own machine; the cloud has no flow to replay.
-  return journeys.filter((j) => j.source !== "reported" && (j.platform || "web") === "web" && (!j.status || now - Date.parse(j.status.at || 0) >= intervalMs));
+  // Only what the owner switched on. One that really sends something runs weekly, not daily.
+  return journeys.filter((j) => j.on === true && j.source !== "reported" && (j.platform || "web") === "web"
+    && (!j.status || now - Date.parse(j.status.at || 0) >= intervalMs * (j.allowSend ? 7 : 1)));
 }
 
 // ADR-0011 §4: results flow up, the browser never reaches down. A self-hosted Studio can be
@@ -1214,13 +1262,14 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       const record = accounts.getAccount(accountId);
       if (record && !isAdmin(record) && !accounts.entitlement(record).allowed) continue;
       for (const journey of dueJourneys(store.list(), { intervalMs: checkIntervalMs })) {
-        if (!claimCheck(checkLedger, `${ownerKey}|journey|${journey.slug}`, { intervalMs: checkIntervalMs })) continue;
+        if (!claimCheck(checkLedger, `${ownerKey}|journey|${journey.slug}`, { intervalMs: checkIntervalMs * (journey.allowSend ? 7 : 1) })) continue;
         const flowPath = store.flowPath(journey.slug);
         let flow;
         try { const { loadFlowFile } = await import("./flow-runtime.js"); flow = loadFlowFile(flowPath); } catch { continue; }
         let job;
         try {
-          job = startJob("check-journey", (progress) => replayJourney({ store, slug: journey.slug, flow, actorRoot: accounts.actorRoot(accountId), ownerKey, progress, alerts: AlertStore.forAccount(accounts.root, accountId), origin: publicOrigins[0] || "" }), null, { lane: ownerKey });
+          job = startJob("check-journey", (progress) => replayJourney({ store, slug: journey.slug, flow, actorRoot: accounts.actorRoot(accountId), ownerKey, progress, alerts: AlertStore.forAccount(accounts.root, accountId), origin: publicOrigins[0] || "", patient: true,
+            email: mailer?.transport === "resend" && record?.email ? (message) => mailer.send({ to: record.email, ...message }) : null }), null, { lane: ownerKey });
         } catch { checkLedger.delete(`${ownerKey}|journey|${journey.slug}`); continue; /* the owner is busy; next tick */ }
         job.ownerKey = ownerKey;
         // One at a time per owner: wait for this check before starting the next.
@@ -1678,6 +1727,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         let kept;
         try { kept = journeyStore().keep(journey, { replace: body.replace === true }); }
         catch (error) { json(response, error.statusCode || 500, { error: error.message }); return; }
+        journeyStore().saveSettings(kept.slug, { on: true, since: new Date().toISOString() });
         logUsage("journey.kept", { owner: (ownerKey || "operator").slice(0, 13), steps: journey.steps, signedIn: journey.signedIn });
         json(response, 200, { name: journey.flow.name, slug: kept.slug, steps: journey.steps, screens: journey.screens, signedIn: journey.signedIn, path: registry.currentRoot() && !account ? path.relative(registry.currentRoot(), kept.path) : null });
         return;
@@ -1884,60 +1934,6 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         json(response, 200, { ok: true });
         return;
       }
-      if (!anonymous && url.pathname === "/api/schedules") {
-        const scheduleFile = account
-          ? path.join(accounts.root, "schedules", `${account.id}.json`)
-          : path.join(homeRoot(), "schedules.json");
-        const readSchedules = () => { try { const v = JSON.parse(fs.readFileSync(scheduleFile, "utf8")); return Array.isArray(v) ? v : []; } catch { return []; } };
-        const writeSchedules = (list) => { fs.mkdirSync(path.dirname(scheduleFile), { recursive: true, mode: 0o700 }); fs.writeFileSync(scheduleFile, JSON.stringify(list, null, 2), { mode: 0o600 }); };
-        if (request.method === "GET") { json(response, 200, { schedules: readSchedules() }); return; }
-        if (request.method === "POST") {
-          guardMutation(request);
-          const body = await readJsonBody(request);
-          const rawUrl = String(body.url || "").trim();
-          const journeySlug = String(body.journeySlug || "").trim().slice(0, 80);
-          const label = String(body.name || "").trim().slice(0, 120);
-          const frequency = body.frequency === "weekly" ? "weekly" : "daily";
-          let cleanUrl = "";
-          if (rawUrl) {
-            const candidate = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-            try { cleanUrl = new URL(candidate).href; } catch { json(response, 400, { error: "Please enter a valid website address." }); return; }
-          }
-          if (!cleanUrl && !journeySlug) { json(response, 400, { error: "Choose a website or saved journey to schedule." }); return; }
-          const list = readSchedules();
-          const id = `sch-${crypto.randomBytes(5).toString("hex")}`;
-          const nowIso = new Date().toISOString();
-          const nextMs = Date.now() + (frequency === "weekly" ? 7 : 1) * 86_400_000;
-          const entry = {
-            id,
-            url: cleanUrl,
-            journeySlug,
-            name: label || (cleanUrl ? new URL(cleanUrl).hostname.replace(/^www\./, "") : journeySlug),
-            frequency,
-            createdAt: nowIso,
-            nextRunAt: new Date(nextMs).toISOString(),
-          };
-          list.unshift(entry);
-          writeSchedules(list.slice(0, 30));
-          logUsage("schedule.created", { account: account?.id?.slice(0, 8) || "local", frequency, host: cleanUrl ? safeHost(cleanUrl) : journeySlug });
-          json(response, 200, { schedule: entry, schedules: list.slice(0, 30) });
-          return;
-        }
-      }
-      const scheduleDelMatch = !anonymous && request.method === "DELETE" ? url.pathname.match(/^\/api\/schedules\/([a-z0-9-]{4,40})$/) : null;
-      if (scheduleDelMatch) {
-        guardMutation(request);
-        const scheduleFile = account
-          ? path.join(accounts.root, "schedules", `${account.id}.json`)
-          : path.join(homeRoot(), "schedules.json");
-        let list = [];
-        try { const v = JSON.parse(fs.readFileSync(scheduleFile, "utf8")); if (Array.isArray(v)) list = v; } catch {}
-        const next = list.filter((s) => s.id !== scheduleDelMatch[1]);
-        fs.mkdirSync(path.dirname(scheduleFile), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(scheduleFile, JSON.stringify(next, null, 2), { mode: 0o600 });
-        json(response, 200, { ok: true, schedules: next });
-        return;
-      }
       if (!anonymous && request.method === "POST" && url.pathname === "/api/operations/chat") {
         guardMutation(request);
         const body = await readJsonBody(request);
@@ -2082,7 +2078,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const slug = journeyYamlMatch[1];
         const store = journeyStore();
         const file = store.flowPath(slug);
-        if (!file || !file.startsWith(store.root + path.sep) || !fs.existsSync(file)) { json(response, 404, { error: "Saved check not found." }); return; }
+        if (!file || !file.startsWith(store.root + path.sep) || !fs.existsSync(file)) { json(response, 404, { error: "Test not found." }); return; }
         const content = fs.readFileSync(file, "utf8");
         response.writeHead(200, {
           "content-type": "text/yaml; charset=utf-8",
@@ -2131,8 +2127,15 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         const storedYaml = /^name:/m.test(yaml) ? yaml : `name: ${JSON.stringify(name)}\n${yaml}`;
         try { kept = store.keep({ flow: { ...flow, name }, yaml: storedYaml }, { replace: body.replace === true }); }
         catch (error) { json(response, error.statusCode || 500, { error: error.message }); return; }
+        store.saveSettings(kept.slug, { on: true, since: new Date().toISOString() });
         logUsage("journey.imported", { owner: (ownerKey || "operator").slice(0, 13), host: safeHost(target.href) });
         json(response, 200, { name, slug: kept.slug, steps: (flow.steps || []).length, imported: true });
+        return;
+      }
+      const offMatch = !anonymous && request.method === "POST" ? url.pathname.match(/^\/api\/journeys\/([a-z0-9-]{1,60})\/off$/) : null;
+      if (offMatch) {
+        guardMutation(request);
+        json(response, 200, { ok: true, slug: offMatch[1], ...journeyStore().saveSettings(offMatch[1], { on: false }) });
         return;
       }
       const forgetJourneyMatch = !anonymous && request.method === "DELETE" ? url.pathname.match(/^\/api\/journeys\/([a-z0-9-]{1,60})$/) : null;
@@ -2271,9 +2274,12 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
       // holding it can post into that channel.
       if (account && url.pathname === "/api/alerts") {
         const alerts = AlertStore.forAccount(accounts.root, account.id);
-        if (request.method === "GET") { json(response, 200, alerts.summary()); return; }
+        // Email needs a mail provider; without one the choice is not offered rather than pretended.
+        const shown = () => { const summary = alerts.summary(); return { ...summary, email: { available: mailer?.transport === "resend", on: summary.email } }; };
+        if (request.method === "GET") { json(response, 200, shown()); return; }
         guardMutation(request);
         const body = await readJsonBody(request);
+        if (typeof body.email === "boolean") { alerts.write({ email: body.email }); json(response, 200, shown()); return; }
         const webhook = String(body.webhook || "").trim();
         if (webhook) {
           const probe = await deliverAlert({ webhook, message: alertMessage({ kind: "recovered", journey: "tapp alerts", status: { at: new Date().toISOString(), executed: 0, total: 0 }, origin: publicOrigins[0] || "" }) });
@@ -2281,7 +2287,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         }
         alerts.write({ webhook });
         logUsage("alerts.set", { account: account.id.slice(0, 8), configured: !!webhook });
-        json(response, 200, alerts.summary());
+        json(response, 200, shown());
         return;
       }
       if (account && url.pathname === "/api/alerts/test" && request.method === "POST") {
@@ -2291,7 +2297,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
         if (!settings.webhook) { json(response, 400, { error: "There is nowhere to send it yet." }); return; }
         const sent = await deliverAlert({ webhook: settings.webhook, message: alertMessage({ kind: "broke", journey: "a test from tapp", status: { at: new Date().toISOString(), executed: 3, total: 7 }, origin: publicOrigins[0] || "" }) });
         alerts.write({ lastDelivery: { at: new Date().toISOString(), journey: "a test from tapp", change: "test", ...sent } });
-        json(response, sent.delivered ? 200 : 400, sent.delivered ? alerts.summary() : { error: `tapp could not post there — ${sent.reason}.` });
+        json(response, sent.delivered ? 200 : 400, sent.delivered ? { ...alerts.summary(), email: { available: mailer?.transport === "resend", on: alerts.summary().email } } : { error: `tapp could not post there — ${sent.reason}.` });
         return;
       }
       if (account && url.pathname === "/api/tokens" && request.method === "GET") {
@@ -2846,16 +2852,14 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
               : `LIVE SITE SAFETY (REQUIRED): Inspect pages, pricing, navigation, and checkout previews strictly READ-ONLY. NEVER submit real contact forms, signups, bookings, or purchases on this live website. Stop before any final submit/order button and report what a customer sees.`;
             results = await Promise.allSettled(requestedPersonas.map(async (persona) => {
               const personaPrompt = [
-                `You are visiting ${targetUrl} as a real customer: **${persona.name}** (device: ${persona.device || "desktop"}).`,
-                `Why this visit matters: ${persona.why || persona.goal}`,
-                `Goal: ${persona.goal}`,
+                `You are ${persona.name}, on ${persona.device || "a computer"}, visiting ${targetUrl}. ${persona.goal || ""}`,
+                persona.site ? `What this site is, as far as anyone could tell from a first read: ${persona.site}` : "",
+                persona.hope ? `What the owner hopes you will do: ${persona.hope} You do not know this and do not owe it to them; it is here so you can say honestly what moved you towards it or away from it.` : "",
+                "Be this person, not a tester. Go where they would go, let what you find change your mind, and leave when they would really leave.",
                 safetyInstruction,
-                persona.checks?.length ? `What to pay attention to: ${persona.checks.join(", ")}.` : "",
-                `Use tapp_session (prefer \`steps\` and \`script\` with \`tapp.locate()\`, \`tapp.saveFlow()\`, and \`tapp.checkpointFinding(item, { dir: ${JSON.stringify(runDir)} })\`). Take a \`tapp_session\` screenshot at key moments so the owner can watch your visit live.`,
-                `Record each finding via \`tapp.checkpointFinding\` with layer: "bug" (actually broken), "friction" (where a customer gets stuck or confused), or "taste" (idea to grow sales or views), plus persona: ${JSON.stringify(persona.name)}, recommendation: "<concrete fix>", and evidence: "<exact URL, text, or error seen>".`,
-                allowMutations
-                  ? `Save your main journey as a repeatable check via \`save_flow\` or \`tapp.saveFlow\`. Finish with a short plain-English summary for the business owner.`
-                  : `Save a read-only navigation check (no form submission) if useful, and finish with a short plain-English summary for the business owner.`,
+                `Use tapp_session (prefer \`steps\`, and \`script\` with \`tapp.locate()\`). Take a \`tapp_session\` screenshot at key moments so the owner can watch.`,
+                `When something matters, write it down there and then with \`tapp.checkpointFinding(item, { dir: ${JSON.stringify(runDir)} })\`: layer "bug" (it does not work), "friction" (it works but cost them something with you) or "worked" (it won you over), plus title, detail, persona: ${JSON.stringify(persona.name)}, and evidence. There is no number to reach. Do not measure contrast, fonts or pixels.`,
+                "Save nothing. Finish with a short paragraph to the owner in your own voice: what you came for, how it went, and what you would do next and why.",
               ].filter(Boolean).join("\n\n");
               const args = engine.id === "codex"
                 ? codexArguments({ prompt: `${fs.readFileSync(systemPromptFile, "utf8")}\n\n---\n\n${personaPrompt}`, resume: "", mcpServer: tappMcpServer({ packageRoot }), cwd, hands })
@@ -2934,11 +2938,10 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             screen: b.surface || targetUrl,
             recommendation: b.recommendation,
             authority: b.authority || "model-observed",
+            ...(b.shot ? { shot: b.shot } : {}),
           }));
-          const visitImpressions = [
-            ...(report.friction || []).map((f) => ({ layer: "friction", title: f.title, detail: f.detail, recommendation: f.recommendation })),
-            ...(report.taste || []).map((t) => ({ layer: "taste", title: t.title, detail: t.detail, recommendation: t.recommendation })),
-          ];
+          const noticed = (list, good = false) => (list || []).map(({ title, detail, recommendation, surface, shot }) => ({ title, detail, recommendation, screen: surface, ...(shot ? { shot } : {}), ...(good ? { good: true } : {}) }));
+          const visitNotes = [...noticed(report.friction), ...noticed(report.taste), ...noticed(report.worked, true)];
           const visitCounts = {
             critical: visitFindings.filter((f) => f.severity === "critical").length,
             high: visitFindings.filter((f) => f.severity === "high").length,
@@ -2946,7 +2949,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             low: visitFindings.filter((f) => f.severity === "low").length,
             total: visitFindings.length,
           };
-          const visitHeadline = `${primaryCustomer.name || "Customer"} on ${visitHost} — ${report.counts.bugs} broken, ${report.counts.friction} friction, ${report.counts.taste} growth idea(s)`;
+          const visitHeadline = `${primaryCustomer.name || "Someone"} on ${visitHost}`;
           const visitReportDoc = {
             kind: "tapp-customer-visit",
             platform: "web",
@@ -2958,41 +2961,23 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             actionsPerformed: totalActions,
             findingCounts: visitCounts,
             findings: visitFindings,
-            firstImpressions: visitImpressions,
-            checkedFor: [`Live customer visit on ${visitHost}`, "Broken controls, dead links, and failed ordering/booking paths", "Usability friction and growth / taste opportunities"],
-            notChecked: ["Irreversible payments, real bookings, or account deletion"],
+            suggestedTests: (primaryCustomer.suggestedTests || []).map(suggestionForScreen),
+            visit: { who: primaryCustomer.name || "", device: requestedPersonas[0]?.device || "", why: requestedPersonas[0]?.why || "", notes: visitNotes },
+            notChecked: ["Nothing was paid, booked or sent."],
           };
           try {
-            writeCaptureProvenance(visitCaptureDir, { kind: "explore", platform: "web", target: targetUrl, origin: "studio-prompt" });
+            writeCaptureProvenance(visitCaptureDir, { kind: "explore", platform: "web", target: targetUrl, extra: { origin: "studio-prompt" } });
             fs.writeFileSync(path.join(visitCaptureDir, "report.json"), JSON.stringify(visitReportDoc, null, 2));
             writeHtmlReport(visitCaptureDir, { report: visitReportDoc, label: `${primaryCustomer.name || "Customer test"} · ${visitHost}` });
           } catch (reportErr) {
             console.error(`tapp customer-visit report error: ${reportErr?.message || reportErr}`);
           }
 
-          // Auto-save the verified interaction path as a $0 deterministic Flow YAML so it can be
-          // scheduled or replayed without spending AI tokens.
-          let savedFlow = null;
-          const recordedSteps = Array.isArray(primaryCustomer.recordedSteps) ? primaryCustomer.recordedSteps : [];
-          if (recordedSteps.length >= 2) {
-            try {
-              const store = journeyStore();
-              const flowName = `${visitHost} — ${String(primaryCustomer.name || "Customer").slice(0, 42)}`;
-              const finalScreen = String(primaryCustomer.finalScreen || "").trim();
-              const steps = [...recordedSteps.slice(0, 20), ...(finalScreen ? [{ assert_screen: finalScreen }] : [])];
-              const flow = {
-                name: flowName,
-                platform: "web",
-                url: targetUrl,
-                ...(primaryCustomer.device ? { device: primaryCustomer.device } : {}),
-                steps,
-              };
-              const kept = store.keep({ flow, yaml: flowToYaml(flow), steps: steps.length, screens: allScreens, signedIn: false }, { replace: true });
-              savedFlow = { slug: kept.slug, name: flowName, steps: steps.length };
-            } catch (flowErr) {
-              console.error(`tapp customer-visit saveFlow error: ${flowErr?.message || flowErr}`);
-            }
-          }
+          // Suggestions only. They sit beside the visit until the owner says yes to one (start-test).
+          const suggestions = Array.isArray(primaryCustomer.suggestedTests) ? primaryCustomer.suggestedTests : [];
+          for (const run of runs) delete run.suggestedTests;
+          if (suggestions.length) fs.writeFileSync(path.join(visitCaptureDir, SUGGESTIONS_FILE), JSON.stringify(suggestions, null, 2), { mode: 0o600 });
+          const suggestedTests = suggestions.map(suggestionForScreen);
           const visitRecording = primaryCustomer.recording
             || ["exploration.mp4", "exploration.webm"].find((name) => fs.existsSync(path.join(visitCaptureDir, name)))
             || null;
@@ -3001,7 +2986,7 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
             runId,
             capture: { id: visitCaptureId, ...(visitRecording ? { recording: visitRecording } : {}) },
             ...(visitRecording ? { recording: visitRecording } : {}),
-            ...(savedFlow ? { savedFlow } : {}),
+            suggestedTests,
             report,
             markdown,
             runs,
@@ -3059,6 +3044,68 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           logUsage("setup.install", { steps: steps.map((step) => step.id).join(","), failed: steps.filter((step) => step.error).length });
           return { kind: "setup", steps };
         }, null, { lane: OPERATOR_LANE });
+        json(response, 202, { job: publicJob(job, { hosted }) });
+        return;
+      }
+      // The owner said yes to a test. It is switched on only if it works here, several times over.
+      if (operation === "start-test") {
+        if (anonymous) { json(response, 401, { error: "Sign in to keep a test running" }); return; }
+        const store = journeyStore();
+        let flow; let why = ""; let needsKind = ""; let slug;
+        if (body.capture) {
+          const captureId = String(body.capture);
+          const file = /^[A-Za-z0-9._-]{1,128}$/.test(captureId) && visibleToOwner(captureId, evidenceOwner) ? capturePath(captureId, SUGGESTIONS_FILE) : null;
+          let suggestion = null;
+          try { suggestion = JSON.parse(fs.readFileSync(file, "utf8"))[Number(body.index)]; } catch { /* answered below */ }
+          if (!suggestion?.flow) throw Object.assign(new Error("That suggestion is no longer here. Send someone through the site again."), { statusCode: 404 });
+          ({ flow, why = "", needsKind = "" } = suggestion);
+          slug = testSlug(flow);
+        } else {
+          slug = slugify(String(body.slug || ""));
+          const file = store.flowPath(slug);
+          if (!body.slug || !fs.existsSync(file)) throw Object.assign(new Error("No such test"), { statusCode: 404 });
+          const { loadFlowFile, inferFlowPlatform } = await import("./flow-runtime.js");
+          flow = loadFlowFile(file);
+          if (inferFlowPlatform(flow) !== "web") throw Object.assign(new Error("That test needs a phone or an emulator, so it runs on your own machine."), { statusCode: 409 });
+          ({ why = "", needsKind = "" } = store.settings(slug));
+        }
+        const sends = ["permission_to_send", "test_payment"].includes(needsKind);
+        if (needsKind && needsKind !== "test_account" && body.allow !== true) throw Object.assign(new Error("This one needs your yes first."), { statusCode: 409 });
+        const actorRoot = actorRootFor() || "";
+        const actors = new ActorStore(actorRoot ? { root: actorRoot } : {});
+        if (flow.actor && body.email && body.password) actors.write(flow.url, flow.actor, { credentials: { email: String(body.email).slice(0, 320), password: String(body.password).slice(0, 1024) } });
+        const { signsIn } = journeySignInPlan(flow);
+        const credentials = flow.actor ? actors.read(flow.url, flow.actor)?.credentials : null;
+        if (signsIn && !(credentials?.email && credentials?.password)) throw Object.assign(new Error("It needs a test account to sign in with."), { statusCode: 409 });
+        const job = startJob(operation, async (progress) => {
+          const times = sends ? 1 : PROOF_RUNS;
+          let last = null;
+          for (let n = 1; n <= times; n += 1) {
+            progress({ phase: "proof", text: times === 1 ? "Trying it once" : `Trying it, ${n} of ${times}`, current: n, total: times });
+            const evidence = newTestEvidence(ownerKey);
+            let storageStatePath = "";
+            if (flow.actor && !signsIn) storageStatePath = actors.sessionFile(flow.url, flow.actor) || "";
+            let run;
+            try { run = await runTestOnce({ flow, dir: evidence.dir, allowSend: sends, storageStatePath, variables: credentials ? { TEST_EMAIL: credentials.email, TEST_PASSWORD: credentials.password } : {}, online: canReachInternet }); }
+            finally { if (storageStatePath) { try { fs.rmSync(storageStatePath, { force: true }); } catch { /* temp */ } } }
+            if (last) dropTestEvidence(last);
+            last = evidence;
+            if (n === 1) for (const line of testLines(run.result, flow)) progress({ phase: "proof", text: line });
+            if (run.outcome !== "passed") {
+              const text = run.failure?.text || run.note;
+              if (run.outcome === "needs-yes" && !body.capture) store.saveSettings(slug, { on: false, needsKind: "permission_to_send" });
+              progress({ phase: "proof", text: `${text} Not switched on.` });
+              logUsage("test.refused", { owner: (ownerKey || "operator").slice(0, 13), host: safeHost(flow.url), at: n });
+              return { kind: "start-test", on: false, name: flow.name, slug, tries: n, failure: run.failure || { text }, capture: { id: evidence.captureId, path: evidence.dir } };
+            }
+          }
+          if (body.capture) store.keep({ flow, yaml: flowToYaml(flow), slug }, { replace: true });
+          store.saveSettings(slug, { on: true, why, needsKind, allowSend: sends, since: new Date().toISOString() });
+          store.recordRun(slug, { passed: true, captureId: last.captureId, executed: flow.steps.length, total: flow.steps.length });
+          logUsage("test.started", { owner: (ownerKey || "operator").slice(0, 13), host: safeHost(flow.url) });
+          return { kind: "start-test", on: true, name: flow.name, slug, every: sends ? "week" : "day", capture: { id: last.captureId, path: last.dir } };
+        }, null, { lane: ownerKey || OPERATOR_LANE });
+        job.ownerKey = ownerKey;
         json(response, 202, { job: publicJob(job, { hosted }) });
         return;
       }
@@ -3206,15 +3253,17 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
           }
           const summary = await auditWebSite({
             url: target.href, pages, delayMs: 750, capturesDir: captureRoot(), captureId: auditCapture,
-            ...(isExploreRecon ? { maxDurationMs: 42_000, linkCheckLimit: 12 } : {}),
+            ...(isExploreRecon ? { maxDurationMs: 42_000, linkCheckLimit: 12, publicPreviewFetch: surfaceFetch || publicGet } : {}),
             // What tapp is doing on the page it is on, for the person watching it read.
             ...(isExploreRecon ? { onLook: (event) => {
               const name = !event.path || event.path === "/" ? "the home page" : event.path;
               const text = event.step === "start" ? "Starting a browser"
                 : event.step === "open" ? `Opening ${name}`
+                : event.step === "verification" ? "Waiting for the site’s browser check"
+                : event.step === "preview" ? "Checking if the site shares public page text"
                 : event.step === "controls" && event.count ? `Looking at ${event.count} links and buttons on ${name}`
                 : event.step === "links" && event.done === 0 ? `Checking where ${event.total} link${event.total === 1 ? " goes" : "s go"}`
-                : event.step === "problems" ? "Looking for anything broken or hard to read"
+                : event.step === "problems" ? "Checking for broken or unfinished parts"
                 : event.step === "pictures" ? "Taking pictures for the report"
                 : "";
               const { file, ...rest } = event;
@@ -3272,33 +3321,22 @@ export async function startBrowserProduct({ projectDir, port = 0, launch = false
               surfaces: Array.isArray(body.surfaces) ? body.surfaces.slice(0, 12) : [],
             };
           }
-          progress({ phase: isExploreRecon ? "recon-design" : "explore", text: "Designing realistic customer journeys…" });
-          const homeShot = summary.pages?.[0]?.frame || summary.pages?.[0]?.screenshot || "";
-          const [suggestedCustomers, firstImpressions] = await Promise.all([
-            deriveJourneysFromObservation({
-              url: target.href,
-              brand: matchedBrand,
-              audit: summary,
-              apiKey: journeyApiKey,
-            }),
-            generateFirstImpressions({
-              url: target.href,
-              brand: matchedBrand,
-              audit: summary,
-              screenshotPath: homeShot,
-              apiKey: journeyApiKey,
-            }),
+          progress({ phase: isExploreRecon ? "recon-design" : "explore", text: "Working out what this site is for, and who comes here…" });
+          const [site] = await Promise.all([
+            understandSite({ url: target.href, brand: matchedBrand, audit: summary, apiKey: journeyApiKey }),
             Promise.allSettled(insightTasks),
           ]);
+          const suggestedCustomers = site?.people || await deriveJourneysFromObservation({ url: target.href, brand: matchedBrand, audit: summary });
+          const understanding = [summary.publicPreview?.note, site?.understanding].filter(Boolean).join(" ");
           summary.suggestedCustomers = suggestedCustomers;
-          summary.firstImpressions = firstImpressions;
+          summary.understanding = understanding;
           if (summary.capture?.path) {
             try { fs.writeFileSync(path.join(summary.capture.path, "audit.json"), JSON.stringify(summary, null, 2)); } catch {}
             try {
               const reportPath = path.join(summary.capture.path, "report.json");
               const persisted = fs.existsSync(reportPath) ? JSON.parse(fs.readFileSync(reportPath, "utf8")) : null;
               if (persisted) {
-                const enriched = { ...persisted, suggestedCustomers, firstImpressions };
+                const enriched = { ...persisted, suggestedCustomers, understanding };
                 fs.writeFileSync(reportPath, JSON.stringify(enriched, null, 2));
                 writeHtmlReport(summary.capture.path, { report: enriched, label: target.host });
               }

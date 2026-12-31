@@ -132,6 +132,15 @@ export function flowToYaml(flow) {
   return `${lines.join("\n")}\n`;
 }
 
+// Until 0.36 tapp saved every visit by itself, as "<site> — <visitor>", and nobody agreed to those.
+// Everything else on file without settings was kept by its owner and was being checked every day, so
+// it stays on. A journey the owner kept without naming looks alike, but opens by waiting for a screen.
+function savedByItself({ name, url, firstStep }) {
+  let host = "";
+  try { host = new URL(url).host.replace(/^www\./, ""); } catch { /* no address */ }
+  return Boolean(host) && name.replace(/^www\./, "").startsWith(`${host} — `) && firstStep !== "wait_for";
+}
+
 /** Where kept journeys and their statuses live for one owner. */
 export class JourneyStore {
   constructor({ root }) {
@@ -158,8 +167,25 @@ export class JourneyStore {
     return path.join(this.root, `${safe}.yml`);
   }
 
+  // Whether the owner switched this on, and what it is for.
+  settingsPath(slug) {
+    return path.join(this.root, ".settings", `${slugify(slug)}.json`);
+  }
+
+  settings(slug) {
+    try { return JSON.parse(fs.readFileSync(this.settingsPath(slug), "utf8")); } catch { return { on: false }; }
+  }
+
+  saveSettings(slug, changes) {
+    const file = this.settingsPath(slug);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const next = { ...this.settings(slug), ...changes };
+    fs.writeFileSync(file, JSON.stringify(next), { mode: 0o600 });
+    return next;
+  }
+
   keep(journey, { replace = false } = {}) {
-    const slug = slugify(journey.flow.name);
+    const slug = slugify(journey.slug || journey.flow.name);
     const file = this.flowPath(slug);
     if (fs.existsSync(file) && !replace) throw Object.assign(new Error(`A journey named '${journey.flow.name}' already exists. Pick another name or replace it.`), { statusCode: 409 });
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
@@ -168,17 +194,25 @@ export class JourneyStore {
   }
 
   forget(slug) {
-    try { fs.rmSync(this.flowPath(slug), { force: true }); fs.rmSync(this.statusPath(slug), { force: true }); fs.rmSync(this.reportedPath(slug), { force: true }); return true; } catch { return false; }
+    try { fs.rmSync(this.flowPath(slug), { force: true }); fs.rmSync(this.statusPath(slug), { force: true }); fs.rmSync(this.reportedPath(slug), { force: true }); fs.rmSync(this.settingsPath(slug), { force: true }); return true; } catch { return false; }
   }
 
   statusPath(slug) {
     return path.join(this.root, ".status", `${slugify(slug)}.json`);
   }
 
-  recordRun(slug, { passed, captureId = null, executed = 0, total = 0, failed = 0 }) {
+  recordRun(slug, { passed, captureId = null, executed = 0, total = 0, failed = 0, attempts = 1, failure = null }) {
     const file = this.statusPath(slug);
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const status = { passed: !!passed, at: new Date().toISOString(), captureId, executed, total, failed };
+    const at = new Date().toISOString();
+    const before = this.status(slug);
+    const status = {
+      passed: !!passed, at, captureId, executed, total, failed, attempts, ...(failure ? { failure } : {}),
+      // The last run that worked, for its pictures, and since when it has not.
+      good: passed ? { captureId, at } : before?.good || (before?.passed ? { captureId: before.captureId, at: before.at } : null),
+      since: before && before.passed === !!passed ? before.since || before.at : at,
+      history: [...(before?.history || []), passed ? 1 : 0].slice(-30),
+    };
     fs.writeFileSync(file, JSON.stringify(status), { mode: 0o600 });
     return status;
   }
@@ -227,7 +261,8 @@ export class JourneyStore {
       try { source = fs.readFileSync(path.join(this.root, entry.name), "utf8"); } catch { continue; }
       const scalar = (key) => { const m = source.match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, "m")); return m ? m[1].replace(/^["']|["']$/g, "") : ""; };
       const steps = (source.match(/^\s*- [a-z_]+:/gm) || []).length;
-      out.push({ name: scalar("name") || slug, slug, platform: scalar("platform") || "web", url: scalar("url"), actor: scalar("actor"), steps, status: this.status(slug), source: "kept" });
+      const agreed = fs.existsSync(this.settingsPath(slug)) ? {} : { on: !savedByItself({ name: scalar("name") || slug, url: scalar("url"), firstStep: source.match(/^\s*- ([a-z_]+):/m)?.[1] || "" }) };
+      out.push({ name: scalar("name") || slug, slug, platform: scalar("platform") || "web", url: scalar("url"), actor: scalar("actor"), steps, status: this.status(slug), source: "kept", ...this.settings(slug), ...agreed });
     }
     return out;
   }

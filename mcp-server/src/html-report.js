@@ -123,34 +123,28 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
   const isRemark = (f) => ["polish", "agent", "assistant"].includes(f.category);
   const broken = notable.filter((f) => !isRemark(f));
   const polishAndAssistants = notable.filter((f) => isRemark(f));
-  const firstImpressions = Array.isArray(r.firstImpressions) ? r.firstImpressions : [];
   const suggestedCustomers = Array.isArray(r.suggestedCustomers) ? r.suggestedCustomers : [];
 
   const brokenHtml = broken.length
     ? `<ul class="findings">${broken.map((f) => renderFinding(f)).join("\n")}</ul>`
+    : r.inconclusive ? `<p class="dim">There was too little access to assess technical health.</p>`
     : `<div class="empty-ok">✓ Nothing technically broken was found across the checked pages.</div>`;
 
-  const impressionsHtml = firstImpressions.length
-    ? `<section class="card">
-  <div class="section-head">
-    <div>
-      <div class="eyebrow">First-impression review · advisory</div>
-      <h2>Conversion, friction &amp; taste</h2>
-      <p class="dim">What a sharp prospective customer notices first — separate from technical bugs.</p>
-    </div>
-  </div>
-  <ul class="findings">
-    ${firstImpressions.map((item) => `<li class="finding-card">
-      <div class="finding-head">
-        <span class="sev" style="background:${item.layer === "friction" ? "#9a6700" : "#2563eb"}">${esc(item.layer === "friction" ? "friction" : "growth / taste")}</span>
-        <span class="finding-title">${item.page && item.page !== "/" ? `${esc(item.page)}: ` : ""}${esc(item.title)}</span>
-      </div>
-      ${item.detail ? `<div class="ai">${esc(item.detail)}</div>` : ""}
-      ${item.recommendation ? `<div class="ai"><strong>Try this:</strong> ${esc(item.recommendation)}</div>` : ""}
-    </li>`).join("\n")}
-  </ul>
-</section>`
-    : "";
+  // A visit is one person's account of the place: what they said, then each thing with the
+  // picture of the moment it happened.
+  const momentCard = (item, tone) => `<li class="finding-card ${tone}">
+    <div class="finding-title">${esc(item.title)}</div>
+    ${item.detail ? `<div class="ai">${esc(item.detail)}</div>` : ""}
+    ${item.recommendation ? `<div class="ai"><strong>What would have helped:</strong> ${esc(item.recommendation)}</div>` : ""}
+    ${item.shot && fs.existsSync(path.join(captureDir, item.shot)) ? `<a class="evidence" href="${esc(item.shot)}"><img loading="lazy" src="${esc(item.shot)}" alt="The screen at that moment"></a>` : ""}
+  </li>`;
+  const momentSection = (heading, items, tone) => (items.length ? `<section class="card"><h2>${heading}</h2><ul class="findings">${items.map((item) => momentCard(item, tone)).join("\n")}</ul></section>` : "");
+  const visitNotes = r.visit?.notes || [];
+  const visitHtml = r.visit ? `
+${r.summary ? `<section class="card said"><p>${esc(r.summary)}</p><p class="dim">${esc(r.visit.who)}</p></section>` : ""}
+${momentSection("Not working", r.findings || [], "bad")}
+${momentSection("What put them off", visitNotes.filter((note) => !note.good), "")}
+${momentSection("What won them over", visitNotes.filter((note) => note.good), "good")}` : "";
 
   const usabilityHtml = polishAndAssistants.length
     ? `<section class="card">
@@ -168,16 +162,14 @@ export function writeHtmlReport(captureDir, { report, label = "", recordingWarni
     ? `<section class="card">
   <div class="section-head">
     <div>
-      <div class="eyebrow">Recommended next step</div>
-      <h2>Tailored customer journeys to test live</h2>
-      <p class="dim">This pass read the site without clicking. Run any of these journeys in Tapp to test real clicks, forms, and checkout or quote flows.</p>
+      <h2>Who might come here</h2>
     </div>
   </div>
   <div class="journey-grid">
     ${suggestedCustomers.map((c) => `<div class="journey-item">
       <div class="journey-title">${esc(c.avatar || "🛍️")} <strong>${esc(c.name)}</strong> <span class="pill-muted">${esc(/iphone|mobile|phone/i.test(String(c.device || "")) ? "Phone" : "Desktop")}</span></div>
       ${c.why ? `<p class="dim">${esc(c.why)}</p>` : ""}
-      ${c.goal ? `<p>${esc(c.goal)}</p>` : ""}
+      ${c.goal && !c.site ? `<p>${esc(c.goal)}</p>` : ""}
     </div>`).join("\n")}
   </div>
 </section>`
@@ -237,6 +229,8 @@ ${r.conditionsNotReached?.length ? `<div><h2>Conditions not reached</h2><ul>${sc
   .finding-card { padding: 0.8rem 0.95rem; border-radius: 9px; border: 1px solid var(--line); background: rgba(255,255,255,.02); }
   .finding-head { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
   .finding-title { font-weight: 600; }
+  .finding-card.good { border-left: 3px solid #2ea043; } .finding-card.bad { border-left: 3px solid #cf222e; }
+  .said p { margin: 0; font-size: 1.02rem; } .said .dim { margin-top: 0.6rem; font-size: 0.88rem; }
   .where { font-size: 0.82rem; margin-top: 0.25rem; }
   .ai { color: #c9d1d9; font-size: 0.9rem; margin-top: 0.35rem; }
   .journey-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.75rem; }
@@ -262,15 +256,15 @@ ${r.conditionsNotReached?.length ? `<div><h2>Conditions not reached</h2><ul>${sc
 </style>
 </head>
 <body>
-<h1>${esc(observationBadge(r))} <span class="dim">· ${esc(observationSummary(r))}</span></h1>
+<h1>${r.visit ? esc(r.headline) : `${esc(observationBadge(r))} <span class="dim">· ${esc(observationSummary(r))}</span>`}</h1>
 <div class="meta">${esc(label)}${r.captureContext ? ` · ${esc([r.captureContext.device, r.captureContext.viewport ? `${r.captureContext.viewport.width}×${r.captureContext.viewport.height}` : null].filter(Boolean).join(" "))}` : ""}</div>
-<div class="headline">${esc(r.headline)}</div>
+${r.visit ? "" : `<div class="headline">${esc(r.understanding || r.headline)}</div>`}
 ${r.credentialWarning ? `<div class="warning">${esc(r.credentialWarning)}</div>` : ""}
 
-<div class="stats">
+${r.visit ? visitHtml : `<div class="stats">
   <div class="stat"><strong>${shots.length || r.screensExplored || 0}</strong><small>Pages captured</small></div>
   <div class="stat"><strong>${broken.length}</strong><small>Broken items</small></div>
-  <div class="stat"><strong>${firstImpressions.length + polishAndAssistants.length}</strong><small>Usability &amp; taste notes</small></div>
+  <div class="stat"><strong>${polishAndAssistants.length}</strong><small>Notes</small></div>
   <div class="stat"><strong>${lint.length}</strong><small>CSS / a11y lint</small></div>
 </div>
 
@@ -280,13 +274,16 @@ ${r.credentialWarning ? `<div class="warning">${esc(r.credentialWarning)}</div>`
   ${brokenHtml}
 </section>
 
-${impressionsHtml}
 ${usabilityHtml}
-${journeysHtml}
+${r.publicPreview?.links?.length ? `<details class="drawer">
+  <summary>Navigation in the public HTML · ${esc(r.publicPreview.title)}</summary>
+  <p class="dim">These links appeared in the page source. Tapp did not open or test them.</p>
+  <ul>${r.publicPreview.links.map((link) => `<li>${esc(link.label)} <span class="dim">${esc(link.href)}</span></li>`).join("")}</ul>
+</details>` : ""}
+${journeysHtml}`}
 
 <section class="card">
-  <div class="eyebrow">Visual evidence</div>
-  <h2>Pages checked</h2>
+  <h2>${r.visit ? "Along the way" : "Pages checked"}</h2>
   <div class="grid">
     ${shotsHtml || "<p class='dim'>No screenshots captured.</p>"}
   </div>

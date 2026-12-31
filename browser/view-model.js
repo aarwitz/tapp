@@ -187,14 +187,19 @@ export function summarize(name, result = {}, { access = "" } = {}) {
   const report = result?.report || result;
   const gateOutcome = report?.gate?.outcome || (report?.gate?.failed === true ? "fail" : report?.gate ? "pass" : null);
   if (name === "audit") {
+    if (result.inconclusive) return {
+      tone: "caution", pill: result.publicPreview ? "Public text only" : "Limited access",
+      text: result.publicPreview
+        ? "The browser couldn’t open the page. To try a live visit, use a staging URL that allows automated browsers."
+        : result.observationLimits?.[0] || "Some pages could not be checked.",
+    };
     if (result.purpose === "explore") {
       const count = (result.suggestedCustomers || []).length;
       return {
         tone: "ready",
-        pill: `${count || 3} customer tests ready`,
-        text: count
-          ? `Read ${result.pagesAudited || 0} key page(s) and prepared ${count} customer test${count === 1 ? "" : "s"}. Press play on any customer in the window to watch them try your site.`
-          : `Read ${result.pagesAudited || 0} key page(s).`,
+        pill: count ? `${count} people who might visit` : "Read it",
+        // What tapp made of the site is beside this, above the people; it is not said twice.
+        text: count ? "Press play to send one of them in, or ask me anything about the site." : `Read ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"}.`,
       };
     }
     const issues = result.issueCount || 0;
@@ -248,25 +253,18 @@ export function summarize(name, result = {}, { access = "" } = {}) {
     if (runs.length && failedRuns.length === runs.length) {
       return {
         tone: "caution",
-        pill: "Customer test interrupted",
+        pill: "The visit was cut short",
         text: failedRuns[0]?.error || "The customer test stopped unexpectedly before finishing.",
       };
     }
     const counts = result?.report?.counts || {};
-    const bugs = counts.bugs || 0;
-    const friction = counts.friction || 0;
-    const taste = counts.taste || 0;
-    const pill = bugs ? `${bugs} broken · ${friction} friction · ${taste} growth` : friction ? `${friction} friction · ${taste} growth` : "✓ Customer test complete";
-    const summaryBase = runs.map((r) => r.summary || (r.isError && r.error ? `Error: ${r.error}` : "")).filter(Boolean).join("\n\n").slice(0, 2200)
-      || `Customer test finished — ${bugs} broken, ${friction} friction, ${taste} growth idea(s).`;
-    const layers = result?.report?.layers || {};
-    const highlights = [
-      ...(layers.bugs || []).slice(0, 3).map((item) => `- Broken: ${item.title}`),
-      ...(layers.friction || []).slice(0, 3).map((item) => `- Friction: ${item.title}`),
-      ...(layers.taste || []).slice(0, 3).map((item) => `- Growth idea: ${item.title}`),
-    ];
-    const summaryText = highlights.length ? `${summaryBase}\n\n${highlights.join("\n")}` : summaryBase;
-    return { tone: bugs || failedRuns.length ? "caution" : "ready", pill, text: summaryText };
+    const tests = (result?.suggestedTests || []).length;
+    const who = runs.length === 1 ? String(runs[0]?.name || "They").split(/[,(—]/)[0].trim() : `${runs.length} people`;
+    return {
+      tone: counts.bugs || failedRuns.length ? "caution" : "ready",
+      pill: `${who} ${runs.length === 1 ? "has" : "have"} left`,
+      text: tests ? `Their account is on the left, with ${tests === 1 ? "one thing" : `${tests} things`} worth keeping an eye on. Ask me anything about it.` : "Their account is on the left. Ask me anything about it.",
+    };
   }
   // A chat turn with the agent: what it said last, and how many turns it took. Never a verdict.
   if (name === "agent") {
@@ -488,6 +486,7 @@ export function latestAuditFor(audits = [], url = "") {
 // The audit's three counts in one short line, never one number: "1 issue · 2 to notice · 2 for assistants".
 export function auditCountsLine(audit) {
   if (!audit) return "";
+  if (audit.inconclusive) return audit.observationLimits?.[0] || "Limited access";
   const issues = audit.issueCount ?? (audit.issues || []).length;
   const noticed = audit.observationCount ?? (audit.observations || []).length;
   const assistants = audit.forAssistantsCount ?? (audit.forAssistants || []).length;

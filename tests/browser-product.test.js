@@ -101,7 +101,7 @@ test("browser product is a loopback, authenticated, CSRF-protected adapter over 
     assert.deepEqual(session.contract.repositorySources, ["local-path", "github"]);
     // Admin is declared so it can be opened at all (activateView refuses anything undeclared),
     // but it is shown only to an address listed in TAPP_ADMIN_EMAILS.
-    assert.deepEqual(session.contract.views.map((view) => view.id), ["overview", "runs", "findings", "coverage", "platforms", "admin"]);
+    assert.deepEqual(session.contract.views.map((view) => view.id), ["overview", "tests", "runs", "findings", "coverage", "platforms", "admin"]);
     assert.equal(session.contract.operations.includes("audit"), true);
     assert.equal(session.contract.operations.includes("ci-install"), false);
     const rejected = await fetch(`${product.origin}/api/operations/initialize`, { method: "POST", headers: { cookie, origin: product.origin, "content-type": "application/json" }, body: "{}" });
@@ -792,13 +792,15 @@ test("a kept journey is due for its daily check when its last result is older th
   const day = 24 * 60 * 60 * 1000;
   const now = Date.parse("2026-10-22T18:00:00Z");
   const journeys = [
-    { slug: "never", platform: "web", status: null },
-    { slug: "fresh", platform: "web", status: { passed: true, at: "2026-10-22T12:00:00Z" } },
-    { slug: "stale", platform: "web", status: { passed: false, at: "2026-10-21T12:00:00Z" } },
-    { slug: "ios", platform: "ios", status: null },
-    { slug: "reported", platform: "web", status: null, source: "reported" },
+    { slug: "never", on: true, platform: "web", status: null },
+    { slug: "fresh", on: true, platform: "web", status: { passed: true, at: "2026-10-22T12:00:00Z" } },
+    { slug: "stale", on: true, platform: "web", status: { passed: false, at: "2026-10-21T12:00:00Z" } },
+    { slug: "ios", on: true, platform: "ios", status: null },
+    { slug: "reported", on: true, platform: "web", status: null, source: "reported" },
+    { slug: "never-agreed", platform: "web", status: null },
+    { slug: "sends", on: true, allowSend: true, platform: "web", status: { passed: true, at: "2026-10-20T12:00:00Z" } },
   ];
-  assert.deepEqual(dueJourneys(journeys, { intervalMs: day, now }).map((j) => j.slug), ["never", "stale"], "never-run and day-old journeys are due; a fresh one, a non-web one and one that runs on somebody's own machine are not");
+  assert.deepEqual(dueJourneys(journeys, { intervalMs: day, now }).map((j) => j.slug), ["never", "stale"], "never-run and day-old journeys are due; a fresh one, a non-web one, one nobody switched on, one that sends something (weekly) and one that runs on somebody's own machine are not");
   // A check that fails, or a store that keeps reporting the same item as due, must not turn the
   // daily look into an hourly one: the scheduler remembers its own attempts.
   const ledger = new Map();

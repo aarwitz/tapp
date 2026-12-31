@@ -522,7 +522,7 @@ test("one route cannot mint unlimited states", async () => {
 // sign-in and booking flows were never discovered and the run reported seventeen controls it
 // "could not click" — while the site looked, from the outside, like a six-page brochure.
 test("an overlay is dismissed by its own way out, never by consenting", async () => {
-  const { chooseOverlayDismissal } = await import("../mcp-server/src/web-explorer.js");
+  const { chooseOverlayDismissal } = await import("../mcp-server/src/web-popups.js");
 
   // The real modal that prompted this.
   assert.equal(

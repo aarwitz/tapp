@@ -169,7 +169,7 @@ export function agentReadinessFindings(raw = []) {
     const base = { category: "agent", severity: "medium", selector: o.selector || null };
     switch (o.kind) {
       case "bot_check":
-        out.push({ ...base, severity: "high", type: "bot_check", title: `${o.vendor} stood in front of the page${o.title ? ` (“${o.title}”)` : ""} — an assistant acting for a customer meets the same wall, and nothing behind it was seen`, target: o.vendor });
+        out.push({ ...base, severity: "high", type: "bot_check", title: `${o.vendor} stood in front of the page${o.title ? ` (“${o.title}”)` : ""}. In tapp’s browser nothing behind it was seen.`, target: o.vendor });
         break;
       case "robots_keeps_out":
         out.push(o.everyone
@@ -206,5 +206,5 @@ export function agentReadinessFindings(raw = []) {
 export const ASSISTANT_SCOPE = Object.freeze({
   checked: "what an assistant acting for a customer meets: robots.txt rules aimed at assistants, a bot check in front of the page, schema.org data, controls that are not buttons or links (a <div> with a handler), form fields with no autocomplete hint, a way to reach the business from the homepage, pages that are empty until JavaScript runs",
   notChecked: "whether an assistant can finish a purchase, a booking or an enquiry — that needs clicks and a form submitted, which is `tapp explore` on an environment you own",
-  botChecks: (count) => `a bot check stood in front of ${count} page(s): what it covers was not seen by this audit, and is not seen by an assistant either`,
+  botChecks: (count) => `a bot check prevented tapp’s browser from seeing the content of ${count} page(s)`,
 });

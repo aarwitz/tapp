@@ -127,6 +127,6 @@ test("a remark is not counted as something broken in the report", () => {
     ].join("\n"));
     const html = fs.readFileSync(writeHtmlReport(dir, { report: buildQaReport(markers, { platform: "web" }) }), "utf8");
     assert.match(html, /<strong>1<\/strong><small>Broken items/);
-    assert.match(html, /<strong>2<\/strong><small>Usability/);
+    assert.match(html, /<strong>2<\/strong><small>Notes/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

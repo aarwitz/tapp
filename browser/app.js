@@ -29,7 +29,7 @@ const state = {
   csrf: "", session: null, project: null, audits: [], explores: [], activeJob: null, activeView: "overview",
   selectedTargetId: "", selectedRunId: "", live: { active:false }, transcript: [], transcriptSource: "", transcriptKind: "", activeOperation: "", engines: null, setup: null, setupCollapsed: null, deviceAuthPoll: null, connection: null, connectionLost: null, brands: [], landedOnBrands: false, frameTimer: null, pendingInput: null,
   chatCollapsed: false, shotScreens: new Set(), lastShotAt: 0, openActivities: new Set(), authMode: "signin",
-  stageMode: "device", reconHost: "", reconTotal: 4, reconNodes: [], reconDesigning: false, reconLook: null, reconStarted: 0, reconStep: "", reconStepAt: 0, reconTick: 0, reconTimer: null, readFolded: false, readWidth: 400, railOpen: false, pickerUrl: "", premiumOpen: false, premiumContext: null, schedules: [], chatBusy: false, visitReplay: null,
+  stageMode: "device", reconHost: "", reconTotal: 4, reconNodes: [], reconDesigning: false, reconLook: null, reconStarted: 0, reconStep: "", reconStepAt: 0, reconTick: 0, reconTimer: null, readFolded: false, readWidth: 400, railOpen: false, pickerUrl: "", premiumOpen: false, premiumContext: null, understanding: "", outcome: null, testBusy: null, testAnswers: {}, chatBusy: false, visitReplay: null,
 };
 {
   // The runtime hands this page its address and secret in the fragment; keep them here, and take
@@ -198,7 +198,7 @@ function planPill(plan) {
   if (!plan || plan.kind === "owner" || plan.tier === "owner") return "";
   if (plan.tier === "premium") return `<span class="journey-status passing" title="Premium · up to 10 parallel customers">Premium</span>`;
   if (plan.tier === "pro" || plan.kind === "paid") return `<span class="journey-status passing" title="Pro plan">Pro</span>`;
-  if (plan.kind === "lapsed") return `<span class="journey-status failing" title="Saved checks still re-run free — upgrade to Pro or Premium for more AI customer tests">Free · upgrade</span>`;
+  if (plan.kind === "lapsed") return `<span class="journey-status failing" title="Your tests are paused. Upgrade to have them checked every day again">Free · upgrade</span>`;
   const left = Math.max(0, Number(plan.explorationsLimit ?? 1) - Number(plan.explorationsUsed ?? 0));
   return `<span class="journey-status ${left > 0 ? "passing" : "never"}" title="Free plan: 1 AI customer test + unlimited free check re-runs">${left > 0 ? `Free · ${left} test left` : "Free · checks unlimited"}</span>`;
 }
@@ -220,7 +220,7 @@ function setAuthMode(mode = "signin", { titleText = "", subText = "" } = {}) {
   if (title) title.textContent = titleText || (isRegister ? "Create your tapp account" : "Sign in to tapp");
   if (sub) sub.textContent = subText || (isRegister
     ? "Includes 1 free customer test — plus unlimited free re-runs of every check it saves."
-    : "Welcome back. Pick up your customer tests and saved checks.");
+    : "Welcome back. Pick up where you left off.");
   if (pw) {
     pw.autocomplete = isRegister ? "new-password" : "current-password";
     pw.placeholder = isRegister ? "Create a password (6+ characters)" : "Enter your password";
@@ -397,7 +397,6 @@ function applyAccessMode() {
   renderPlatforms();
   renderStudioLink();
   renderSetup();
-  $("#alerts-panel")?.classList.toggle("hidden", session.access === "anonymous");
   renderChatPrompt();
   if (session.access !== "anonymous" && session.access !== "account") return;
   const signedIn = session.access === "account";
@@ -560,105 +559,179 @@ function renderAdmin() {
 // which host it points at and when it last delivered, never the URL — anyone holding it can post
 // into that channel.
 async function loadAlerts() {
-  if (state.session?.access !== "account" && state.session?.mode !== "local") { state.alerts = null; state.schedules = []; return; }
-  const [alerts, sched] = await Promise.all([
-    state.session?.access === "account" ? api("/api/alerts").catch(() => null) : Promise.resolve(null),
-    api("/api/schedules").catch(() => ({ schedules: [] })),
-  ]);
-  state.alerts = alerts;
-  state.schedules = Array.isArray(sched?.schedules) ? sched.schedules : [];
+  state.alerts = state.session?.access === "account" ? await api("/api/alerts").catch(() => null) : null;
 }
 
-function renderSchedules() {
-  const listEl = $("#schedules-list");
-  const datalist = $("#schedule-suggestions");
-  const journeys = state.journeys || [];
-  if (datalist) {
-    const opts = new Map();
-    for (const j of journeys) opts.set(`flow:${j.slug}`, `Saved check (free): ${j.name}`);
-    for (const a of state.audits || []) if (a.url) opts.set(a.url, a.url);
-    for (const e of state.explores || []) if (e.target && /^https?:\/\//i.test(e.target)) opts.set(e.target, e.target);
-    datalist.innerHTML = [...opts.entries()].map(([val, label]) => `<option value="${esc(val)}">${esc(label)}</option>`).join("");
-  }
-  if (listEl) {
-    const rows = state.schedules || [];
-    listEl.innerHTML = rows.map((s) => `<div class="schedule-row">
-      <div>
-        <strong>${esc(s.name || s.url || s.journeySlug)}</strong>
-        <small>${s.journeySlug ? "Saved check (free) · " : ""}${s.url ? `${esc(s.url)} · ` : ""}next run ${esc(compactDate(s.nextRunAt))}</small>
-      </div>
-      <span class="schedule-freq">${esc(s.frequency || "daily")}</span>
-      <span class="schedule-actions">
-        ${s.journeySlug ? `<button class="quiet" type="button" data-run-journey="${esc(s.journeySlug)}">▶ Re-run</button>` : (s.url ? `<button class="quiet" type="button" data-schedule-run-url="${esc(s.url)}">▶ Run</button>` : "")}
-        <button class="quiet" type="button" data-delete-schedule="${esc(s.id)}">Remove</button>
-      </span>
-    </div>`).join("");
-  }
-  const checksSection = $("#saved-checks-section");
-  const checksList = $("#saved-checks-list");
-  if (checksSection && checksList) {
-    const runnable = journeys.filter((j) => j.source !== "reported");
-    checksSection.classList.toggle("hidden", !runnable.length);
-    checksList.innerHTML = runnable.map((j) => {
-      const yamlHref = apiRoute(`/api/journeys/${encodeURIComponent(j.slug)}/yaml`);
-      const lastLabel = j.status ? (j.status.passed ? `passed ${compactDate(j.status.at)}` : `failed ${compactDate(j.status.at)}`) : "ready to re-run";
-      const statusBadge = j.status ? `<span class="journey-status ${j.status.passed ? "passing" : "failing"}">${j.status.passed ? "Passing" : "Failed"}</span>` : "";
-      return `<div class="saved-check-row">
-        <div>
-          <strong>${esc(j.name)} ${statusBadge}</strong>
-          <small>${j.steps || 0} steps${j.url ? ` · ${esc(j.url)}` : ""} · ${esc(lastLabel)}</small>
-        </div>
-        <span class="saved-check-actions">
-          <button class="quiet" type="button" data-run-journey="${esc(j.slug)}">▶ Re-run (free)</button>
-          <button class="quiet" type="button" data-schedule-weekly-flow="${esc(j.slug)}">🗓️ Weekly</button>
-          <a class="saved-check-link" href="${esc(yamlHref)}" download="${esc(j.slug)}.yml" title="Download Playwright Flow YAML">YAML</a>
-          ${j.source === "kept" ? `<button class="quiet" type="button" data-forget-journey="${esc(j.slug)}">Remove</button>` : ""}
-        </span>
-      </div>`;
-    }).join("");
-  }
+// ---- Tests: what the owner said yes to, and how each is doing ----------------------------------
+const siteOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return ""; } };
+
+// Whether switching a test on means it is really checked by itself: only the hosted Studio is always
+// running, and only while the account's plan lasts. Anywhere else the page must not say "every day".
+const checksThemselves = () => state.session?.access === "account" && state.session?.plan?.allowed !== false;
+const howOften = (test) => (checksThemselves() ? `every ${test.allowSend ? "week" : "day"}` : state.session?.access === "account" ? "paused, your trial has ended" : "runs when you press Run now");
+
+function testState(test) {
+  if (state.testBusy?.key === `run:${test.slug}` || state.testBusy?.key === `start:${test.slug}`) return { tone: "busy", text: state.testBusy.text || "Running…" };
+  if (test.source === "kept" && !test.on) return { tone: "off", text: test.needsKind === "permission_to_send" ? "Off · it sends something for real, so it needs your yes" : "Off" };
+  if (!test.status) return { tone: "off", text: "Not run yet" };
+  if (test.status.passed) return { tone: "good", text: `Working · ${compactDate(test.status.at)}` };
+  return { tone: "bad", text: `Broken since ${compactDate(test.status.since || test.status.at)}` };
 }
 
-async function addSchedule(rawTarget, frequency = "daily") {
-  const value = String(rawTarget || "").trim();
-  if (!value) { toast("Enter a website URL or choose a saved check.", true); return; }
-  const isFlow = value.startsWith("flow:");
-  const journeySlug = isFlow ? value.slice(5) : "";
-  const matchedJourney = journeySlug ? (state.journeys || []).find((j) => j.slug === journeySlug) : null;
-  const payload = isFlow
-    ? { journeySlug, name: matchedJourney?.name || journeySlug, url: matchedJourney?.url || "", frequency }
-    : { url: value, frequency };
+// The proof: what was on the screen when it failed, beside the same moment when it last worked.
+function failureHtml(failure, id) {
+  if (!failure) return "";
+  const picture = (file, label) => (file && id ? `<figure><a href="${esc(captureUrl(id, file))}" target="_blank" rel="noreferrer"><img loading="lazy" src="${esc(captureUrl(id, file))}" alt="${esc(label)}"></a><figcaption>${esc(label)}</figcaption></figure>` : "");
+  const pictures = picture(failure.worked, "When it worked") + picture(failure.moment, "Now");
+  return `<div class="test-failure"><p>${failure.doing ? `<b>${esc(failure.doing)}.</b> ` : ""}${esc(failure.text || "")}</p>${pictures ? `<div class="moments-pair">${pictures}</div>` : ""}</div>`;
+}
+
+// Pressing it is the owner's yes, so it says what they are saying yes to.
+const turnOnLabel = (test) => (test.needsKind === "permission_to_send" ? "Allow and turn on" : test.needsKind === "test_payment" ? "It's in test mode, turn on" : test.needsKind && test.needsKind !== "test_account" ? "That's ready, turn on" : "Turn on");
+
+function testRowHtml(test) {
+  const now = testState(test);
+  const broken = now.tone === "bad";
+  const history = (test.status?.history || []).slice(-14);
+  const own = test.source === "kept";
+  const busy = !!state.testBusy;
+  return `<article class="test-row ${now.tone}">
+    <span class="test-dot" aria-hidden="true"></span>
+    <div class="test-main">
+      <strong>${esc(test.name)}</strong>
+      ${test.why ? `<p>${esc(test.why)}</p>` : ""}
+      <small>${esc(now.text)}${test.source === "reported" ? ` · runs on ${esc(test.machine || "your machine")}` : own && test.on ? ` · ${howOften(test)}` : ""}</small>
+      ${broken && test.source !== "reported" ? failureHtml(test.status.failure, test.status.captureId) : ""}
+    </div>
+    ${history.length > 1 && now.tone !== "off" ? `<span class="test-history" title="The last ${history.length} runs">${history.map((ok) => `<i class="${ok ? "ok" : "no"}"></i>`).join("")}</span>` : "<span></span>"}
+    <span class="test-actions">
+      ${test.source === "reported" ? "" : own && !test.on ? `<button class="secondary" type="button" data-start-test="${esc(test.slug)}" ${test.needsKind && test.needsKind !== "test_account" ? "data-allow" : ""} ${busy ? "disabled" : ""}>${turnOnLabel(test)}</button>` : `<button class="quiet" type="button" data-run-journey="${esc(test.slug)}" ${busy ? "disabled" : ""}>Run now</button>`}
+      ${own && test.on ? `<button class="quiet" type="button" data-stop-test="${esc(test.slug)}">Turn off</button>` : ""}
+      ${(own && !test.on) || test.source === "reported" ? `<button class="quiet" type="button" data-forget-journey="${esc(test.slug)}">Remove</button>` : ""}
+    </span>
+  </article>`;
+}
+
+function renderTests() {
+  const node = $("#tests-list");
+  if (!node) return;
+  const tests = state.journeys || [];
+  const running = tests.filter((test) => test.source !== "kept" || test.on);
+  setCount("#test-count", running.length);
+  $("#test-count")?.classList.toggle("bad", running.some((test) => test.status && !test.status.passed));
+  const note = $("#tests-note");
+  if (note) note.textContent = running.length ? "" : "Nothing is being checked yet. Send someone through your site, and tapp will suggest what is worth keeping an eye on.";
+  const groups = new Map();
+  for (const test of tests) { const key = siteOf(test.url) || test.group || ""; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(test); }
+  const rank = (test) => ({ bad: 0, busy: 1, good: 1, off: 2 }[testState(test).tone]);
+  node.innerHTML = [...groups.entries()].map(([site, list]) => `<section class="test-group">${site ? `<h2>${esc(site)}</h2>` : ""}${list.sort((a, b) => rank(a) - rank(b)).map(testRowHtml).join("")}</section>`).join("");
+}
+
+// One suggestion, in the owner's words: what it makes sure of, why, and what it needs from them.
+function suggestedTestHtml(test, capture) {
+  const key = `start:${capture}:${test.index}`;
+  const busy = state.testBusy?.key === key;
+  const already = (state.journeys || []).find((item) => item.on && item.slug === test.slug);
+  const done = already ? { on: true, every: already.allowSend ? "week" : "day" } : state.testAnswers?.[key];
+  const foot = busy ? `<p class="suggest-state"><i class="spinner"></i>${esc(state.testBusy.text || "Trying it…")}</p>`
+    : done?.on ? `<p class="suggest-state good">✓ On${checksThemselves() ? `. Checked every ${esc(done.every || "day")}` : ""}. <button type="button" class="linklike" data-view="tests">See tests</button></p>`
+    : `${done ? `<p class="suggest-state">Tried it, and it did not hold up, so it is not on.</p>${failureHtml(done.failure, done.capture?.id)}` : ""}
+      <form data-suggested-test="${esc(capture)}" data-index="${test.index}">
+        ${test.needsKind === "test_account" ? `<input name="email" type="text" placeholder="Test account email" autocomplete="off" required><input name="password" type="password" placeholder="Password" autocomplete="new-password" required>` : ""}
+        <button class="${done ? "quiet" : "primary"}" type="submit" ${state.testBusy ? "disabled" : ""}>${done ? "Try again" : turnOnLabel(test)}</button>
+      </form>`;
+  return `<article class="suggest-card">
+    <strong>${esc(test.name)}</strong>
+    <p>${esc(test.why)}</p>
+    ${test.needs ? `<p class="suggest-needs">Needs: ${esc(test.needs)}</p>` : ""}
+    <details><summary>What it does</summary><ol>${(test.steps || []).map((step) => `<li>${esc(step)}</li>`).join("")}</ol></details>
+    ${foot}
+  </article>`;
+}
+
+// A visit, told: what they said, what mattered with the picture of that moment, what to watch.
+function outcomeHtml({ capture, people, notes, tests }) {
+  const note = (item) => `<article class="moment ${item.tone}">
+    ${item.shot ? `<a href="${esc(captureUrl(capture, item.shot))}" target="_blank" rel="noreferrer"><img loading="lazy" src="${esc(captureUrl(capture, item.shot))}" alt="The screen at that moment"></a>` : ""}
+    <div><strong>${esc(item.title)}</strong>${item.detail ? `<p>${esc(item.detail)}</p>` : ""}${item.recommendation ? `<p class="moment-help">${esc(item.recommendation)}</p>` : ""}</div>
+  </article>`;
+  const section = (title, items) => (items.length ? `<section><h3>${title}</h3>${items.map(note).join("")}</section>` : "");
+  const of = (tone) => notes.filter((item) => item.tone === tone);
+  return `${people.filter((person) => person.summary).map((person) => `<blockquote class="said"><p>${esc(person.summary)}</p>${people.length > 1 ? `<footer>${person.avatarUrl ? `<img src="${esc(person.avatarUrl)}" alt="">` : ""}${esc(person.name)}</footer>` : ""}</blockquote>`).join("")}
+    ${section("Not working", of("bad"))}
+    ${section("What put them off", of("off"))}
+    ${section("What won them over", of("good"))}
+    ${tests.length ? `<section><h3>Worth keeping an eye on</h3><div class="suggest-grid">${tests.map((test) => suggestedTestHtml(test, capture)).join("")}</div></section>` : ""}`;
+}
+
+function outcomeFromResult(result, people) {
+  const report = result.report || {};
+  const tag = (list, tone) => (list || []).map((item) => ({ ...item, tone }));
+  return {
+    capture: result.capture?.id || "",
+    people: (result.runs || []).map((run, i) => ({ name: run.name || people[i]?.name || "", avatarUrl: people[i] ? resolveCustomerPhoto(people[i].avatarUrl, `${people[i].name} ${people[i].id}`, i) : "", summary: run.isError ? "" : run.summary || "" })),
+    notes: [...tag(report.bugs, "bad"), ...tag(report.friction, "off"), ...tag(report.taste, "off"), ...tag(report.worked, "good")],
+    tests: result.suggestedTests || [],
+  };
+}
+
+function outcomeFromReport(id, report) {
+  return {
+    capture: id,
+    people: [{ name: report.visit?.who || "", avatarUrl: "", summary: report.summary || "" }],
+    notes: [...(report.findings || []).map((item) => ({ ...item, tone: "bad" })), ...(report.visit?.notes || []).map((item) => ({ ...item, tone: item.good ? "good" : "off" }))],
+    tests: report.suggestedTests || [],
+  };
+}
+
+function renderOutcome() {
+  const node = $("#outcome-stage");
+  if (!node || !state.outcome) return;
+  const replay = state.visitReplay;
+  node.innerHTML = `<div class="outcome-head"><h2>${state.outcome.people.length === 1 && state.outcome.people[0].avatarUrl ? `<img src="${esc(state.outcome.people[0].avatarUrl)}" alt="">` : ""}${esc(state.outcome.title)}</h2><div class="button-row">
+      ${replay?.recordingUrl ? '<button type="button" class="secondary" data-watch-again>▶ Watch it again</button>' : ""}
+      ${state.suggestedCustomers?.length ? '<button type="button" class="quiet" data-back-to-journeys>Send someone else</button>' : ""}
+    </div></div>${outcomeHtml(state.outcome)}`;
+}
+
+function renderTestSurfaces() {
+  renderTests();
+  if (state.outcome) renderOutcome();
+  const run = selectedRun();
+  if (state.activeView === "runs" && run?.explore?.report?.visit) renderRunDetail(run);
+}
+
+// Switching a test on: tapp tries it several times first, and says so if it does not hold up.
+async function startTest(key, body) {
+  if (state.testBusy || state.activeJob) { toast("One thing at a time. Something is still running.", true); return; }
+  state.testBusy = { key, text: "Trying it…" };
+  renderTestSurfaces();
   try {
-    const res = await api("/api/schedules", { method: "POST", body: JSON.stringify(payload) });
-    state.schedules = res.schedules || [];
-    const input = $("#schedule-target");
-    if (input) input.value = "";
-    renderSchedules();
-    toast(`Scheduled ${frequency} checks.`);
+    const result = await runOperation("start-test", body, { quiet: true });
+    state.testAnswers = { ...state.testAnswers, [key]: result };
+    if (result.on) toast(`On: ${result.name}`);
+    else if (body.slug) toast(`Not switched on. ${result.failure?.text || ""}`, true);
   } catch (error) { toast(error.message, true); }
+  state.testBusy = null;
+  await loadJourneys();
+  renderTestSurfaces();
 }
 
-async function deleteSchedule(id) {
-  try {
-    const res = await api(`/api/schedules/${encodeURIComponent(id)}`, { method: "DELETE" });
-    state.schedules = res.schedules || [];
-    renderSchedules();
-    toast("Schedule removed.");
-  } catch (error) { toast(error.message, true); }
+async function stopTest(slug) {
+  await api(`/api/journeys/${encodeURIComponent(slug)}/off`, { method: "POST", body: "{}" });
+  await loadJourneys(); renderTests();
 }
 
 function renderAlerts() {
-  renderSchedules();
   const node = $("#alerts-body");
   if (!node) return;
   const alerts = state.alerts;
-  const delivery = alerts?.lastDelivery;
-  const last = delivery
-    ? `<p class="muted">Last post: ${esc(compactDate(delivery.at))} · ${esc(delivery.journey || "")} · ${delivery.delivered ? "delivered" : `not delivered — ${esc(delivery.reason || "")}`}</p>`
-    : "";
-  node.innerHTML = alerts?.configured
-    ? `<div class="actor-row"><span><strong>Posting to ${esc(alerts.host)}</strong><br><small>set ${esc(compactDate(alerts.updatedAt))}</small></span><span></span><span class="journey-actions"><button class="quiet" type="button" data-alert-test>Send a test</button><button class="quiet" type="button" data-alert-clear>Stop</button></span></div>${last}`
-    : `<form id="alerts-form" class="signin-row"><input id="alert-webhook" type="url" placeholder="Slack or Discord webhook URL (optional)…" required><button class="secondary" type="submit">Save webhook</button></form>${last}`;
+  $("#alerts-panel")?.classList.toggle("hidden", !alerts);
+  if (!alerts) return;
+  const slack = alerts.configured
+    ? `<div class="tell-row"><span>Post to ${esc(alerts.host)}</span><span class="button-row"><button class="quiet" type="button" data-alert-test>Send a test</button><button class="quiet" type="button" data-alert-clear>Stop</button></span></div>`
+    : `<form id="alerts-form" class="tell-row"><input id="alert-webhook" type="url" placeholder="Slack or Discord webhook address" required><button class="quiet" type="submit">Add</button></form>`;
+  node.innerHTML = `${alerts.email?.available ? `<label class="tell-row"><span>Email ${esc(state.session?.email || "me")}</span><input type="checkbox" data-alert-email ${alerts.email.on ? "checked" : ""}></label>` : ""}${slack}`;
 }
 
 async function saveAlerts(webhook) {
@@ -709,15 +782,18 @@ async function forgetActor(host, actor) {
 
 // Someone who already owns journeys comes back to check on them, not to start something new —
 // and the prompt screen is the whole page until a run happens. Give them the way in.
+// The way back in from the front page, for somebody who already has something here. What is
+// broken is said first.
 function renderOwnedLink() {
   const slot = $("#owned-link");
   if (!slot) return;
-  const journeys = state.journeys?.length || 0;
-  const brands = state.brands?.length || 0;
-  const show = (state.session?.access === "account" || state.session?.mode === "local") && (journeys > 0 || brands > 0);
+  const tests = state.journeys || [];
+  const broken = tests.filter((test) => (test.source !== "kept" || test.on) && test.status && !test.status.passed).length;
+  const seen = tests.length || state.brands?.length || allRuns().length;
+  const show = (state.session?.access === "account" || state.session?.mode === "local") && seen > 0;
   slot.classList.toggle("hidden", !show);
-  const parts = [brands ? `${brands} brand${brands === 1 ? "" : "s"}` : "", journeys ? `${journeys} journey${journeys === 1 ? "" : "s"}` : ""].filter(Boolean);
-  if (show) slot.innerHTML = `<button type="button" class="quiet" data-open-owned>You have ${parts.join(" and ")} — see how they are doing →</button>`;
+  const opens = tests.length ? "tests" : "runs";
+  if (show) slot.innerHTML = `<button type="button" class="quiet ${broken ? "bad" : ""}" data-open-owned="${opens}">${broken ? `${broken} test${broken === 1 ? " is" : "s are"} not working` : opens === "tests" ? "Your tests" : "Your visits"} →</button>`;
 }
 
 function startPromptPlaceholderCycle(input) {
@@ -751,6 +827,7 @@ function showPrompt() {
   $("#self-host-panel")?.classList.add("hidden");
   $("#source-onboarding").classList.remove("hidden");
   $("#product-shell").classList.add("hidden");
+  state.activeView = "overview"; // whatever view was open is behind them now
   setTimeout(() => $("#prompt-input")?.focus(), 50);
 }
 
@@ -831,26 +908,18 @@ function renderVisitActionBar() {
   const bar = $("#visit-action-bar");
   if (!bar) return;
   const info = state.visitReplay;
-  if (!info || (!info.recordingUrl && !info.savedFlow && !info.reportUrl)) {
+  if (!info || (!info.recordingUrl && !info.reportUrl)) {
     bar.innerHTML = "";
     bar.classList.add("hidden");
     return;
   }
   const parts = [];
   if (info.recordingUrl) {
-    const label = info.playing ? "⏹ Final screen" : (info.playedOnce ? "↺ Replay video" : "▶ Replay video");
+    const label = info.playing ? "⏹ Final screen" : (info.playedOnce ? "↺ Watch it again" : "▶ Watch it again");
     parts.push(`<button type="button" class="visit-action-btn ${info.playing ? "playing" : "primary"}" data-toggle-replay>${label}</button>`);
     parts.push(`<a class="visit-action-link" href="${esc(info.recordingUrl)}" download="${esc(info.recordingName || "customer-test.mp4")}">⬇ Download</a>`);
   }
-  if (info.savedFlow?.slug) {
-    if (parts.length) parts.push(`<span class="visit-action-sep" aria-hidden="true"></span>`);
-    parts.push(`<button type="button" class="visit-action-btn" data-run-journey="${esc(info.savedFlow.slug)}">🔁 Re-run check (free)</button>`);
-    parts.push(`<button type="button" class="visit-action-btn" data-schedule-weekly-flow="${esc(info.savedFlow.slug)}">🗓️ Schedule weekly</button>`);
-    parts.push(`<a class="visit-action-link subtle" href="${esc(apiRoute(`/api/journeys/${encodeURIComponent(info.savedFlow.slug)}/yaml`))}" download="${esc(info.savedFlow.slug)}.yml" title="Download deterministic Playwright Flow YAML">YAML</a>`);
-  } else if (info.url) {
-    if (parts.length) parts.push(`<span class="visit-action-sep" aria-hidden="true"></span>`);
-    parts.push(`<button type="button" class="visit-action-btn" data-schedule-weekly-url="${esc(info.url)}">🗓️ Schedule weekly</button>`);
-  }
+  if (state.outcome) parts.push('<button type="button" class="visit-action-btn" data-show-outcome>What they said →</button>');
   if (info.reportUrl) {
     parts.push(`<a class="visit-action-link subtle" href="${esc(info.reportUrl)}" target="_blank" rel="noreferrer">📄 Report</a>`);
   }
@@ -891,11 +960,13 @@ function setStageMode(mode = "device") {
   state.stageMode = mode;
   $("#recon-stage")?.classList.toggle("hidden", mode !== "recon");
   $("#customer-picker-stage")?.classList.toggle("hidden", mode !== "picker");
+  $("#outcome-stage")?.classList.toggle("hidden", mode !== "outcome");
   document.querySelector(".device-stage")?.classList.toggle("hidden", mode !== "device");
   // Reading a site, choosing a customer and running their test are one conversation: the chat stays
   // docked as the same resizable right-hand panel through all three (syncReading).
   if (mode === "device") { state.readFolded = false; setChatCollapsed(false); }
-  if (mode !== "device") { hideLiveCursor(); resetVisitActionBar(); }
+  if (mode !== "device") hideLiveCursor();
+  if (!["device", "outcome"].includes(mode)) { resetVisitActionBar(); state.outcome = null; }
   syncReading();
 }
 
@@ -944,7 +1015,7 @@ function updateReconFromJob(job) {
   renderReconStage();
 }
 
-const RECON_LEAD = "tapp opens a few pages the way a first-time visitor would and writes down what it makes of each. Then it picks customers to try the site.";
+const RECON_LEAD = "Working out what this is and who comes here.";
 
 // The page tapp is on before it is done with it, as tapp reports it: opening, seen, its controls,
 // its links. Null once that page is in the list as read.
@@ -970,8 +1041,10 @@ function reconDoing(it) {
   const look = reconOpening();
   if (!look) return "";
   if (look.step === "open") return `Opening ${it}`;
+  if (look.step === "verification") return "Waiting for the site’s browser check";
+  if (look.step === "preview") return "Checking for public page text";
   if (look.step === "links") return `Checking links · ${look.done} of ${look.total}`;
-  if (look.step === "problems") return "Looking for anything broken or hard to read";
+  if (look.step === "problems") return "Checking for broken or unfinished parts";
   if (look.step === "pictures") return "Taking pictures for the report";
   return look.count ? `Looking at ${look.count} links and buttons` : `Looking at ${it}`;
 }
@@ -1166,7 +1239,7 @@ function showReconShot(shot) {
 const READ_WIDTH = { base: 400, min: 240, view: 300, fold: 170 };
 
 function isReading() { return state.stageMode === "recon" && state.activeView === "overview"; }
-function isDocked() { return ["recon", "picker", "device"].includes(state.stageMode) && state.activeView === "overview"; }
+function isDocked() { return ["recon", "picker", "device", "outcome"].includes(state.stageMode) && state.activeView === "overview"; }
 
 function syncReading() {
   const shell = $("#product-shell");
@@ -1295,22 +1368,22 @@ function renderCustomerPickerStage() {
     const deviceLabel = /iphone|mobile|phone/i.test(String(c.device || "")) ? "iPhone" : "Desktop";
     const avatarSrc = resolveCustomerPhoto(c.avatarUrl, `${c.name || ""} ${c.id || ""}`, idx);
     const accent = c.accent || ["#60a5fa", "#2dd4bf", "#c084fc"][idx % 3];
-    const desc = c.goal || c.why || "";
+    const desc = c.why || c.goal || "";
     return `<article class="picker-card" style="--card-accent:${esc(accent)}">
       <div class="picker-avatar"><img src="${esc(avatarSrc)}" alt="${esc(c.name)}"></div>
       <div class="picker-body">
         <div class="picker-name-row"><strong>${esc(c.name)}</strong><span class="picker-device">${esc(deviceLabel)}</span></div>
         <p>${esc(desc)}</p>
       </div>
-      <button type="button" class="picker-play" data-watch-customer="${idx}" data-watch-url="${esc(url)}" aria-label="Start ${esc(c.name)}" title="Watch customer test">${playIcon}</button>
+      <button type="button" class="picker-play" data-watch-customer="${idx}" data-watch-url="${esc(url)}" aria-label="Start ${esc(c.name)}" title="Send them in">${playIcon}</button>
     </article>`;
   }).join("");
 
   const customCard = `<article class="picker-card custom-card" data-open-premium="custom" data-premium-url="${esc(url)}" role="button" tabindex="0">
     <div class="picker-custom-icon" aria-hidden="true">＋</div>
     <div class="picker-body">
-      <div class="picker-name-row"><strong>Describe your own customer</strong><span class="picker-premium-tag">Premium</span></div>
-      <p>Type any visitor, device, or goal in plain English — tapp will run their exact test.</p>
+      <div class="picker-name-row"><strong>Someone you have in mind</strong><span class="picker-premium-tag">Premium</span></div>
+      <p>Say who they are and what they came for.</p>
     </div>
     <button type="button" class="picker-play locked" data-open-premium="custom" data-premium-url="${esc(url)}" aria-label="Custom customer (Premium)" title="Unlock with Premium">${lockIcon}</button>
   </article>`;
@@ -1318,12 +1391,11 @@ function renderCustomerPickerStage() {
   hostEl.innerHTML = `
     <div class="picker-head">
       <div>
-        <p class="eyebrow">Ready to watch</p>
-        <h2>Who should try ${esc(host)} first?</h2>
-        <p>Press play on any customer to watch them click through your site live.</p>
+        <h2>Who should visit ${esc(host)}?</h2>
+        ${state.understanding ? `<p class="picker-understanding">${esc(state.understanding)}</p>` : ""}
       </div>
       <button type="button" class="picker-run-all" data-open-premium="parallel" data-premium-url="${esc(url)}">
-        <span>⚡ Run all ${customers.length} at once</span>
+        <span>Send all ${customers.length}</span>
         <span class="picker-premium-tag">Premium</span>
       </button>
     </div>
@@ -1475,16 +1547,6 @@ function allRuns() {
   const explores = (state.explores || []).map((run) => ({ id:run.id, createdAt:run.createdAt, kind:"explore", explore:run }));
   const audits = (state.audits || []).map((audit) => ({ id:audit.id, createdAt:audit.createdAt, kind:"audit", audit }));
   return [...gates, ...explores, ...audits].sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
-}
-
-// The journeys the open repository has committed under .tapp/flows/. This is the thing a
-// person owns; the engine has listed them all along and the Studio never showed them.
-// The journeys this person owns, with how the last replay went. A repository's committed flows
-// come grouped by folder; kept journeys (from a run that got somewhere) are flat. Both replay
-// the same way and both show the same status pill.
-function journeyStatus(status) {
-  if (!status) return '<span class="journey-status never">never run</span>';
-  return `<span class="journey-status ${status.passed ? "passing" : "failing"}">${status.passed ? "passing" : "failing"} · ${esc(compactDate(status.at))}</span>`;
 }
 
 // The link from this machine to an account on a hosted Studio (ADR-0011 §4). Local only.
@@ -1678,7 +1740,7 @@ async function openBrand(slug) {
   state.brand = brand; state.brandOffer = null; state.customerReport = null;
   const existingAudit = brand.url ? latestAuditFor(state.audits, brand.url) : null;
   state.suggestedCustomers = Array.isArray(existingAudit?.suggestedCustomers) ? existingAudit.suggestedCustomers : [];
-  state.firstImpressions = Array.isArray(existingAudit?.firstImpressions) ? existingAudit.firstImpressions : [];
+  state.understanding = String(existingAudit?.understanding || "");
   state.promptRun = true; state.promptPlatform = "web";
   showProduct(); activateView("overview"); renderDeviceChrome(); renderChat();
   document.querySelector(".device-stage")?.classList.add("hidden");
@@ -1688,56 +1750,29 @@ async function openBrand(slug) {
   renderBrand();
 }
 
-function renderJourneys() {
-  renderSchedules();
-  const node = $("#journeys-list");
-  if (!node) return;
-  const journeys = state.journeys || [];
-  setCount("#journey-count", journeys.length);
-  const note = $("#journeys-note");
-  if (note) note.textContent = journeys.some((j) => j.source === "repo")
-    ? "Committed under .tapp/flows/. Each replays exactly as written — no model, no key — and is what the release gate guards."
-    : state.session?.access === "account"
-      ? "Each replays exactly as written — no model, no key. Keep one from any run that got somewhere. tapp re-runs every kept journey daily and shows the result here."
-      : "Each replays exactly as written — no model, no key. Keep one from any run that got somewhere; run it any time to prove it still works.";
-  if (!journeys.length) { node.innerHTML = '<div class="empty">No journeys yet. Explore a site — when a run gets somewhere, tapp offers to keep it.</div>'; return; }
-  const groups = new Map();
-  for (const journey of journeys) { const key = journey.group || ""; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(journey); }
-  // A reported journey ran on the owner's own machine: it is listed with where, and cannot be
-  // run from here — the cloud has no flow for it, only the result (ADR-0011 §4).
-  const row = (j) => `<div class="journey-row"><span class="journey-platform ${esc(j.platform || "web")}">${esc(j.platform || "web")}</span><span class="journey-name">${esc(j.name)}<br><small>${j.steps || 0} steps · ${journeyStatus(j.status)}${j.source === "reported" ? ` · runs on ${esc(j.machine || "your machine")}` : ""}</small></span><span></span><span class="journey-actions">${j.source === "reported" ? "" : `<button class="quiet" data-run-journey="${esc(j.slug)}" title="Replay this journey">▶ Run</button>`}${j.source === "kept" || j.source === "reported" ? `<button class="quiet" data-forget-journey="${esc(j.slug)}" title="Forget this journey">Forget</button>` : ""}</span></div>`;
-  node.innerHTML = [...groups.entries()].sort(([a], [b]) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b))).map(([group, items]) =>
-    group === ""
-      ? items.map(row).join("")
-      : `<details class="journey-group"${items.length <= 8 ? " open" : ""}><summary><span class="journey-group-name">${esc(group)}/</span><span class="journey-steps">${items.length}</span></summary>${items.map(row).join("")}</details>`
-  ).join("");
-}
-
 async function loadJourneys() {
   if (!state.session || state.session.access === "anonymous") { state.journeys = []; return; }
   state.journeys = (await api("/api/journeys").catch(() => ({ journeys: [] }))).journeys || [];
 }
 
 async function runJourney(slug) {
+  if (state.testBusy || state.activeJob) { toast("One thing at a time. Something is still running.", true); return; }
   const name = String(slug).replace(/^\.tapp\/flows\//, "").replace(/\.ya?ml$/i, "");
-  const known = (state.journeys || []).find((j) => j.slug === name);
-  state.promptRun = true; state.promptPlatform = "web";
-  resetVisitActionBar();
-  showProduct(); activateView("overview"); setStageMode("device"); renderDeviceChrome(); renderChat();
-  setHeading(known?.name || name, "Re-running saved check for free — exact recorded steps, no AI.", { owned: true });
-  const result = await runOperation("run-flow", { name }, { input: name });
-  if (result?.kind === "self-host") { answerSelfHost(result); return; }
-  if (result?.kind === "journey") {
-    pushLine({ kind: "summary", tone: result.passed ? "ready" : "blocked", pill: result.passed ? "✓ Saved check passed" : "× Saved check failed", text: `${result.name}: ${result.executed}/${result.total} steps${result.failed ? `, ${result.failed} failed` : ""}.` });
-    renderChat();
-    await loadJourneys(); renderJourneys();
-  }
+  state.testBusy = { key: `run:${name}`, text: "Running…" };
+  renderTests();
+  let result = null;
+  try { result = await runOperation("run-flow", { name }, { quiet: true }); }
+  catch (error) { toast(error.message, true); }
+  state.testBusy = null;
+  await loadJourneys(); renderTests();
+  if (result?.kind === "self-host") toast(result.message, true);
+  else if (result?.passed === null) toast(result.note, true);
+  else if (result) toast(result.passed ? "Working." : result.failure?.text || "It did not work.", !result.passed);
 }
 
 async function forgetJourney(slug) {
   await api(`/api/journeys/${encodeURIComponent(slug)}`, { method:"DELETE" });
-  await loadJourneys(); renderJourneys();
-  toast("Saved check removed.");
+  await loadJourneys(); renderTests();
 }
 
 // A run that got somewhere is worth keeping: offer it in the chat, with a name to edit.
@@ -1756,7 +1791,7 @@ function renderKeepCard() {
   const keep = state.pendingKeep;
   if (!keep || state.activeJob) return "";
   return `<form class="chat-ask chat-keep" id="chat-keep" data-capture="${esc(keep.captureId)}">
-    <div class="chat-ask-head"><span class="chat-icon">🧭</span><span>This run got somewhere${keep.signedIn ? ", signed in" : ""}: <b>${esc((keep.screens || []).join(" → "))}</b> (${keep.steps} steps). Keep it as a journey? It will replay exactly this path and tell you when it stops working.</span></div>
+    <div class="chat-ask-head"><span class="chat-icon">🧭</span><span>This run got somewhere${keep.signedIn ? ", signed in" : ""}: <b>${esc((keep.screens || []).join(" → "))}</b> (${keep.steps} steps). Keep it as a test?</span></div>
     <label class="ask-field"><span>Name</span><input name="name" type="text" value="${esc(keep.suggested)}" maxlength="120"></label>
     <div class="ask-actions"><button type="submit" class="primary">Keep</button><button type="button" class="quiet" data-keep="dismiss">Not now</button></div>
   </form>`;
@@ -1768,9 +1803,9 @@ async function keepJourney(form) {
   try {
     const kept = await api(`/api/captures/${encodeURIComponent(captureId)}/keep`, { method:"POST", body:JSON.stringify({ name }) });
     state.pendingKeep = null;
-    pushLine({ kind: "step", icon: "🧭", text: `Kept as “${kept.name}” — ${kept.steps} steps${kept.signedIn ? ", signs in as your test account" : ""}. Run it any time from Journeys.` });
+    pushLine({ kind: "step", icon: "🧭", text: `Kept as “${kept.name}” — ${kept.steps} steps${kept.signedIn ? ", signs in as your test account" : ""}. It is in Tests.` });
     renderChat();
-    await loadJourneys(); renderJourneys();
+    await loadJourneys(); renderTests();
     toast(`Kept “${kept.name}”.`);
   } catch (error) { toast(error.message, true); }
 }
@@ -1799,7 +1834,7 @@ function renderForAssistants(audit) {
 function renderRuns() {
   renderAdmin();
   renderAlerts();
-  renderJourneys();
+  renderTests();
   renderActors();
   renderTokens();
   const runs = allRuns();
@@ -1809,11 +1844,13 @@ function renderRuns() {
     if (run.kind === "audit") {
       const audit = run.audit;
       const issues = audit.issueCount || 0;
+      if (audit.inconclusive) return `<button class="run-row ${selected}" data-run-id="${esc(run.id)}"><span class="run-status inconclusive">◐</span><span><strong>${esc(siteOf(audit.url))}</strong><small>${compactDate(run.createdAt)}</small></span><em>${audit.pagesAudited ? "Limited access" : "Public text only"}</em></button>`;
       const host = (() => { try { return new URL(audit.url).host; } catch { return audit.url; } })();
-      return `<button class="run-row ${selected}" data-run-id="${esc(run.id)}"><span class="run-status ${issues ? "inconclusive" : "ready"}">${issues ? "!" : "✓"}</span><span><strong>Audit · ${esc(host)}</strong><small>${compactDate(run.createdAt)} · ${audit.pagesAudited || 0} page${audit.pagesAudited === 1 ? "" : "s"} · read-only</small></span><em>${issues ? `${issues} issue${issues === 1 ? "" : "s"}` : "Nothing broken"}</em></button>`;
+      return `<button class="run-row ${selected}" data-run-id="${esc(run.id)}"><span class="run-status ${issues ? "inconclusive" : "ready"}">${issues ? "!" : "✓"}</span><span><strong>${audit.understanding ? `Reading ${esc(siteOf(audit.url))}` : `Audit · ${esc(host)}`}</strong><small>${compactDate(run.createdAt)} · ${audit.pagesAudited || 0} page${audit.pagesAudited === 1 ? "" : "s"}${audit.understanding ? "" : " · read-only"}</small></span><em>${issues ? `${issues} issue${issues === 1 ? "" : "s"}` : "Nothing broken"}</em></button>`;
     }
     if (run.kind === "explore") {
       const e = run.explore;
+      if (e.report?.visit) return `<button class="run-row ${selected}" data-run-id="${esc(run.id)}"><span class="run-status completed">✓</span><span><strong>${esc(e.report.visit.who || "A visit")}</strong><small>${compactDate(run.createdAt)} · ${esc(siteOf(e.target || e.report.target))}</small></span><em>Visit</em></button>`;
       const findings = e.report?.findingCounts?.total ?? (e.report?.findings || []).length;
       return `<button class="run-row ${selected}" data-run-id="${esc(run.id)}"><span class="run-status ${e.report?.inconclusive ? "inconclusive" : "completed"}">${e.report?.inconclusive ? "◐" : "✓"}</span><span><strong>Explore · ${esc(e.target || e.platform)}</strong><small>${compactDate(run.createdAt)} · ${esc(pretty(e.platform))}</small></span><em>${findings} finding${findings === 1 ? "" : "s"}</em></button>`;
     }
@@ -1843,20 +1880,30 @@ function renderRunDetail(run) {
     const audit = run.audit;
     const counts = audit.findingCounts || {};
     const issues = audit.issues || [];
+    // Tapp reading a site before anyone visits: what it made of it, then what it noticed.
+    if (audit.understanding) {
+      const lines = (items) => items.slice(0, 12).map((item) => `<li>${esc(item.title)}</li>`).join("");
+      $("#run-detail").innerHTML = `<div class="run-detail-head"><div><h2>${esc(siteOf(audit.url))}</h2><small>${compactDate(audit.createdAt)}</small></div>${evidenceLink(audit.id, "Open as a page")}</div><div class="outcome-body"><blockquote class="said"><p>${esc(audit.understanding)}</p></blockquote>${issues.length ? `<section><h3>Not working</h3><ul class="detail-list">${lines(issues)}</ul></section>` : ""}${audit.observations?.length ? `<section><h3>Worth a look</h3><ul class="detail-list">${lines(audit.observations)}</ul></section>` : ""}</div>`;
+      return;
+    }
     $("#run-detail").innerHTML = `<div class="run-detail-head"><div><p class="eyebrow">READ-ONLY AUDIT</p><h2>${esc(audit.url)}</h2><small><code>${esc(audit.id)}</code> · ${compactDate(audit.createdAt)} · nothing was clicked</small></div>${evidenceLink(audit.id, "Visual report")}</div>
-      <p class="muted read-only-note">This pass only <b>looks</b>: it never presses, types or submits, so a pop-up stays where it is and anything behind a click was not seen.${state.session?.access === "anonymous" ? " Sign in and tapp goes inside instead — it gets past pop-ups, clicks the controls, and asks you for a test account when it meets a sign-in." : " Put a URL in the prompt and tapp goes inside instead."}</p><div class="run-stats"><div><strong>${audit.pagesAudited || 0}</strong><small>pages</small></div><div><strong>${issues.length}</strong><small>distinct issues</small></div><div><strong>${counts.high || 0}</strong><small>high</small></div><div><strong>${counts.medium || 0}</strong><small>medium</small></div></div><h3>Issues</h3>${issues.length ? `<ul class="detail-list">${issues.slice(0, 40).map((issue) => `<li><b>${esc(issue.severity)}</b> · ${esc(issue.title)}${issue.pages?.length > 1 ? ` <small>(${issue.pages.length} pages)</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken was observed. This says the pages are served without structural defects, not that the site works.</p>'}${renderObservations(audit)}${renderForAssistants(audit)}${detailLists(audit)}`;
+      <p class="muted read-only-note">This pass only <b>looks</b>: it never presses, types or submits, so anything behind a click was not seen. A pop-up is moved aside in tapp's own browser.${state.session?.access === "anonymous" ? " Sign in and tapp goes inside instead — it gets past pop-ups, clicks the controls, and asks you for a test account when it meets a sign-in." : " Put a URL in the prompt and tapp goes inside instead."}</p><div class="run-stats"><div><strong>${audit.pagesAudited || 0}</strong><small>pages</small></div><div><strong>${issues.length}</strong><small>distinct issues</small></div><div><strong>${counts.high || 0}</strong><small>high</small></div><div><strong>${counts.medium || 0}</strong><small>medium</small></div></div><h3>Issues</h3>${issues.length ? `<ul class="detail-list">${issues.slice(0, 40).map((issue) => `<li><b>${esc(issue.severity)}</b> · ${esc(issue.title)}${issue.pages?.length > 1 ? ` <small>(${issue.pages.length} pages)</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken was observed. This says the pages are served without structural defects, not that the site works.</p>'}${renderObservations(audit)}${renderForAssistants(audit)}${detailLists(audit)}`;
     return;
   }
   if (run.kind === "explore") {
     const e = run.explore;
     const report = e.report || {};
     const isVisit = report.kind === "tapp-customer-visit";
-    const impressions = Array.isArray(report.firstImpressions) ? report.firstImpressions : [];
-    const impressionHtml = impressions.length
-      ? `<h3>Friction &amp; growth ideas</h3><ul class="detail-list">${impressions.slice(0, 20).map((item) => `<li><b>${esc(item.layer === "friction" ? "friction" : "growth")}</b> · ${esc(item.title)}${item.detail ? ` — <small>${esc(item.detail)}</small>` : ""}${item.recommendation ? `<br><small>Try this: ${esc(item.recommendation)}</small>` : ""}</li>`).join("")}</ul>`
-      : "";
+    if (report.visit) {
+      $("#run-detail").innerHTML = `<div class="run-detail-head"><div><h2>${esc(report.headline)}</h2><small>${compactDate(e.createdAt)}</small></div>${evidenceLink(e.id, "Open as a page")}</div><div id="visit-video"></div><div class="outcome-body">${outcomeHtml(outcomeFromReport(e.id, report))}</div>`;
+      api(`/api/captures/${encodeURIComponent(e.id)}/files`).then((files) => {
+        const slot = $("#visit-video");
+        if (slot && files?.recording && state.selectedRunId === run.id) slot.innerHTML = `<div class="run-detail-video"><video controls playsinline preload="metadata" src="${esc(captureUrl(e.id, files.recording))}"></video></div>`;
+      }).catch(() => {});
+      return;
+    }
     const videoSlotId = `run-detail-video-${e.id.replace(/[^A-Za-z0-9_-]/g, "")}`;
-    $("#run-detail").innerHTML = `<div class="run-detail-head"><div><p class="eyebrow">${esc(isVisit ? "CUSTOMER TEST" : report.inconclusive ? "INCONCLUSIVE" : "EXPLORATION")}</p><h2>${esc(report.headline || `Explored ${e.target || e.platform}`)}</h2><small><code>${esc(e.id)}</code> · ${compactDate(e.createdAt)}</small></div>${evidenceLink(e.id, "Visual report")}</div><div id="${esc(videoSlotId)}"></div>${report.summary ? `<p class="muted read-only-note">${esc(report.summary)}</p>` : ""}<div class="run-stats"><div><strong>${report.screensExplored || 0}</strong><small>screens</small></div><div><strong>${report.actionsPerformed || 0}</strong><small>actions</small></div><div><strong>${report.findingCounts?.total ?? (report.findings || []).length}</strong><small>broken</small></div>${isVisit ? `<div><strong>${impressions.length}</strong><small>friction &amp; ideas</small></div>` : ""}</div><h3>${isVisit ? "What's broken" : "Findings"}</h3>${(report.findings || []).length ? `<ul class="detail-list">${report.findings.slice(0, 40).map((f) => `<li><b>${esc(f.severity)}</b> · ${esc(f.title)}${f.detail ? ` — <small>${esc(f.detail)}</small>` : f.screen ? ` <small>on ${esc(f.screen)}</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken found in this customer test.</p>'}${impressionHtml}${detailLists(report)}`;
+    $("#run-detail").innerHTML = `<div class="run-detail-head"><div><p class="eyebrow">${esc(isVisit ? "CUSTOMER TEST" : report.inconclusive ? "INCONCLUSIVE" : "EXPLORATION")}</p><h2>${esc(report.headline || `Explored ${e.target || e.platform}`)}</h2><small><code>${esc(e.id)}</code> · ${compactDate(e.createdAt)}</small></div>${evidenceLink(e.id, "Visual report")}</div><div id="${esc(videoSlotId)}"></div>${report.summary ? `<p class="muted read-only-note">${esc(report.summary)}</p>` : ""}<div class="run-stats"><div><strong>${report.screensExplored || 0}</strong><small>screens</small></div><div><strong>${report.actionsPerformed || 0}</strong><small>actions</small></div><div><strong>${report.findingCounts?.total ?? (report.findings || []).length}</strong><small>broken</small></div>${isVisit ? `<div><strong>${impressions.length}</strong><small>friction &amp; ideas</small></div>` : ""}</div><h3>${isVisit ? "What's broken" : "Findings"}</h3>${(report.findings || []).length ? `<ul class="detail-list">${report.findings.slice(0, 40).map((f) => `<li><b>${esc(f.severity)}</b> · ${esc(f.title)}${f.detail ? ` — <small>${esc(f.detail)}</small>` : f.screen ? ` <small>on ${esc(f.screen)}</small>` : ""}</li>`).join("")}</ul>` : '<p class="muted">Nothing broken found in this customer test.</p>'}${detailLists(report)}`;
     api(`/api/captures/${encodeURIComponent(e.id)}/files`).then((files) => {
       if (!files?.recording) return;
       const slot = document.getElementById(videoSlotId);
@@ -1890,6 +1937,9 @@ function runSections(run) {
   if (!run) return [];
   const page = (item) => ({ ...item, screen: item.screen || item.pages?.[0] || "" });
   if (run.kind === "audit") {
+    if (run.audit?.inconclusive && !run.audit.pagesAudited) return [
+      { id: "assistants", title: "Limited access", note: run.audit.observationLimits?.[0] || "", empty: "", items: (run.audit.forAssistants || []).map(page) },
+    ];
     return [
       { id: "issues", title: "Broken", note: "Structural defects the pages were served with.", empty: "Nothing broken was observed. That says the pages are served without structural defects, not that the site works.", items: (run.audit?.issues || []).map(page) },
       { id: "observations", title: "Worth a look", note: "Not broken — things a person would notice and may not like.", empty: "", items: (run.audit?.observations || []).map(page) },
@@ -2682,8 +2732,8 @@ function showAgentShot(src, cursor = null) {
 function startLine(name, job) {
   const raw = job.input || "";
   const input = /\.(app|apk)$/i.test(raw) ? raw.split("/").filter(Boolean).at(-1) : raw;
-  if (name === "audit" && job.purpose === "explore") return `Reading ${input} to map key pages and suggest realistic customers`;
-  return { initialize: "Starting a release check — build, launch and explore the real app", gate: "Running the release gate", audit: `Opening ${input} read-only — nothing will be clicked`, "explore-build": `Exploring ${input} on the booted device`, open: `Opening ${input}`, "session-start": "Opening a live session", "session-act": "Acting in the live session", "session-save-flow": "Saving as a free check", "session-end": "Ending the live session", brand: `Finding surfaces for ${input}`, "persona-team": `Watching a customer try ${input}`, "run-flow": `Re-running saved check ${input} (free)` }[name] || `${pretty(name)} started`;
+  if (name === "audit" && job.purpose === "explore") return `Reading ${input}`;
+  return { initialize: "Starting a release check — build, launch and explore the real app", gate: "Running the release gate", audit: `Opening ${input} read-only — nothing will be clicked`, "explore-build": `Exploring ${input} on the booted device`, open: `Opening ${input}`, "session-start": "Opening a live session", "session-act": "Acting in the live session", "session-save-flow": "Saving the journey", "session-end": "Ending the live session", brand: `Finding surfaces for ${input}`, "persona-team": `Opening ${input}` }[name] || `${pretty(name)} started`;
 }
 
 async function finishTranscript(name, job) {
@@ -2701,7 +2751,8 @@ async function finishTranscript(name, job) {
   if (id) {
     try {
       const files = await api(`/api/captures/${encodeURIComponent(id)}/files`);
-      if (files.shots?.length) {
+      // A visit's pictures and words are on its own page; the chat does not repeat them.
+      if (files.shots?.length && name !== "persona-team") {
         pushLine({ kind: "shots", shots: files.shots.slice(0, 3).map((shot) => ({ src: captureUrl(id, shot.src), href: captureUrl(id, shot.src), caption: shot.caption })) });
         // The stage keeps the run's final screen until something newer replaces it — but only
         // when the run never put a live frame there. Evidence screenshots are full-page, so a
@@ -2726,22 +2777,15 @@ async function finishTranscript(name, job) {
         resolvedReportUrl = captureUrl(id, files.report);
         items.push({ icon: "📄", label: "Visual report", href: resolvedReportUrl });
       }
-      if (items.length) pushLine({ kind: "attachments", items });
+      if (items.length && name !== "persona-team") pushLine({ kind: "attachments", items });
     } catch { /* the summary still renders */ }
   }
-  if (name === "persona-team" && result?.savedFlow?.name) {
-    pushLine({ kind: "step", icon: "🔁", text: `Saved as a free check (“${result.savedFlow.name}” · ${result.savedFlow.steps} steps) — re-run it anytime or schedule it weekly.` });
-    loadJourneys().then(() => renderJourneys()).catch(() => {});
-  }
-  if ((name === "persona-team" || name === "run-flow") && (resolvedRecordingUrl || result?.savedFlow || result?.slug || resolvedReportUrl)) {
-    const savedFlow = result?.savedFlow
-      || (name === "run-flow" && result?.slug ? { slug: result.slug, name: result.name || result.slug, steps: result.total || 0 } : null);
+  if (name === "persona-team" && (resolvedRecordingUrl || resolvedReportUrl)) {
     state.visitReplay = {
       captureId: id || "",
       recordingUrl: resolvedRecordingUrl,
       recordingName: resolvedRecordingName,
       reportUrl: resolvedReportUrl,
-      savedFlow,
       url: result?.url || job.input || "",
       playing: false,
       playedOnce: false,
@@ -2795,7 +2839,8 @@ function renderProject() {
   renderRepositoryChrome();
   if (!project?.connected) {
     renderOwnedLink();
-    if ((state.journeys?.length || state.audits.length || state.explores.length) && state.activeView === "runs") { showProduct(); renderRuns(); return; }
+    // Reading History, Tests or anything else is not interrupted by a refresh.
+    if (state.activeView !== "overview") { showProduct(); renderRuns(); return; }
     if (state.promptRun) { showProduct(); renderRuns(); renderDeviceChrome(); renderChat(); return; }
     // A returning owner with kept brands lands on them, once per visit (ADR-0013): the Brand is
     // the home, the prompt is one press away under "Test something else".
@@ -2919,7 +2964,7 @@ async function runOperation(name, body = {}, { input = "", quiet = false } = {})
   const drawer = $("#operation-drawer");
   // A chat turn is followed in the chat; a second box saying the same thing is noise.
   drawer.classList.toggle("hidden", name === "agent" || quiet);
-  $("#operation-title").textContent = name === "audit" ? "Reading website" : name === "agent" ? "Your agent is on it" : name === "persona-team" ? "Customer test" : name === "run-flow" ? "Re-running saved check" : pretty(name);
+  $("#operation-title").textContent = name === "audit" ? "Reading website" : name === "agent" ? "Your agent is on it" : name === "persona-team" ? "Visiting" : pretty(name);
   $("#operation-progress").textContent = "Starting";
   $("#operation-progress-bar").style.width = "6%";
   const purpose = String(body?.purpose || "");
@@ -2935,6 +2980,7 @@ async function runOperation(name, body = {}, { input = "", quiet = false } = {})
       $("#operation-progress-bar").style.width = `${ratio}%`;
       if (!quiet) syncTranscriptFromJob(name, { ...job, input, purpose });
       if (name === "audit" && purpose === "explore") updateReconFromJob(job);
+      if (name === "start-test" && state.testBusy && progress?.phase === "proof" && progress.total) { state.testBusy.text = `${progress.text}…`; renderTestSurfaces(); }
       // The engine has stopped at a sign-in and is waiting on a person. Show the ask in the chat
       // until it is answered or the engine moves on.
       if (job.input && state.pendingInput?.requestId !== job.input.requestId) { state.pendingInput = { ...job.input, jobId: job.id }; }
@@ -3205,7 +3251,6 @@ function buildCustomerFromIntent({ customerName = "", goal = "", device = "deskt
     authenticated: false,
     why: goal || cleanName,
     goal: goal || `Visit the site as ${cleanName} and complete their goal.`,
-    checks: ["plain-English customer goal", "usability & conversion friction", "bugs & broken steps"],
   };
 }
 
@@ -3294,7 +3339,7 @@ async function searchBusiness(name) {
 const SURFACE_ICONS = { website: "🌐", "app-store": "🍎", "play-store": "🤖", youtube: "▶️", x: "✕", tiktok: "🎵", instagram: "📷", facebook: "📘", threads: "🧵", linkedin: "💼", "google-business": "📍" };
 async function mapBrand(url, { name = "", knownSurfaces = [] } = {}) {
   clearBusinessResults();
-  state.brand = null; state.brandOffer = null; state.suggestedCustomers = []; state.firstImpressions = []; state.customerReport = null;
+  state.brand = null; state.brandOffer = null; state.suggestedCustomers = []; state.understanding = ""; state.customerReport = null;
   state.promptRun = true; state.promptPlatform = "web";
   showProduct(); activateView("overview"); renderDeviceChrome(); renderChat(); renderBrand();
   document.querySelector(".device-stage")?.classList.add("hidden");
@@ -3314,7 +3359,7 @@ async function mapBrand(url, { name = "", knownSurfaces = [] } = {}) {
   state.brand = result;
   const existingAudit = result.url ? latestAuditFor(state.audits, result.url) : null;
   state.suggestedCustomers = Array.isArray(existingAudit?.suggestedCustomers) ? existingAudit.suggestedCustomers : [];
-  state.firstImpressions = Array.isArray(existingAudit?.firstImpressions) ? existingAudit.firstImpressions : [];
+  state.understanding = String(existingAudit?.understanding || "");
   const totalSurfaces = (result.surfaces?.length || 0) + (result.website ? 1 : 0);
   const webDown = result.website?.check?.status === "unreachable";
   const summaryLine = webDown
@@ -3323,59 +3368,6 @@ async function mapBrand(url, { name = "", knownSurfaces = [] } = {}) {
   setHeading(result.name || displayTarget, summaryLine, { owned: true });
   renderBrand();
   await loadBrands(); renderBrands(); renderOwnedLink();
-}
-
-function renderCustomerJourneysHtml(targetUrl, brandName) {
-  const canWatchCustomer = state.session?.mode === "local" || state.session?.admin === true || state.session?.access === "account";
-  const canRunParallel = state.session?.mode === "local" || state.session?.admin === true || Number(state.session?.plan?.maxParallelCustomers || 1) > 1;
-  if (state.customerReport) {
-    const report = state.customerReport;
-    const renderLayer = (title, items) => `<div class="report-layer-card"><strong>${esc(title)} (${items.length})</strong>${items.length ? `<ul>${items.slice(0, 12).map((item) => `<li><b>${esc(item.title)}</b>${item.persona ? ` (${esc(item.persona)})` : ""}${item.detail ? ` — ${esc(item.detail)}` : ""}${item.recommendation ? `<br><small>Try this: ${esc(item.recommendation)}</small>` : ""}</li>`).join("")}</ul>` : "<p>Nothing flagged here.</p>"}</div>`;
-    return `<div class="customer-journeys-section">
-      <div class="customer-journeys-head">
-        <div><p class="eyebrow">Customer test report</p><h3>What the customer experienced on ${esc(brandName)}</h3></div>
-        <button class="quiet" type="button" data-back-to-journeys>← Back to customers</button>
-      </div>
-      ${renderLayer("1. What's broken", report.bugs || [])}
-      ${renderLayer("2. Where customers get stuck", report.friction || [])}
-      ${renderLayer("3. How to grow sales or views", report.taste || [])}
-    </div>`;
-  }
-  const impressions = Array.isArray(state.firstImpressions) ? state.firstImpressions : [];
-  const impressionsHtml = impressions.length
-    ? `<div class="customer-journeys-section">
-      <div class="customer-journeys-head">
-        <div>
-          <p class="eyebrow">First-impression review</p>
-          <h3>Friction &amp; taste notes for ${esc(brandName)}</h3>
-          <p>What a real prospective customer notices first — separate from technical bugs.</p>
-        </div>
-      </div>
-      ${impressions.map((item) => `<div class="journey-card-row">
-        <span class="surface-icon">${item.layer === "friction" ? "⚡" : "💡"}</span>
-        <span>
-          <strong>${esc(item.title)} <span class="journey-device-pill">${esc(item.layer === "friction" ? "Friction" : "Growth / taste")}</span></strong>
-          ${item.detail ? `<small>${esc(item.detail)}</small>` : ""}
-          ${item.recommendation ? `<small class="journey-goal"><b>Try this:</b> ${esc(item.recommendation)}</small>` : ""}
-        </span>
-      </div>`).join("")}
-    </div>`
-    : "";
-  const customers = Array.isArray(state.suggestedCustomers) ? state.suggestedCustomers : [];
-  if (!customers.length || !targetUrl) return impressionsHtml;
-  // When the 4-card Customer Picker is shown directly inside the main stage, keep the panel below
-  // clean and focused on surfaces & first-impression notes instead of repeating the customer list.
-  if (state.stageMode === "picker") return impressionsHtml;
-  return `${impressionsHtml}<div class="customer-journeys-section">
-    <div class="customer-journeys-head">
-      <div>
-        <p class="eyebrow">Customer tests</p>
-        <h3>${customers.length} realistic customers ready for ${esc(brandName)}</h3>
-        <p>Pick any customer in the window above to press play.</p>
-      </div>
-      <button class="secondary" type="button" data-back-to-journeys>Choose customer</button>
-    </div>
-  </div>`;
 }
 
 function renderBrand() {
@@ -3388,9 +3380,9 @@ function renderBrand() {
   if (!brand) {
     const offerHost = (() => { try { return new URL(offer).hostname.replace(/^www\./, ""); } catch { return offer; } })();
     $("#brand-title").textContent = offerHost;
-    $("#brand-sub").textContent = "Pick any customer above to watch them try your site, or check all of your apps and channels.";
-    $("#brand-actions").innerHTML = `<button class="secondary" type="button" data-brand-site="${esc(offer)}">Check all surfaces</button>`;
-    $("#brand-list").innerHTML = renderCustomerJourneysHtml(offer, offerHost);
+    $("#brand-sub").textContent = "See its apps and channels too.";
+    $("#brand-actions").innerHTML = `<button class="secondary" type="button" data-brand-site="${esc(offer)}">Check them</button>`;
+    $("#brand-list").innerHTML = "";
     return;
   }
   const allSurfaces = [...(brand.website ? [brand.website] : []), ...(brand.surfaces || [])];
@@ -3404,7 +3396,7 @@ function renderBrand() {
   if (webDown) {
     $("#brand-sub").textContent = `${brand.website.check?.note || "The website could not be reached."} Other surfaces are listed below.`;
   } else if (webOk) {
-    $("#brand-sub").textContent = `${allSurfaces.length} surface${allSurfaces.length === 1 ? "" : "s"} found · Website is ready for live customer tests.`;
+    $("#brand-sub").textContent = `${allSurfaces.length} surface${allSurfaces.length === 1 ? "" : "s"} found · The website can be visited.`;
   } else {
     $("#brand-sub").textContent = `${allSurfaces.length} surface${allSurfaces.length === 1 ? "" : "s"} found. Add a website address to explore it in a browser, or connect an app below.`;
   }
@@ -3456,7 +3448,7 @@ function renderBrand() {
     return "";
   };
   const row = (surface) => `<div class="surface-row"><span class="surface-icon">${SURFACE_ICONS[surface.kind] || "•"}</span><span><strong>${esc(surface.label)}</strong>${surface.kind !== "website" && surface.handle ? ` <small style="display:inline">${esc(surface.handle)}</small>` : ""}<small>${esc(surface.check?.note || "")}</small>${auditLine(surface)}${contentGraphLine(surface)}${appUpgradeLine(surface)}</span>${surfacePill(surface)}<a href="${esc(surface.url)}" target="_blank" rel="noreferrer">Open</a></div>`;
-  $("#brand-list").innerHTML = allSurfaces.map(row).join("") + renderCustomerJourneysHtml(webOk ? brand.url : "", brandLabel);
+  $("#brand-list").innerHTML = allSurfaces.map(row).join("");
 }
 
 async function exploreBrandWebsite(url) {
@@ -3488,10 +3480,10 @@ async function exploreBrandWebsite(url) {
   }
   state.selectedRunId = result?.capture?.id || state.selectedRunId;
   state.suggestedCustomers = Array.isArray(result?.suggestedCustomers) ? result.suggestedCustomers : [];
-  state.firstImpressions = Array.isArray(result?.firstImpressions) ? result.firstImpressions : [];
+  state.understanding = String(result?.understanding || "");
   state.pickerUrl = url;
   const label = state.brand?.name || host;
-  setHeading(label, `Mapped ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"} · press play on any customer below to watch them try your site.`, { owned: true });
+  setHeading(label, "", { owned: true });
   if (state.suggestedCustomers.length) {
     setStageMode("picker");
     renderCustomerPickerStage();
@@ -3575,11 +3567,11 @@ async function startFromPrompt(raw, { readOnly = false } = {}) {
     }
     state.selectedRunId = result?.capture?.id || state.selectedRunId;
     state.suggestedCustomers = Array.isArray(result?.suggestedCustomers) ? result.suggestedCustomers : [];
-    state.firstImpressions = Array.isArray(result?.firstImpressions) ? result.firstImpressions : [];
+    state.understanding = String(result?.understanding || "");
     state.pickerUrl = prompt.value;
     if (!brandOnScreen) state.brandOffer = prompt.value;
     setHeading(brandOnScreen?.name || hostName, isInteractiveExplore && state.suggestedCustomers.length
-      ? `Mapped ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"} · press play on any customer to watch them try your site.`
+      ? ""
       : `Explored ${result.pagesAudited || 0} page${result.pagesAudited === 1 ? "" : "s"}.`, { owned: true });
     if (isInteractiveExplore && state.suggestedCustomers.length) {
       setStageMode("picker");
@@ -3639,30 +3631,40 @@ async function showCustomerPicker(url) {
 
 async function runCustomerVisit(url, selectedCustomers = null) {
   const list = Array.isArray(selectedCustomers) && selectedCustomers.length ? selectedCustomers : (state.suggestedCustomers || []).slice(0, 1);
-  const label = list.length === 1 ? `${list[0].name}` : `Watching ${list.length} customers at once`;
+  const label = list.length === 1 ? `${list[0].name}` : `${list.length} people at once`;
+  state.outcome = null;
   hideLiveCursor({ resetQueue: true });
   resetVisitActionBar();
   setStageMode("device");
-  setHeading(label, `Testing ${url} — checking what's broken, where customers get stuck, and how to grow.`, { owned: true });
+  setHeading(label, siteOf(url), { owned: true });
   let result;
-  try { result = await runOperation("persona-team", { url, personas: list }, { input: url }); }
-  catch (error) { setHeading("Customer test interrupted", error.message, { owned: true }); toast(error.message, true); return; }
+  try { result = await runOperation("persona-team", { url, personas: list.map((person) => (person.site || !state.understanding ? person : { ...person, site: state.understanding })) }, { input: url }); }
+  catch (error) { setHeading("The visit was cut short", error.message, { owned: true }); toast(error.message, true); return; }
   const runs = Array.isArray(result?.runs) ? result.runs : [];
   if (runs.length && runs.every((r) => r?.isError)) {
-    const msg = runs[0]?.error || "The customer test could not finish.";
-    setHeading("Customer test interrupted", msg, { owned: true });
+    const msg = runs[0]?.error || "The visit could not finish.";
+    setHeading("The visit was cut short", msg, { owned: true });
     toast(msg, true);
     return;
   }
   const report = result?.report;
   if (!report) return;
-  const c = report.counts || { bugs: 0, friction: 0, taste: 0 };
   state.customerReport = report;
-  setHeading("Customer test complete", `${c.bugs} broken · ${c.friction} friction · ${c.taste} growth idea(s) — replay video above or read the breakdown below.`, { owned: true });
+  state.outcome = { title: label, ...outcomeFromResult(result, list) };
+  setHeading(siteOf(url), "", { owned: true });
+  setStageMode("outcome");
+  renderOutcome();
   renderBrand();
 }
 
 document.addEventListener("submit", (event) => {
+  const suggested = event.target.closest("[data-suggested-test]");
+  if (suggested) {
+    event.preventDefault();
+    const { suggestedTest: capture, index } = suggested.dataset;
+    startTest(`start:${capture}:${index}`, { capture, index: Number(index), allow: true, ...(suggested.elements.email ? { email: suggested.elements.email.value, password: suggested.elements.password.value } : {}) });
+    return;
+  }
   const ownerCustom = event.target.closest("#premium-owner-custom-form");
   if (ownerCustom) {
     event.preventDefault();
@@ -3673,7 +3675,7 @@ document.addEventListener("submit", (event) => {
     const isPhone = /phone|mobile|iphone|android/i.test(`${who} ${goal}`);
     const custom = {
       id: `custom-${Date.now().toString(36)}`,
-      name: who || "Custom Customer",
+      name: who || "Your visitor",
       avatar: isPhone ? "📱" : "✨",
       avatarUrl: fallbackPortraitUrl(who || goal, 2),
       accent: "#c084fc",
@@ -3682,7 +3684,6 @@ document.addEventListener("submit", (event) => {
       authenticated: false,
       why: goal || who,
       goal: goal || `Visit the site as ${who} and complete their main goal.`,
-      checks: ["plain-English customer goal", "usability & conversion friction", "bugs & broken steps"],
     };
     closePremiumModal();
     if (targetUrl) runCustomerVisit(targetUrl, [custom]).catch((error) => toast(error.message, true));
@@ -3697,14 +3698,13 @@ document.addEventListener("submit", (event) => {
   const isPhone = /phone|mobile|iphone|android/i.test(`${who} ${goal}`);
   const custom = {
     id: `custom-${Date.now().toString(36)}`,
-    name: who || "Custom Customer",
+    name: who || "Your visitor",
     avatar: isPhone ? "📱" : "✨",
     actor: "guest",
     device: isPhone ? "iPhone 13" : "desktop",
     authenticated: false,
     why: goal || who,
     goal: goal || `Visit the site as ${who} and complete their main goal.`,
-    checks: ["plain-English customer goal", "usability & conversion friction", "bugs & broken steps"],
   };
   runCustomerVisit(form.dataset.customCustomerForm, [custom]).catch((error) => toast(error.message, true));
 });
@@ -3750,6 +3750,12 @@ document.addEventListener("click", (event) => {
     document.getElementById("stage")?.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
+  if (event.target.closest("[data-watch-again]")) { setStageMode("device"); toggleVisitVideo(true); return; }
+  if (event.target.closest("[data-show-outcome]")) { toggleVisitVideo(false); setStageMode("outcome"); renderOutcome(); return; }
+  const turnOn = event.target.closest("[data-start-test]");
+  if (turnOn) { startTest(`start:${turnOn.dataset.startTest}`, { slug: turnOn.dataset.startTest, ...("allow" in turnOn.dataset ? { allow: true } : {}) }); return; }
+  const turnOff = event.target.closest("[data-stop-test]");
+  if (turnOff) { stopTest(turnOff.dataset.stopTest).catch((error) => toast(error.message, true)); return; }
   const openPremium = event.target.closest("[data-open-premium]");
   if (openPremium) {
     event.preventDefault();
@@ -3950,6 +3956,11 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  const email = event.target.closest("[data-alert-email]");
+  if (email) {
+    api("/api/alerts", { method: "POST", body: JSON.stringify({ email: email.checked }) }).then((alerts) => { state.alerts = alerts; renderAlerts(); }).catch((error) => { email.checked = !email.checked; toast(error.message, true); });
+    return;
+  }
   const picker = event.target.closest("#findings-run, #coverage-run");
   if (picker) { state.selectedRunId = picker.value; renderRuns(); }
 });
@@ -3963,8 +3974,6 @@ document.addEventListener("submit", (event) => {
   if (ask) { event.preventDefault(); answerAsk(ask, "submit"); }
   const alertsForm = event.target.closest("#alerts-form");
   if (alertsForm) { event.preventDefault(); saveAlerts(alertsForm.elements.webhook?.value || $("#alert-webhook")?.value || ""); }
-  const schedForm = event.target.closest("#schedule-form");
-  if (schedForm) { event.preventDefault(); addSchedule(schedForm.elements.target?.value || "", schedForm.elements.frequency?.value || "daily"); }
   const signin = event.target.closest("#signin-form");
   if (signin) { event.preventDefault(); submitPasswordAuth(signin.elements.email.value.trim(), signin.elements.password?.value || ""); }
   const keep = event.target.closest("#chat-keep");
@@ -4003,10 +4012,6 @@ document.addEventListener("click", (event) => {
   }
   const toggleReplay = event.target.closest("[data-toggle-replay]");
   if (toggleReplay) { event.preventDefault(); toggleVisitVideo(); return; }
-  const schedWeeklyFlow = event.target.closest("[data-schedule-weekly-flow]");
-  if (schedWeeklyFlow) { event.preventDefault(); addSchedule(`flow:${schedWeeklyFlow.dataset.scheduleWeeklyFlow}`, "weekly"); return; }
-  const schedWeeklyUrl = event.target.closest("[data-schedule-weekly-url]");
-  if (schedWeeklyUrl) { event.preventDefault(); addSchedule(schedWeeklyUrl.dataset.scheduleWeeklyUrl, "weekly"); return; }
   const play = event.target.closest("[data-run-journey]");
   if (play) { event.preventDefault(); runJourney(play.dataset.runJourney).catch((error) => toast(error.message, true)); }
   if (event.target.closest("[data-signin]")) {
@@ -4032,13 +4037,10 @@ document.addEventListener("click", (event) => {
   if (forgetB) { event.preventDefault(); api(`/api/brands/${encodeURIComponent(forgetB.dataset.forgetBrand)}`, { method:"DELETE" }).then(async () => { toast("Forgotten."); await loadBrands(); renderBrands(); renderOwnedLink(); }).catch((error) => toast(error.message, true)); return; }
   const forgetJ = event.target.closest("[data-forget-journey]");
   if (forgetJ) { event.preventDefault(); forgetJourney(forgetJ.dataset.forgetJourney).catch((error) => toast(error.message, true)); }
-  if (event.target.closest("[data-open-owned]")) { event.preventDefault(); showProduct(); activateView("runs"); renderRuns(); }
+  const owned = event.target.closest("[data-open-owned]");
+  if (owned) { event.preventDefault(); showProduct(); activateView(owned.dataset.openOwned); if (owned.dataset.openOwned === "tests") renderTests(); else renderRuns(); }
   if (event.target.closest("[data-alert-test]")) { event.preventDefault(); testAlerts(); }
   if (event.target.closest("[data-alert-clear]")) { event.preventDefault(); saveAlerts(""); }
-  const delSched = event.target.closest("[data-delete-schedule]");
-  if (delSched) { event.preventDefault(); deleteSchedule(delSched.dataset.deleteSchedule); }
-  const runSchedUrl = event.target.closest("[data-schedule-run-url]");
-  if (runSchedUrl) { event.preventDefault(); startFromPrompt(runSchedUrl.dataset.scheduleRunUrl).catch((error) => toast(error.message, true)); }
   if (event.target.closest("#create-token")) { event.preventDefault(); createToken(); }
   const revoke = event.target.closest("[data-revoke-token]");
   if (revoke) { event.preventDefault(); revokeToken(revoke.dataset.revokeToken).catch((error) => toast(error.message, true)); }
@@ -4145,6 +4147,11 @@ try {
   // A link to /#runs (or a bookmark) opens what you own rather than the empty prompt.
   if (window.location.hash === "#runs" && (state.journeys?.length || state.audits?.length || state.explores?.length)) {
     showProduct(); activateView("runs"); renderRuns();
+  }
+  // An alert links here: the test that broke, with its pictures.
+  if (window.location.hash === "#tests") {
+    if (state.session?.access === "anonymous") openAuthModal("signin");
+    else { showProduct(); activateView("tests"); renderTests(); }
   }
   // admin.runtapp.com redirects to /admin: open the owner's view, or say plainly why it is not here.
   if (window.location.pathname === "/admin") {

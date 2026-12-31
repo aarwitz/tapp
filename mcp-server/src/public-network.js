@@ -70,7 +70,8 @@ export async function publicGet(url, { timeout = 10_000, maxBytes = 512 * 1024, 
       target = new URL(answer.headers.location, target);
       continue;
     }
-    return { status: answer.status, url: target.href, text: answer.text };
+    return { status: answer.status, url: target.href, text: answer.text,
+      contentType: answer.headers["content-type"], challenged: answer.headers["cf-mitigated"] === "challenge" };
   }
 }
 

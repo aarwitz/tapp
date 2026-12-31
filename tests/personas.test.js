@@ -9,7 +9,7 @@ import {
   buildLayeredFeedbackReport,
   formatLayeredFeedbackMarkdown,
   appendFeedbackCheckpoint,
-  generateFirstImpressions,
+  understandSite,
 } from "../mcp-server/src/personas.js";
 import { checkSurface, extractYoutubeChannelId, parseYoutubeFeed } from "../mcp-server/src/surfaces.js";
 import { runHostedCustomerVisit } from "../mcp-server/src/customer-visit.js";
@@ -368,29 +368,77 @@ test("deriveJourneysFromObservation generates tailored journeys grounded in obse
   assert.ok(journeys.every((j) => !/\bpersona\b/i.test(`${j.name} ${j.why} ${j.goal}`)), "never leaks the word persona");
 });
 
-// TM-1417: the audit's judgement of what a page is for reads what the pages say, names the dead
-// links it was given, and comes back advisory with the model and page it is about.
-test("first-impression review reads page text and dead links, and stays advisory", async () => {
-  assert.deepEqual(await generateFirstImpressions({ url: "https://example.test", audit: { pages: [] } }), []);
+const answers = (text) => ({ ok: true, status: 200, json: async () => ({ content: [{ type: "text", text }] }) });
+
+test("understanding a site reads what the pages say and show, and assumes nothing about what it sells", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-understand-"));
+  const frame = path.join(dir, "home.jpg");
+  fs.writeFileSync(frame, Buffer.from("/9j/4AAQSkZJRg==", "base64"));
   let sent = null;
-  const fetchImpl = async (_url, init) => {
-    sent = JSON.parse(init.body);
-    return { ok: true, json: async () => ({ content: [{ type: "text", text: JSON.stringify([
-      { layer: "friction", page: "/", title: "Nothing says what you sell", detail: "d", recommendation: "r" },
-      { layer: "taste", page: "javascript:x", title: "Second", detail: "", recommendation: "" },
-    ]) }] }) };
-  };
-  const audit = {
-    pages: [{ url: "https://example.test/", title: "Home", pageDigest: { headings: ["Build better"], buttons: ["Get a quote"], inputs: [], excerpt: "We help teams" } }],
-    issues: [{ type: "broken_link", title: "Get a quote → 404" }],
-  };
-  const out = await generateFirstImpressions({ url: "https://example.test/", audit, apiKey: "k", fetchImpl });
-  const prompt = sent.messages[0].content;
-  assert.match(prompt, /Build better/);
-  assert.match(prompt, /Get a quote → 404/);
-  assert.match(prompt, /purpose/);
-  assert.equal(out.length, 2);
-  assert.ok(out.every((item) => item.authority === "advisory" && item.source === sent.model));
-  assert.equal(out[0].page, "/");
-  assert.equal(out[1].page, undefined);
+  try {
+    const audit = {
+      pages: [{ url: "https://firm.example/", title: "Harlow & Pike", frame, pageDigest: { headings: ["Accountants"], buttons: ["Client portal"], inputs: [], text: "We look after family businesses. ".repeat(40) + "Call us on Monday." } }],
+      issues: [{ type: "broken_link", title: "Client portal answers 404" }],
+    };
+    const site = await understandSite({ url: "https://firm.example/", audit, apiKey: "k", fetchImpl: async (_u, init) => {
+      sent = JSON.parse(init.body);
+      return answers(`Here: ${JSON.stringify({ understanding: "An accounting firm people phone.", people: [
+        { name: "Denise, longtime client", avatar: "🦷", device: "phone", portrait: "7", why: "She has an invoice to pay.", goal: "You run a dental practice.", hope: "She pays it herself." },
+        { name: "No goal" },
+      ] })}`);
+    } });
+    const content = sent.messages[0].content;
+    const words = content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+    assert.match(words, /Call us on Monday\./, "the whole page text, not its first lines");
+    assert.match(words, /Client portal answers 404/);
+    assert.ok(content.some((part) => part.type === "image"), "and what it looks like");
+    assert.equal(site.understanding, "An accounting firm people phone.");
+    assert.equal(site.people.length, 1, "somebody with nothing to do there is left out");
+    assert.equal(site.people[0].device, "iPhone 13");
+    assert.equal(site.people[0].avatarUrl, "/assets/avatars/elena.jpg", "the picture chosen for her, not one guessed from her words");
+    assert.equal(site.people[0].site, site.understanding, "the visit is told what the site is");
+    assert.equal(await understandSite({ url: "https://firm.example/", audit, apiKey: "" }), null);
+    assert.equal(await understandSite({ url: "https://firm.example/", audit, apiKey: "k", fetchImpl: async () => answers("no idea") }), null, "the caller falls back");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("what won somebody over is not filed as a problem", () => {
+  const report = buildLayeredFeedbackReport({ items: [{ layer: "worked", title: "A named partner to call", shot: "moment_1.jpg" }, { layer: "friction", title: "Seven required fields" }] });
+  assert.deepEqual([report.counts.total, report.worked[0].title, report.worked[0].shot], [1, "A named partner to call", "moment_1.jpg"]);
+});
+
+test("both visitor planners can use public navigation without claiming a browser visit", async () => {
+  const audit = { pages: [], publicPreview: { title: "Example Academy", text: "Boarding and day school", links: [
+    { label: "Admissions" }, { label: "Tuition and Financial Aid" }, { label: "Visiting Campus" },
+  ] } };
+  const people = await deriveJourneysFromObservation({ audit });
+  assert.equal(people.length, 3);
+  for (const [i, link] of audit.publicPreview.links.entries()) assert.ok(people[i].goal.includes(link.label));
+  let sent;
+  await understandSite({ url: "https://school.example/", audit, apiKey: "k", fetchImpl: async (_, request) => {
+    sent = JSON.parse(request.body).messages[0].content;
+    return answers(JSON.stringify({ understanding: "A school", people: [{ name: "Parent", goal: "See campus" }] }));
+  } });
+  assert.ok(sent.every((part) => part.type === "text"));
+  assert.match(sent[0].text, /Only static public HTML/);
+  assert.match(sent[0].text, /Tuition and Financial Aid/);
+  assert.match(sent[0].text, /Boarding and day school/);
+});
+
+test("a hosted visitor stops at a persistent browser check before any model turn", { skip: process.env.TAPP_SKIP_REAL_BROWSER_TESTS === "1" }, async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(403, { "cf-mitigated": "challenge", "content-type": "text/html" });
+    res.end("<title>Please wait</title><body>Verification</body>");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let calls = 0;
+  try {
+    await assert.rejects(runHostedCustomerVisit({
+      url: `http://127.0.0.1:${server.address().port}/`, apiKey: "k",
+      fetchImpl: async () => { calls++; throw new Error("unexpected model request"); },
+    }), /Cloudflare.*verification.*403/);
+    assert.equal(calls, 0);
+  } finally {
+    server.close();
+  }
 });

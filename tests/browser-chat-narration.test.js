@@ -141,11 +141,12 @@ test("the agent's line breaks survive, and a status bar never repeats its words"
 test("explore recon summary drops read-only copy and persona-team surfaces failed visits honestly", () => {
   const recon = summarize("audit", { purpose: "explore", pagesAudited: 4, suggestedCustomers: [{}, {}, {}] });
   assert.doesNotMatch(recon.text, /read-only|nothing was clicked/i);
-  assert.match(recon.text, /3 customer tests/i);
+  assert.match(recon.pill, /3 people/);
+  assert.match(recon.text, /press play/i);
 
   const failed = summarize("persona-team", { runs: [{ name: "Maya", isError: true, error: "Anthropic API answered HTTP 429" }], report: { counts: { bugs: 0, friction: 0, taste: 0 } } });
   assert.equal(failed.tone, "caution");
-  assert.equal(failed.pill, "Customer test interrupted");
+  assert.equal(failed.pill, "The visit was cut short");
   assert.match(failed.text, /HTTP 429/);
 
   const ok = summarize("persona-team", {
@@ -159,7 +160,19 @@ test("explore recon summary drops read-only copy and persona-team surfaces faile
       },
     },
   });
-  assert.match(ok.text, /Pricing was clear/);
-  assert.match(ok.text, /- Broken: Coach filter reset on mobile/);
-  assert.match(ok.text, /- Friction: Pricing hidden behind 3 clicks/);
+  // Their words and what they met are on the page beside the chat; the chat does not repeat them.
+  assert.equal(ok.pill, "Sarah has left");
+  assert.match(ok.text, /on the left/);
+  assert.match(summarize("persona-team", { runs: [{ name: "Raj, controller" }], suggestedTests: [{}, {}] }).text, /2 things worth keeping an eye on/);
+});
+
+test("the visitor picker and brand counts distinguish public text from a completed audit", () => {
+  const audit = { purpose: "explore", inconclusive: true, pagesAudited: 0, publicPreview: { vendor: "Cloudflare" },
+    observationLimits: ["Cloudflare stopped tapp’s browser."], suggestedCustomers: [{}, {}, {}] };
+  const summary = summarize("audit", audit);
+  assert.equal(summary.tone, "caution");
+  assert.equal(summary.pill, "Public text only");
+  assert.match(summary.text, /staging/);
+  assert.match(auditCountsLine(audit), /Cloudflare/);
+  assert.doesNotMatch(JSON.stringify(summary), /nothing broken|press play/i);
 });

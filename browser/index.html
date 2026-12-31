@@ -46,7 +46,7 @@
 
     <section class="prompt-hero" aria-hidden="true">
       <!-- A device being driven: a cursor moves across realistic app screens while tapp checks
-           the result and schedules a weekly check on its own side. Respects prefers-reduced-motion. -->
+           the result and keeps an eye on it on its own side. Respects prefers-reduced-motion. -->
       <div class="hero-stage">
         <div class="hero-device">
           <span class="hero-notch"></span>
@@ -110,7 +110,7 @@
           <li class="hero-log-2">👆 Tapping “Add to cart”</li>
           <li class="hero-log-3">👆 Tapping “Checkout”</li>
           <li class="hero-log-4">📸 Checking the result · <b>✓ Order went through</b></li>
-          <li class="hero-log-5">🗓️ Scheduling weekly check · <em>Alerts ready</em></li>
+          <li class="hero-log-5">👀 Keeping an eye on it · <em>every day</em></li>
         </ul>
       </div>
     </section>
@@ -196,7 +196,7 @@
           <button type="button" role="tab" class="signin-tab" data-auth-mode="register" aria-selected="false">Create account</button>
         </div>
         <h2 id="signin-title">Sign in to tapp</h2>
-        <p class="signin-sub" id="signin-subtitle">Welcome back. Pick up your customer tests and saved checks.</p>
+        <p class="signin-sub" id="signin-subtitle">Welcome back. Pick up where you left off.</p>
         <div id="signin-providers"></div>
         <form id="signin-form" autocomplete="on">
           <label class="signin-field">
@@ -229,11 +229,12 @@
         <select id="repository-switcher" class="repository-switcher hidden" aria-label="Current project"></select>
       </div>
       <nav class="primary-nav" aria-label="Product navigation">
-        <button data-view="overview" class="active"><span><svg><use href="#i-grid"/></svg></span><b class="nav-label">Overview</b></button>
-        <button data-view="runs"><span><svg><use href="#i-play"/></svg></span><b class="nav-label">Runs</b> <i id="run-count" class="zero">0</i></button>
-        <button data-view="findings"><span><svg><use href="#i-alert"/></svg></span><b class="nav-label">Findings</b> <i id="findings-count" class="zero">0</i></button>
-        <button data-view="coverage"><span><svg><use href="#i-map"/></svg></span><b class="nav-label">Coverage</b></button>
-        <button data-view="platforms"><span><svg><use href="#i-devices"/></svg></span><b class="nav-label">Platforms</b></button>
+        <button data-view="overview" class="active"><span><svg><use href="#i-grid"/></svg></span><b class="nav-label">Home</b></button>
+        <button data-view="tests"><span><svg><use href="#i-target"/></svg></span><b class="nav-label">Tests</b> <i id="test-count" class="zero">0</i></button>
+        <button data-view="runs"><span><svg><use href="#i-play"/></svg></span><b class="nav-label">History</b> <i id="run-count" class="zero">0</i></button>
+        <button data-view="findings" data-repo-only><span><svg><use href="#i-alert"/></svg></span><b class="nav-label">Findings</b> <i id="findings-count" class="zero">0</i></button>
+        <button data-view="coverage" data-repo-only><span><svg><use href="#i-map"/></svg></span><b class="nav-label">Coverage</b></button>
+        <button data-view="platforms" data-repo-only><span><svg><use href="#i-devices"/></svg></span><b class="nav-label">Platforms</b></button>
         <button data-view="admin" id="admin-nav" class="hidden"><span><svg><use href="#i-admin"/></svg></span><b class="nav-label">Admin</b></button>
       </nav>
       <div class="sidebar-project">
@@ -267,6 +268,7 @@
         <section class="stage" id="stage">
           <div class="recon-stage hidden" id="recon-stage"></div>
           <div class="customer-picker-stage hidden" id="customer-picker-stage" aria-live="polite"></div>
+          <div class="outcome-stage hidden" id="outcome-stage"></div>
           <div class="device-stage">
             <div class="device-frame" id="device-frame">
               <span class="notch"></span>
@@ -346,39 +348,13 @@
         <div class="command-bar"><div><h1>Admin</h1><p>Everything this deployment knows about itself. Never a credential — those are encrypted and are not decrypted to be looked at.</p></div></div>
         <div id="admin-body"><div class="empty">Loading…</div></div>
       </section>
+      <section class="workspace-view" data-view-panel="tests">
+        <div class="view-heading simple"><div><h1>Tests</h1><p id="tests-note"></p></div></div>
+        <div id="tests-list"></div>
+        <section class="tell-me hidden" id="alerts-panel"><h2>When something breaks</h2><div id="alerts-body"></div></section>
+      </section>
       <section class="workspace-view" data-view-panel="runs">
-        <div class="view-heading simple"><div><p class="eyebrow">Runs</p><h1>Every run, with its evidence</h1><p>Customer tests and site scans. Select any run to watch its video, read the breakdown, or open the full visual report.</p></div><button class="primary" id="run-gate" data-repo-only>Run release gate</button></div>
-
-        <section class="panel section scheduler-card hidden" id="alerts-panel">
-          <div class="scheduler-head">
-            <div>
-              <p class="eyebrow">Automated monitoring</p>
-              <h2>Tell me, don't make me look</h2>
-              <p>Schedule any website or saved check to re-run automatically for free. tapp alerts you only when something breaks — and again when it's fixed.</p>
-            </div>
-          </div>
-          <form class="scheduler-form" id="schedule-form" autocomplete="off">
-            <input id="schedule-target" name="target" type="text" list="schedule-suggestions" placeholder="Website URL or pick a saved check…" required>
-            <datalist id="schedule-suggestions"></datalist>
-            <select id="schedule-frequency" name="frequency" aria-label="Frequency">
-              <option value="daily">Daily</option>
-              <option value="weekly">Weekly</option>
-            </select>
-            <button class="primary" type="submit" id="schedule-add">＋ Schedule</button>
-          </form>
-          <div id="schedules-list" class="schedules-list"></div>
-          <div class="saved-checks-section hidden" id="saved-checks-section">
-            <div class="saved-checks-head">
-              <span class="scheduler-alerts-label">Saved checks</span>
-              <small>Re-run anytime for free — no AI needed</small>
-            </div>
-            <div id="saved-checks-list" class="saved-checks-list"></div>
-          </div>
-          <div class="scheduler-alerts">
-            <span class="scheduler-alerts-label">Alert channel</span>
-            <div id="alerts-body"></div>
-          </div>
-        </section>
+        <div class="view-heading simple"><div><h1>History</h1></div><button class="primary" id="run-gate" data-repo-only>Run release gate</button></div>
 
         <div class="split-view">
           <section class="panel list-panel" id="runs-list"><div class="empty">No runs yet.</div></section>
@@ -426,12 +402,12 @@
     <section class="signin-card premium-card" role="dialog" aria-modal="true" aria-labelledby="premium-title">
       <button type="button" class="signin-close" data-premium-close aria-label="Close"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
       <span class="premium-badge">PREMIUM</span>
-      <h2 id="premium-title">Run all customers at once &amp; describe your own</h2>
-      <p class="signin-sub" id="premium-subtitle">Run up to 10 customers at the same time or describe any custom visitor in plain English.</p>
+      <h2 id="premium-title">Send everyone at once, or someone you have in mind</h2>
+      <p class="signin-sub" id="premium-subtitle">Say who they are and what they came for.</p>
       <ul class="premium-perks">
-        <li><span>⚡</span><div><strong>Run all customers in parallel</strong><small>Watch up to 10 realistic customers try your site at once and merge every finding into one report.</small></div></li>
-        <li><span>✨</span><div><strong>Describe your own customers</strong><small>Test any specific audience, device, or goal in plain English.</small></div></li>
-        <li><span>🔁</span><div><strong>150 AI customer tests / month</strong><small>Plus unlimited free saved check re-runs, daily schedules, and Slack or Discord alerts.</small></div></li>
+        <li><span>⚡</span><div><strong>Up to 10 people at once</strong><small>One report from all of them.</small></div></li>
+        <li><span>✨</span><div><strong>Your own visitor</strong><small>Any person, device or goal, in your words.</small></div></li>
+        <li><span>🔁</span><div><strong>150 visits a month</strong><small>Tests you turn on are checked every day.</small></div></li>
       </ul>
       <div class="premium-price-strip">
         <div class="premium-tier-pill"><span>Pro</span><b>$29<small>/mo</small></b></div>

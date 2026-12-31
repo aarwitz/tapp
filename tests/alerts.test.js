@@ -28,7 +28,7 @@ test("the message says what happened in words a person can act on", () => {
   assert.match(broke.text, /stopped working/);
   assert.match(broke.text, /Coach books a session/);
   assert.match(broke.text, /3 of 7 steps/);
-  assert.match(broke.text, /https:\/\/app\.runtapp\.com\/#runs/);
+  assert.match(broke.text, /https:\/\/app\.runtapp\.com\/#tests/);
   assert.equal(broke.state, "failing");
   const back = alertMessage({ kind: "recovered", journey: "Coach books a session", status: passing, origin: "" });
   assert.match(back.text, /working again/);
@@ -69,7 +69,9 @@ test("the stored URL is write-only: the owner is told where it points, never wha
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-alerts-"));
   const id = "a".repeat(24);
   const store = AlertStore.forAccount(root, id);
-  assert.deepEqual(store.summary(), { configured: false, host: null, updatedAt: null, lastDelivery: null });
+  assert.deepEqual(store.summary(), { configured: false, host: null, updatedAt: null, lastDelivery: null, email: true });
+  store.write({ email: false });
+  assert.equal(store.summary().email, false, "email is theirs to switch off");
   store.write({ webhook: "https://hooks.slack.com/services/T000/B000/XXXXSECRETXXXX" });
   const summary = store.summary();
   assert.equal(summary.configured, true);
@@ -81,7 +83,7 @@ test("the stored URL is write-only: the owner is told where it points, never wha
 
 test("a brand's surface that stopped answering is told in plain words, with the reason and where to look (ADR-0013)", () => {
   const broke = brandAlertMessage({ kind: "broke", brand: "Acme Bakery", surface: { kind: "app-store", label: "App Store", handle: "id123", note: "No listing with that id in Apple's catalog." }, origin: "https://app.runtapp.com/" });
-  assert.equal(broke.text, "❌ “Acme Bakery”: App Store id123 stopped answering — No listing with that id in Apple's catalog. https://app.runtapp.com/#runs");
+  assert.equal(broke.text, "❌ “Acme Bakery”: App Store id123 stopped answering — No listing with that id in Apple's catalog. https://app.runtapp.com/#tests");
   assert.equal(broke.state, "broke");
   const back = brandAlertMessage({ kind: "recovered", brand: "Acme Bakery", surface: { kind: "website", label: "Website", handle: "acme.test", note: "Reachable: Acme Bakery" } });
   assert.equal(back.text, "✅ “Acme Bakery”: Website is answering again — Reachable: Acme Bakery.");

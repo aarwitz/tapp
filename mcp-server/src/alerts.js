@@ -16,7 +16,7 @@ export const ALERT_EVENTS = Object.freeze(["broke", "recovered"]);
 /** Did this result change anything worth telling someone about? */
 /** A brand's surface that stopped answering, or is answering again (ADR-0013). */
 export function brandAlertMessage({ kind, brand, surface, origin = "" }) {
-  const where = origin ? `${origin.replace(/\/$/, "")}/#runs` : "";
+  const where = origin ? `${origin.replace(/\/$/, "")}/#tests` : "";
   const name = `${surface.label}${surface.handle && surface.kind !== "website" ? ` ${surface.handle}` : ""}`;
   const reason = String(surface.note || "").trim().replace(/\.$/, "");
   if (kind === "broke") {
@@ -35,11 +35,11 @@ export function alertForChange({ previous, current }) {
 
 /** What the message says. Plain words, and never a credential — a journey holds none. */
 export function alertMessage({ kind, journey, status, origin = "" }) {
-  const where = origin ? `${origin.replace(/\/$/, "")}/#runs` : "";
+  const where = origin ? `${origin.replace(/\/$/, "")}/#tests` : "";
   if (kind === "broke") {
-    const detail = status.total ? ` It got ${status.executed} of ${status.total} steps in.` : "";
+    const detail = status.failure?.text ? ` ${status.failure.text}` : status.total ? ` It got ${status.executed} of ${status.total} steps in.` : "";
     return {
-      text: `❌ “${journey}” stopped working.${detail}${where ? ` Evidence: ${where}` : ""}`,
+      text: `❌ “${journey}” stopped working.${detail}${where ? ` See it: ${where}` : ""}`,
       journey, state: "failing", at: status.at, executed: status.executed, total: status.total,
     };
   }
@@ -121,9 +121,10 @@ export class AlertStore {
   /** The URL is a secret of sorts — anyone holding it can post into that channel. Show its shape. */
   summary() {
     const settings = this.read();
-    if (!settings.webhook) return { configured: false, host: null, updatedAt: null, lastDelivery: settings.lastDelivery || null };
+    const email = settings.email !== false;
+    if (!settings.webhook) return { configured: false, host: null, updatedAt: null, lastDelivery: settings.lastDelivery || null, email };
     let host = "a webhook";
     try { host = new URL(settings.webhook).host; } catch { /* keep the generic word */ }
-    return { configured: true, host, updatedAt: settings.updatedAt || null, lastDelivery: settings.lastDelivery || null };
+    return { configured: true, host, updatedAt: settings.updatedAt || null, lastDelivery: settings.lastDelivery || null, email };
   }
 }

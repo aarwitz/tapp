@@ -13,8 +13,10 @@ export const customerProductContract = Object.freeze({
   repositorySources: ["local-path", "github"],
   entryLayers: ["repository", "website"],
   views: [
-    { id: "overview", label: "Overview", capabilities: ["target-selection", "release-check", "live-feed", "progress-transcript", "live-session", "flow-recording", "latest-evidence"] },
-    { id: "runs", label: "Runs", capabilities: ["run-history", "run-detail", "evidence-page", "website-audit"] },
+    { id: "overview", label: "Home", capabilities: ["target-selection", "release-check", "live-feed", "progress-transcript", "live-session", "flow-recording", "latest-evidence"] },
+    // What the owner said yes to and tapp keeps checking: nothing is here by itself.
+    { id: "tests", label: "Tests", capabilities: ["test-on-off", "test-run", "failure-moment", "alerts"] },
+    { id: "runs", label: "History", capabilities: ["run-history", "run-detail", "evidence-page", "website-audit"] },
     // Findings and Coverage are how a run is READ. The engine keeps every finding distinct, by
     // type|screen|target, so a regression stays visible; that same identity makes one site-wide
     // problem arrive as thirty-four lines. Findings groups them for reading and drops none of

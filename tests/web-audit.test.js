@@ -422,3 +422,150 @@ test("watching an audit reports each page as it happens and changes nothing abou
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("the scan's pictures show the page, not the pop-up in front of it, and nothing is pressed", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const { chromium } = await import("playwright");
+  const { default: http } = await import("node:http");
+  // One pop-up on arrival, and a second that waits, on every page. Red is pop-up, green is the site.
+  const asked = [];
+  const server = http.createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    res.setHeader("content-type", "text/html");
+    res.end(`<!doctype html><html><head><title>Harbour</title><meta name="viewport" content="width=device-width"></head><body style="margin:0;background:#00aa00;overflow:hidden">
+      <main><h1>Harbour Books</h1>${"<p>Second-hand books bought and sold on the quay.</p>".repeat(20)}<a href="/two">Opening hours</a></main>
+      <div id="loc" role="dialog" style="position:fixed;inset:0;background:#ff0000;z-index:99"><h2>Find a shop closer to you</h2><button onclick="fetch('/pressed')">Use my location</button><button onclick="fetch('/pressed')">Not now</button></div>
+      <script>setTimeout(() => { const d = document.createElement("div"); d.style.cssText = "position:fixed;inset:0;background:#ff0000;z-index:100"; d.innerHTML = "<h2>10% off</h2><button onclick=\\"fetch('/pressed')\\">No thanks</button>"; document.body.append(d); }, 900)</script></body></html>`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-audit-popup-"));
+  const browser = await chromium.launch();
+  try {
+    const { auditWebSite } = await import("../mcp-server/src/web-audit.js");
+    const looks = [];
+    const result = await auditWebSite({ url: `http://127.0.0.1:${server.address().port}/`, pages: 2, delayMs: 0, capturesDir: home, onLook: (event) => { if (event.file) looks.push(event.file); } });
+    const reader = await browser.newPage();
+    const corner = async (file) => reader.evaluate(async (src) => {
+      const img = new Image(); img.src = src; await img.decode();
+      const canvas = Object.assign(document.createElement("canvas"), { width: img.width, height: img.height });
+      const ctx = canvas.getContext("2d"); ctx.drawImage(img, 0, 0);
+      const [r, g] = ctx.getImageData(img.width - 30, 500, 1, 1).data;
+      return r > g ? "pop-up" : "page";
+    }, `data:image/${file.endsWith("png") ? "png" : "jpeg"};base64,${fs.readFileSync(file).toString("base64")}`);
+    assert.equal(result.pages.length, 2);
+    for (const page of result.pages) {
+      assert.equal(await corner(page.frame), "page", "what the model is shown");
+      assert.equal(await corner(page.screenshot), "page", "what the report keeps");
+      assert.doesNotMatch(page.pageDigest.text, /closer to you/);
+      assert.equal(page.pageDigest.popup.says, "Find a shop closer to you", "the model is still told a visitor meets it");
+    }
+    for (const file of new Set(looks)) assert.equal(await corner(file), "page", "what the owner watches");
+    const reported = result.observations.filter((o) => o.type === "blocking_overlay");
+    assert.equal(reported.length, 1);
+    assert.match(reported[0].title, /covers the whole screen when the page opens: “Find a shop closer to you” \(its way out is “Not now”\)/);
+    assert.equal(await corner(path.join(result.capture.path, reported[0].evidence)), "pop-up", "its own picture is the proof");
+    assert.ok(!asked.some((line) => line.includes("/pressed")), "nothing on the site was pressed");
+    assert.ok(result.notChecked.some((line) => /pop-up/.test(line)));
+  } finally {
+    await browser.close(); server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Studio can plan from public text at a browser check without auditing the check itself", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const { auditWebSite } = await import("../mcp-server/src/web-audit.js");
+  const { createServer } = await import("node:http");
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === "/robots.txt") return res.end("User-agent: *\nDisallow: /hidden\n");
+    if (req.url === "/widget") return res.end("OK");
+    res.writeHead(403, { "content-type": "text/html", "cf-mitigated": "challenge" });
+    res.end('<title>Browser check</title><h1>Still checking</h1><iframe src="/widget"></iframe>');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-preview-"));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const calls = [];
+  const steps = [];
+  try {
+    const result = await auditWebSite({
+      url, pages: 4, timeoutMs: 1000, capturesDir: home, onLook: ({ step }) => steps.push(step),
+      publicPreviewFetch: async (href, options) => {
+        calls.push({ href, options });
+        return { url, contentType: "text/html; charset=UTF-8", status: 200, text: `
+          <title>Campus</title><body><p>Plan a visit to the campus and learn about all of our courses this summer.</p>
+          <nav><a href="/apply">Admissions</a><a href="/visit">Visit campus</a>
+          <a href="/hidden">Hidden</a><a href="/delete">Delete</a><a href="/other?token=xyz">Account</a>
+          <a href="https://example.org/offsite">Elsewhere</a></nav>
+          <script>fetch("/executed")</script><img src="${url}image"><iframe src="${url}embedded"></iframe>` };
+      },
+    });
+    assert.deepEqual(steps, ["start", "open", "verification", "preview"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].href, url);
+    assert.equal(calls[0].options.redirects, 0);
+    assert.match(calls[0].options.headers["user-agent"], /^tapp-audit\//);
+    assert.equal(result.publicPreview.vendor, "Cloudflare");
+    assert.deepEqual(result.publicPreview.links.map((link) => link.label), ["Admissions", "Visit campus"]);
+    assert.doesNotMatch(result.publicPreview.text, /Still checking|executed|xyz/);
+    assert.ok(requests.every((path) => ["/robots.txt", "/", "/widget", "/favicon.ico"].includes(path)), requests);
+    assert.equal(result.inconclusive, true);
+    assert.equal(result.pagesAudited, 0);
+    assert.deepEqual(result.pages, []);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.forAssistants.map((f) => f.type), ["bot_check"]);
+    assert.ok(fs.existsSync(path.join(result.capture.path, result.forAssistants[0].evidence)));
+    const report = JSON.parse(fs.readFileSync(path.join(result.capture.path, "report.json"), "utf8"));
+    assert.equal(report.inconclusive, true);
+    assert.equal(report.stopReason, "bot-check");
+    assert.equal(report.screensExplored, 0);
+    assert.match(report.headline, /public page text/i);
+    assert.doesNotMatch(fs.readFileSync(result.capture.report, "utf8"), /nothing (technically )?broken/i);
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("automatic verification can clear, but denials, restricted URLs and more checks never become a preview", browserTest, async (t) => {
+  if (!(await playwrightOrSkip(t))) return;
+  const { auditWebSite } = await import("../mcp-server/src/web-audit.js");
+  const { createServer } = await import("node:http");
+  let automatic = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/robots.txt") return res.end("User-agent: *\nDisallow: /private\n");
+    if (req.url === "/ordinary") { res.writeHead(403); return res.end("Forbidden"); }
+    if (req.url === "/automatic" && ++automatic > 1) {
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end("<title>Real page</title><h1>Admissions</h1>");
+    }
+    res.writeHead(req.url === "/automatic" ? 503 : 403, { "content-type": "text/html" });
+    res.end("<title>Just a moment...</title>Checking your browser. Cloudflare" +
+      (req.url === "/automatic" ? "<script>setTimeout(() => location.reload(), 100)</script>" : ""));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const previews = [];
+  const run = (route, extra = {}) => auditWebSite({ url: base + route, timeoutMs: 1000, publicPreviewFetch: async (url) => {
+    previews.push(url);
+    return { url, contentType: "text/html", status: 200, text: "<title>Just a moment...</title>Checking your browser. Cloudflare".repeat(5) };
+  }, ...extra });
+  try {
+    const result = await run("/automatic");
+    assert.equal(result.pages[0].title, "Real page");
+    assert.equal(result.forAssistants.some((f) => f.type === "bot_check"), false);
+    assert.equal(result.issues.some((f) => f.type === "network_error"), false);
+    await assert.rejects(run("/ordinary"), /Could not open .*HTTP 403$/);
+    await assert.rejects(run("/private"), /Cloudflare.*staging/);
+    await assert.rejects(run("/confirm"), /Cloudflare.*staging/);
+    await assert.rejects(run("/passive", { observationOnly: true }), /Cloudflare.*staging/);
+    await assert.rejects(run("/standard", { publicPreviewFetch: null }), /Cloudflare.*staging/);
+    assert.deepEqual(previews, []);
+    await assert.rejects(run("/check"), /Cloudflare.*staging/);
+    assert.deepEqual(previews, [base + "/check"]);
+  } finally {
+    server.close();
+  }
+});

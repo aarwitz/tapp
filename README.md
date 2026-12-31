@@ -52,7 +52,7 @@ Save the journeys that matter and replay them on every pull request, with no AI 
 reports what it saw. Only the repository-connected gate decides `pass`, `fail`, or `inconclusive`.
 
 ```yaml
-- uses: aarwitz/tapp@v0.35.21 # or pin the reviewed release commit SHA
+- uses: aarwitz/tapp@v0.36.0 # or pin the reviewed release commit SHA
   with:
     platform: web
     url: http://localhost:3000

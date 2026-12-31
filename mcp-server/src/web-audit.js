@@ -15,16 +15,17 @@ import { createRequire } from "module";
 import {
   NAV_TIMEOUT_MS, loadPlaywright, webBrowserLaunchOptions, launchWebBrowser, webContextOptions, installWebListenerTracking,
   waitForWebStability, captureElementEvidence, shouldReportWebRequestFailure, auditStructuralControls,
-  auditFindingsFromControls, slug, detectBlockingOverlay, chooseOverlayDismissal,
+  auditFindingsFromControls, slug,
 } from "./web-explorer.js";
+import { chooseOverlayDismissal, hidePopups, popupsInFront, showPopups } from "./web-popups.js";
 import { buildQaReport } from "./report.js";
 import { collectPageObservations, observationFindings, splitObservations, OBSERVATION_SCOPE } from "./page-observations.js";
 import { writeHtmlReport } from "./html-report.js";
 import { buildUiMapFromMarkers, writeUiMap } from "./ui-map.js";
 import { writeCaptureProvenance } from "./capture-provenance.js";
 import { passiveUrlRisk } from "./business-observation.js";
-import { botProtectionOn } from "./bot-protection.js";
-import { collectAgentReadiness, agentReadinessFindings, robotsKeepsAssistantsOut, challengeVendor, servedText, ASSISTANT_SCOPE } from "./agent-readiness.js";
+import { botProtectionOn, openWebDocument, challengeMessage } from "./bot-protection.js";
+import { collectAgentReadiness, agentReadinessFindings, robotsKeepsAssistantsOut, challengeVendor, ASSISTANT_SCOPE } from "./agent-readiness.js";
 
 const require = createRequire(import.meta.url);
 const VERSION = (() => { try { return require("../../package.json").version; } catch { return "0.0.0"; } })();
@@ -36,7 +37,11 @@ const LINK_CHECK_TIMEOUT_MS = 10_000;
 
 // What an audit does and does not look at. Spelled out so a report never borrows the exploration
 // run's "checked for" list and claims clicks that never happened.
-export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1, wiringUnverifiable = [], botChecks = 0, protectedForms = [] } = {}) {
+export function auditScope({ linksChecked = { total: 0, checked: 0 }, pages = 1, wiringUnverifiable = [], botChecks = 0, protectedForms = [], publicPreview = null } = {}) {
+  if (publicPreview) return {
+    checkedFor: ["Text and navigation labels in the public HTML at the requested URL"],
+    notChecked: ["The rendered page, layout, links, controls and any customer actions"],
+  };
   const checkedFor = [
     "controls that were never alive: dead in-page anchors, placeholder links, aria-controls naming nothing, buttons with no handler/form/link",
     "images that failed to load",
@@ -202,7 +207,7 @@ async function checkLinks(context, links, { limit, pageUrl, onChecked = null, de
         }
         const status = res.status();
         if (status === 404 || status === 410) findings.push({ type: "broken_link", severity: "medium", title: `Link ${where} → ${pathOf} answers ${status}`, target: href, url: href });
-        else if (status >= 500) findings.push({ type: "broken_link", severity: "high", title: `Link ${where} → ${pathOf} answers ${status}`, target: href, url: href });
+        else if (status >= 500 && res.headers()["cf-mitigated"] !== "challenge") findings.push({ type: "broken_link", severity: "high", title: `Link ${where} → ${pathOf} answers ${status}`, target: href, url: href });
       } catch (error) {
         // One dropped connection is not a broken link; a second is worth a low-severity note.
         await new Promise((r) => setTimeout(r, 1000));
@@ -210,7 +215,7 @@ async function checkLinks(context, links, { limit, pageUrl, onChecked = null, de
           const retry = await context.request.fetch(href, { method: "GET", maxRedirects: 5, timeout: LINK_CHECK_TIMEOUT_MS, failOnStatusCode: false });
           const status = retry.status();
           if (status === 404 || status === 410) findings.push({ type: "broken_link", severity: "medium", title: `Link ${where} → ${pathOf} answers ${status}`, target: href, url: href });
-          else if (status >= 500) findings.push({ type: "broken_link", severity: "high", title: `Link ${where} → ${pathOf} answers ${status}`, target: href, url: href });
+          else if (status >= 500 && retry.headers()["cf-mitigated"] !== "challenge") findings.push({ type: "broken_link", severity: "high", title: `Link ${where} → ${pathOf} answers ${status}`, target: href, url: href });
         } catch (again) {
           findings.push({ type: "broken_link", severity: "low", title: `Link ${where} → ${pathOf} could not be fetched twice (${String(again?.message || again).split("\n")[0].slice(0, 80)})`, target: href, url: href });
         }
@@ -301,6 +306,50 @@ async function firstSight(page, file) {
   } catch { return null; }
 }
 
+// Studio can suggest visitors from an independently available public document. Never load
+// that document into the visited site, follow its links, run its scripts or count it as a test.
+async function readPublicPreview(context, target, challenge, fetchPage, robots, deadline) {
+  const url = target.href.split("#")[0];
+  if (challenge.url !== url || passiveUrlRisk(url) || !robotsAllows(robots, target.pathname + target.search)) return null;
+  const timeout = Math.min(5000, deadline ? deadline - Date.now() : Infinity);
+  if (timeout <= 0) return null;
+  const result = await fetchPage(url, {
+    timeout, redirects: 0, maxBytes: 512 * 1024,
+    headers: { "user-agent": `tapp-audit/${VERSION} (+https://runtapp.com)`, accept: "text/html" },
+  });
+  if (result.status !== 200 || result.url !== url || result.challenged || !/^text\/html\b/i.test(result.contentType || "")) return null;
+  const blank = await context.newPage();
+  try {
+    await blank.route("**/*", (route) => route.abort());
+    const digest = await blank.evaluate(({ html, url }) => {
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      doc.querySelectorAll("script,style,noscript,template,svg,[hidden]").forEach((node) => node.remove());
+      const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+      const origin = new URL(url).origin;
+      const links = new Map();
+      for (const a of doc.querySelectorAll("a[href]")) {
+        const label = clean(a.getAttribute("aria-label") || a.textContent).slice(0, 80);
+        let dest;
+        try { dest = new URL(a.getAttribute("href"), url); } catch { continue; }
+        if (label.length < 2 || dest.origin !== origin || dest.search || dest.hash || dest.href === url) continue;
+        if (!links.has(dest.href)) links.set(dest.href, label);
+        if (links.size >= 80) break;
+      }
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+      let text = "";
+      while (text.length < 5000 && walker.nextNode()) text += " " + clean(walker.currentNode.data);
+      return { title: clean(doc.title).slice(0, 140), text: clean(text).slice(0, 5000), links: [...links] };
+    }, { html: result.text, url });
+    if (!digest.title || digest.text.length < 80 || challengeVendor(result.text, digest)) return null;
+    const links = digest.links.filter(([href]) => !passiveUrlRisk(href) && robotsAllows(robots, new URL(href).pathname))
+      .slice(0, 40).map(([href, label]) => ({ href, label }));
+    return { url, title: digest.title, text: digest.text, links, vendor: challenge.vendor, status: challenge.status,
+      note: `${challenge.vendor === "a bot check" ? "A bot check" : challenge.vendor} stopped tapp’s browser. These suggestions come from public page text. Live visits may also be blocked.` };
+  } finally {
+    await blank.close().catch(() => {});
+  }
+}
+
 // One page, inside an already-open context. Collects everything, then (if a capture is open) shoots
 // the page and each named element and appends the markers.
 async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests = new WeakSet(), observationOnly = false, allowLink = () => true, look = null, deadline = 0 }) {
@@ -318,6 +367,13 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
   page.on("pageerror", (err) => loadIssue("js_exception", "high", `Uncaught JS exception: ${String(err.message || err).slice(0, 120)}`, `js:${String(err.message || err).slice(0, 120)}`));
   page.on("response", (res) => {
     try {
+      // A previous verification document (and its assets) is not part of the destination.
+      // The main document's final status is handled by openWebDocument below.
+      if (res.request().isNavigationRequest() && res.frame() === page.mainFrame()) {
+        loadFindings.length = 0;
+        seenLoad.clear();
+        return;
+      }
       const u = new URL(res.url());
       if (u.origin !== origin) return;
       if (res.status() >= 500) loadIssue("network_error", "high", `${res.status()} from ${u.pathname.slice(0, 80)}`, u.pathname);
@@ -337,18 +393,33 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
 
   try {
     look?.({ step: "open" });
-    const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: bounded });
-    if (response && response.status() >= 400) {
-      // A 403 that is really a bot check is the agent-readiness finding of the whole site: say
-      // which wall it was, because an assistant acting for a customer meets the same one.
-      const html = await response.text().catch(() => "");
-      const vendor = challengeVendor(html, { title: (html.match(/<title[^>]*>([^<]*)/i) || [])[1] || "", text: servedText(html) });
-      throw new Error(`Could not open ${target.href}: HTTP ${response.status()}${vendor ? ` — ${vendor} stood in front of the page; an assistant acting for a customer meets the same wall` : ""}`);
+    const { response, html: servedHtml, challenge } = await openWebDocument(page, target.href, {
+      timeoutMs: bounded, deadline, onChallenge: (vendor) => look?.({ step: "verification", vendor }),
+    });
+    if (challenge) {
+      if (capture) {
+        const name = `evidence_${++capture.evidence}_bot_check.png`;
+        await page.screenshot({ path: path.join(capture.dir, name), timeout: 2000 })
+          .then(() => { challenge.evidence = name; }).catch(() => {});
+      }
+      throw Object.assign(new Error(challengeMessage(challenge)), { challenge });
     }
-    // The document as served, for the checks that compare it with the page as drawn.
-    const servedHtml = response ? await response.text().catch(() => "") : "";
+    if (response && response.status() >= 400) throw new Error(`Could not open ${target.href}: HTTP ${response.status()}`);
+    // A pop-up in front of the page is the first thing a visitor meets, so it gets its own picture
+    // and is reported. Then tapp looks past it: it is hidden in tapp's own browser, nothing on the
+    // site is pressed or answered. Until 2026-12-28 the scan only reported it, and every picture
+    // the owner and the model saw was a picture of the pop-up.
+    const popups = [];
+    let popupPicture = "", pictured = 0;
+    const lookPast = () => hidePopups(page, { before: async (layers) => {
+      // One picture a page: of the biggest, which is the one reported.
+      const biggest = Math.max(0, ...layers.filter((layer) => layer.heading || layer.labels.length).map((layer) => layer.share));
+      if (!capture || biggest <= pictured) return;
+      const name = `popup_${capture.states + 1}.jpg`;
+      await page.screenshot({ path: path.join(capture.dir, name), type: "jpeg", quality: 72, timeout: 4_000 }).then(() => { popupPicture = name; pictured = biggest; }).catch(() => {});
+    } }).then((hidden) => { popups.push(...hidden); }).catch(() => {});
     const takeSight = look && capture
-      ? (name) => firstSight(page, path.join(capture.dir, `look_${capture.states + 1}_${name}.jpg`))
+      ? async (name) => { await lookPast(); return firstSight(page, path.join(capture.dir, `look_${capture.states + 1}_${name}.jpg`)); }
       : null;
     const preview = takeSight?.("preview").then((sight) => {
       if (sight && (sight.content.length || sight.controls.length)) {
@@ -358,12 +429,16 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     });
     await waitForWebStability(page, { timeoutMs: Math.min(5_000, bounded) });
     const early = await preview;
+    await lookPast();
     const sight = takeSight ? await takeSight("settled") || early : null;
     if (sight && !(early?.content.length || early?.controls.length)) {
       look({ step: "see", file: sight.file, boxes: sight.content.length ? sight.content : sight.controls, allBoxes: sight.all });
     }
     look?.({ step: "controls", ...(sight ? { file: sight.file } : {}), boxes: sight?.controls || [], ...(sight?.all?.length ? { allBoxes: sight.all } : {}) });
+    // The pop-up's own controls are part of what was served: a dead button in it is still dead.
+    await showPopups(page);
     const controls = await auditStructuralControls(page);
+    await lookPast();
     look?.({ step: "controls", count: controls.controlCount, boxes: sight?.controls || [], ...(sight?.all?.length ? { allBoxes: sight.all } : {}) });
     const health = await auditPageHealth(page);
     const allowedLinks = health.links.filter(allowLink);
@@ -378,18 +453,21 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     // issue count never quietly includes opinions. See page-observations.js.
     look?.({ step: "problems", boxes: sight?.all?.length ? sight.all : (sight?.content || []), ...(sight?.all?.length ? { allBoxes: sight.all } : {}) });
     const observations = observationFindings(await collectPageObservations(page));
-    // A pop-up in front of the page is the first thing a visitor meets, and the read-only pass
-    // cannot press it — that is the promise. So say it is there, name it, and name the way out
-    // it offers, rather than quietly judging a page that was never visible.
-    const overlay = await detectBlockingOverlay(page).catch(() => null);
-    if (overlay) {
-      const wayOut = chooseOverlayDismissal(overlay.buttons);
+    await lookPast();
+    // What a visitor meets first, named with the way out it offers.
+    const met = popups.filter((layer) => layer.heading || layer.labels.length).sort((a, b) => b.share - a.share)[0] || null;
+    const wayOut = met ? chooseOverlayDismissal(met.labels.flatMap((entry) => [entry.label, entry.also])) : null;
+    if (met) {
+      const size = met.share >= 85 ? "the whole screen" : met.share >= 40 ? "about half the screen" : "part of the screen";
       observations.push({
-        category: "polish", severity: "medium", type: "blocking_overlay",
-        title: `A pop-up covers the page${overlay.heading ? `: “${overlay.heading}”` : ""} — nothing was clicked, so what it covers was not seen${wayOut ? ` (its way out is “${wayOut}”)` : ""}`,
-        target: overlay.heading || overlay.buttons[0] || "overlay",
+        category: "polish", severity: met.share >= 40 ? "medium" : "low", type: "blocking_overlay",
+        title: `A pop-up covers ${size} when the page opens${met.heading ? `: “${met.heading}”` : ""}${wayOut ? ` (its way out is “${wayOut}”)` : ""}`,
+        target: met.heading || met.labels[0]?.label || "overlay",
+        ...(popupPicture ? { evidence: popupPicture } : {}),
       });
     }
+    // Rare: something put it straight back. Then the pictures really are of the pop-up; say so.
+    const stillCovered = (await popupsInFront(page, { minShare: 25 })).length > 0;
     // What an assistant acting for a customer meets on this page — a third kind, apart from
     // defects and from what a person would notice. See agent-readiness.js.
     const forAssistants = agentReadinessFindings(await collectAgentReadiness(page, { servedHtml, isHome: target.pathname === "/" }));
@@ -402,6 +480,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     let framePath = "";
     if (capture) {
       look?.({ step: "pictures", boxes: [] });
+      await lookPast();
       capture.states += 1;
       const stateName = `state_${capture.states}_${slug(target.pathname === "/" ? (controls.title || "home") : target.pathname)}.png`;
       statePath = path.join(capture.dir, stateName);
@@ -410,6 +489,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
       // full-page shot of a long marketing page is a tall sliver once it is fitted into a
       // device stage, so write a viewport-shaped frame alongside it for anything watching.
       framePath = path.join(capture.dir, `frame_${capture.states}.png`);
+      await lookPast();
       await page.screenshot({ path: framePath }).catch(() => { framePath = statePath; });
       capture.emit("STATE", { screen, url: page.url(), elements: controls.controlCount, role: "page", controls: controls.dead.map((d) => d.label).filter(Boolean).slice(0, 40), inputs: [], settled: true, screenshot: stateName });
       for (const f of [...findings, ...observations, ...forAssistants]) {
@@ -424,6 +504,7 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
     }
     for (const f of [...findings, ...observations, ...forAssistants]) delete f.selector;
     const protection = await botProtectionOn(page);
+    await lookPast();
     const pageDigest = await page.evaluate(() => {
       const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
       const vis = (el) => {
@@ -433,16 +514,16 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
         return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) !== 0 && r.width > 0 && r.height > 0;
       };
       const headings = [...document.querySelectorAll("h1,h2,h3")].filter(vis).map((e) => clean(e.innerText || e.textContent)).filter(Boolean).slice(0, 6);
-      const buttons = [...document.querySelectorAll("button,a[href],[role=button]")].filter(vis).map((e) => clean(e.getAttribute("aria-label") || e.textContent)).filter((t) => t.length >= 2 && t.length <= 50).slice(0, 12);
+      const buttons = [...document.querySelectorAll("button,a[href],[role=button]")].filter(vis).map((e) => clean(e.getAttribute("aria-label") || e.textContent)).filter((t) => t.length >= 2 && t.length <= 50).slice(0, 80);
       const inputs = [...document.querySelectorAll("input,textarea,select")].filter(vis).map((e) => clean(e.getAttribute("placeholder") || e.getAttribute("aria-label") || e.getAttribute("name") || "")).filter(Boolean).slice(0, 6);
-      const excerpt = clean(document.body?.innerText || "").slice(0, 650);
-      return { headings, buttons: [...new Set(buttons)].slice(0, 10), inputs: [...new Set(inputs)], excerpt };
+      const text = clean(document.body?.innerText || "").slice(0, 5000);
+      return { headings, buttons: [...new Set(buttons)].slice(0, 40), inputs: [...new Set(inputs)], excerpt: text.slice(0, 650), text };
     }).catch(() => null);
 
     return {
       url: page.url(),
       title: controls.title,
-      ...(pageDigest ? { pageDigest } : {}),
+      ...(pageDigest ? { pageDigest: { ...pageDigest, ...(met ? { popup: { says: met.heading || met.text.slice(0, 90), offers: [...new Set(met.labels.map((entry) => entry.label))].slice(0, 6) } } : {}) } } : {}),
       observations,
       forAssistants,
       ...(forAssistants.some((f) => f.type === "bot_check") ? { botCheck: true } : {}),
@@ -455,7 +536,8 @@ async function auditOnePage(context, target, { timeoutMs, linkCheckLimit, captur
       // Why the wiring-dependent checks were skipped on this page, if they were.
       ...(controls.wiringUnverifiable ? { wiringUnverifiable: controls.wiringUnverifiable } : {}),
       findings,
-      ...(overlay ? { blockedByOverlay: true } : {}),
+      ...(met ? { popup: { heading: met.heading, share: met.share, wayOut } } : {}),
+      ...(stillCovered ? { blockedByOverlay: true } : {}),
       ...(statePath ? { screenshot: statePath } : {}),
       ...(framePath ? { frame: framePath } : {}),
       links: allowedLinks,
@@ -481,22 +563,23 @@ export function auditCaptureId(now = new Date()) {
   return `web-audit-${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
 }
 
-function finalizeCapture(capture, { startUrl, pages, findings, robotsBlocked, linksChecked, observationLimits = [], skippedLinks = [], wiringUnverifiable = [], botChecks = 0, protectedForms = [] }) {
-  capture.emit("COMPLETE", { actions: 0, screens: pages.length, credentialsProvided: false, credentialsUsed: false, timedOut: false, stop: "audit-complete", readOnly: true, robotsBlocked });
+function finalizeCapture(capture, { startUrl, pages, findings, robotsBlocked, scope, observationLimits = [], skippedLinks = [], publicPreview }) {
+  const stop = publicPreview ? "bot-check" : "audit-complete";
+  capture.emit("COMPLETE", { actions: 0, screens: pages.length, credentialsProvided: false, credentialsUsed: false, timedOut: false, stop, readOnly: true, robotsBlocked });
   capture.close();
   const markers = path.join(capture.dir, "ocqa-markers.txt");
   const report = buildQaReport(markers, { platform: "web", target: startUrl });
   if (!report) return null;
   // The exploration report's coverage floor and wording assume clicks; an audit has none by design.
-  const scope = auditScope({ linksChecked, pages: pages.length, wiringUnverifiable, botChecks, protectedForms });
   const counts = report.deterministicFindingCounts || report.findingCounts || { critical: 0, high: 0, medium: 0, low: 0 };
   Object.assign(report, {
     kind: "tapp-structural-audit",
     readOnly: true,
     inconclusive: observationLimits.length > 0,
-    runStatus: "completed",
-    stopReason: "audit-complete",
-    headline: observationLimits.length > 0
+    runStatus: publicPreview ? "limited" : "completed",
+    stopReason: stop,
+    ...(publicPreview ? { publicPreview: { title: publicPreview.title, links: publicPreview.links } } : {}),
+    headline: publicPreview ? publicPreview.note : observationLimits.length > 0
       ? `Passive audit of ${pages.length} page(s): ${findings.length} finding(s). Observation restrictions limited rendering; inspect those limits before attributing findings to the app.`
       : findings.length === 0
       ? `Read-only audit of ${pages.length} page(s) — nothing broken was observed. Nothing was clicked; this says the page is served without structural defects, not that the product works.`
@@ -540,6 +623,7 @@ export async function auditWebSite({
   url, pages = 1, timeoutMs = NAV_TIMEOUT_MS, device = "", viewport = "",
   linkCheckLimit = AUDIT_LINK_CHECK_LIMIT, delayMs = AUDIT_CRAWL_DELAY_MS, maxDurationMs = 0,
   capturesDir = "", captureId = "", onPage = null, onLook = null, observationOnly = false, recordVideo = false,
+  publicPreviewFetch = null,
 }) {
   let start;
   try { start = new URL(url); }
@@ -602,6 +686,8 @@ export async function auditWebSite({
     } catch { /* unreachable robots.txt: everything allowed */ }
 
     const results = [];
+    const challenges = [];
+    let publicPreview = null;
     const robotsBlocked = [];
     const skippedLinks = new Map();
     const allowLink = link => {
@@ -634,6 +720,25 @@ export async function auditWebSite({
         result = await auditOnePage(context, target, { timeoutMs, linkCheckLimit, capture, blockedRequests, observationOnly, allowLink, deadline,
           look: tell ? (event) => tell({ ...event, page: results.length + 1, path: target.pathname }) : null });
       } catch (error) {
+        if (error.challenge) {
+          const { vendor, evidence } = error.challenge;
+          const [finding] = agentReadinessFindings([{ kind: "bot_check", vendor }]);
+          const issue = { ...finding, screen: target.pathname, url: target.href, ...(evidence ? { evidence } : {}) };
+          challenges.push(issue);
+          capture?.emit("ISSUE", issue);
+          if (results.length === 0) {
+            // Only the Studio's visitor picker may use a public preview. A regular audit
+            // still needs a rendered page, and a restricted observation never adds a GET.
+            if (!publicPreviewFetch || observationOnly) throw error;
+            tell?.({ step: "preview", vendor });
+            publicPreview = await readPublicPreview(context, target, error.challenge, publicPreviewFetch, robots, deadline).catch(() => null);
+            if (!publicPreview) throw error;
+            observationLimits.add(publicPreview.note);
+          } else {
+            observationLimits.add(`${vendor} stopped tapp’s browser on ${target.pathname}. The remaining pages were not checked.`);
+          }
+          break;
+        }
         if (results.length === 0) throw error;
         result = { url: target.href, title: "", controlsExamined: 0, linksChecked: { total: 0, checked: 0 }, links: [],
           findings: [{ type: "broken_link", severity: "medium", title: `Page ${target.pathname} did not open: ${String(error?.message || error).slice(0, 120)}`, target: target.href, url: target.href, screen: target.pathname }] };
@@ -651,6 +756,9 @@ export async function auditWebSite({
         let next;
         try { next = new URL(link.href); } catch { continue; }
         if (observationOnly && next.origin !== start.origin) continue;
+        // "/index.html" is "/" under another name; reading it twice wastes one of very few pages.
+        const plain = new URL(next.pathname.replace(/\/index\.(?:html?|php)$/i, "/"), next.origin).href;
+        if (plain !== next.href && !next.search && queued.has(plain)) continue;
         if (/\.(pdf|zip|png|jpe?g|gif|svg|webp|mp4|mp3|css|js|xml|ico)$/i.test(next.pathname)) continue;
         queued.add(next.href);
         queue.push(next);
@@ -665,8 +773,8 @@ export async function auditWebSite({
     const robotsUrl = new URL("/robots.txt", start).href;
     const siteForAssistants = agentReadinessFindings(robotsKeepsAssistantsOut((agent) => robotsAllows(robots, "/", agent))).map((f) => ({ ...f, screen: "/", url: robotsUrl }));
     if (capture) for (const f of siteForAssistants) capture.emit("ISSUE", { type: f.type, severity: f.severity, category: f.category, title: f.title, screen: "/", target: f.target, url: robotsUrl });
-    const forAssistants = dedupeSiteIssues([...siteForAssistants, ...results.flatMap((r) => r.forAssistants || [])]);
-    const botChecks = results.filter((r) => r.botCheck).length;
+    const forAssistants = dedupeSiteIssues([...siteForAssistants, ...challenges, ...results.flatMap((r) => r.forAssistants || [])]);
+    const botChecks = challenges.length + results.filter((r) => r.botCheck).length;
     const protectedForms = results.map((r) => r.protectedForm).filter(Boolean);
     const coveredPages = results.filter((r) => r.blockedByOverlay).length;
     const issues = dedupeSiteIssues(findings);
@@ -674,10 +782,12 @@ export async function auditWebSite({
     const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
     for (const f of findings) if (f.severity in bySeverity) bySeverity[f.severity] += 1;
     const wiringUnverifiable = results.map((r) => r.wiringUnverifiable).filter(Boolean);
-    const scope = auditScope({ linksChecked: { total: linksTotal, checked: linksChecked }, pages: results.length, wiringUnverifiable, botChecks, protectedForms });
+    const scope = auditScope({ linksChecked: { total: linksTotal, checked: linksChecked }, pages: results.length, wiringUnverifiable, botChecks, protectedForms, publicPreview });
     const summary = {
       kind: "tapp-structural-audit",
       readOnly: true,
+      ...(challenges.length ? { inconclusive: true, observationLimits: [...observationLimits] } : {}),
+      ...(publicPreview ? { publicPreview } : {}),
       ...(observationOnly ? { observationOnly: true, observationLimits: [...observationLimits],
         inconclusive: observationLimits.size > 0,
         observationPolicy: "Fresh unauthenticated browser; no interactions; GET/HEAD only; no WebSockets or service workers. Page loads may still generate server logs and analytics. Restricted rendering may affect findings." } : {}),
@@ -709,7 +819,8 @@ export async function auditWebSite({
       checkedFor: scope.checkedFor,
       notChecked: [
         ...scope.notChecked,
-        ...(coveredPages ? [`whatever a pop-up covered on ${coveredPages} page(s) — a read-only pass never presses anything, so it was not seen (sign in and tapp gets past it and clicks)`] : []),
+        ...(results.some((r) => r.popup) ? ["whether the pop-up can be closed: tapp hid it in its own browser to read the page, and pressed nothing on the site"] : []),
+        ...(coveredPages ? [`whatever a pop-up covered on ${coveredPages} page(s): it came straight back when tapp looked past it`] : []),
         ...observationLimits,
         ...(skippedLinks.size ? ["Potential action/signed links and robots exclusions were not fetched; see skippedLinks."] : []),
       ],
@@ -717,7 +828,7 @@ export async function auditWebSite({
       capture: null,
     };
     if (capture) {
-      finalizeCapture(capture, { startUrl: start.href, pages: results, findings, robotsBlocked, linksChecked: { total: linksTotal, checked: linksChecked }, observationLimits: [...observationLimits], skippedLinks: [...skippedLinks.values()], wiringUnverifiable, botChecks, protectedForms });
+      finalizeCapture(capture, { startUrl: start.href, pages: results, findings, robotsBlocked, scope, observationLimits: [...observationLimits], skippedLinks: [...skippedLinks.values()], publicPreview });
       summary.capture = { id: capture.id, path: capture.dir, report: path.join(capture.dir, "report.html"), provenance };
       fs.writeFileSync(path.join(capture.dir, "audit.json"), JSON.stringify(summary, null, 2));
     }

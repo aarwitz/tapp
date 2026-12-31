@@ -10,7 +10,50 @@
 // (agent-readiness.js `challengeVendor`); a check inside a form is recognised by its widget, its
 // frame or the response field it adds to the form, which is what is on the page whether or not
 // the widget ever drew.
-import { challengeVendor } from "./agent-readiness.js";
+import { challengeVendor, servedText } from "./agent-readiness.js";
+
+// A challenge sometimes replaces itself with the requested document. Only a new top-level
+// document counts. A successful widget iframe or a change in the challenge's copy proves nothing.
+export async function openWebDocument(page, url, { timeoutMs = 15_000, deadline = 0, onChallenge } = {}) {
+  let latest;
+  const track = (response) => {
+    if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()
+      && !(response.status() >= 300 && response.status() < 400)) latest = response;
+  };
+  page.on("response", track);
+  try {
+    let response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+    const end = Math.min(deadline || Infinity, Date.now() + Math.min(5_500, timeoutMs));
+    let challenge;
+    while (response) {
+      const marked = response.headers()["cf-mitigated"] === "challenge";
+      const html = marked ? "" : await response.text().catch(() => "");
+      const title = (html.match(/<title[^>]*>([^<]*)/i) || [])[1] || "";
+      let vendor = marked ? "Cloudflare" : challengeVendor(html, { title });
+      // On a successful response, a title such as “Just a moment” alone is ambiguous.
+      if (!marked && response.status() >= 400) vendor ||= challengeVendor(html, { text: servedText(html) });
+      else if (!marked && vendor) vendor = challengeVendor(html, { text: servedText(html.replace(/<title[^>]*>[^<]*/i, "")) });
+      if (!vendor) return { response, html };
+      if (!challenge) onChallenge?.(vendor);
+      challenge = { vendor, status: response.status(), url: response.url() };
+      const remaining = end - Date.now();
+      if (remaining <= 0) break;
+      try {
+        if (latest === response) await page.waitForEvent("domcontentloaded", { timeout: remaining });
+        else await page.waitForLoadState("domcontentloaded", { timeout: remaining });
+      } catch { break; }
+      if (!latest || latest === response) break;
+      response = latest;
+    }
+    return { response, html: "", challenge };
+  } finally {
+    page.off("response", track);
+  }
+}
+
+export function challengeMessage({ vendor, status }) {
+  return `${vendor === "a bot check" ? "A bot check" : vendor} stopped tapp’s browser at a verification screen (HTTP ${status}). To test the live page, use a staging URL that allows automated visits.`;
+}
 
 export const BOT_CHECK_VENDORS = ["Cloudflare Turnstile", "reCAPTCHA", "hCaptcha"];
 

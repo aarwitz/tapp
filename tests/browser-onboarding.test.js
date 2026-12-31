@@ -86,16 +86,10 @@ test("without a repository the Studio explains how to open one, goes inside a we
     assert.doesNotMatch(chat, /tapp found a sign-in/, "no sign-in on this fixture, so nothing to ask");
     assert.equal(await page.locator("#device-frame.web").count(), 1, "the stage takes the browser's aspect ratio for a website");
 
-    // The Runs view stays clean: only the "Tell me, don't make me look" scheduler/alerts card
-    // above the runs list and selected run report.
+    // Nothing is being checked until the owner says so, and the Tests view says that.
+    await page.locator('.primary-nav [data-view="tests"]').click();
+    assert.match(await page.locator("#tests-note").innerText(), /Nothing is being checked yet/);
     await page.locator('.primary-nav [data-view="runs"]').click();
-    assert.equal(await page.locator("#journeys-panel").count(), 0);
-    assert.equal(await page.locator("#runs-audit-form").count(), 0);
-    await page.locator("#schedule-target").waitFor({ state:"visible", timeout:5000 });
-    await page.locator("#schedule-target").fill(site.url);
-    await page.locator("#schedule-add").click();
-    await page.locator("#schedules-list .schedule-row").first().waitFor({ state:"visible", timeout:5000 });
-    assert.match(await page.locator("#schedules-list").innerText(), /127\.0\.0\.1/);
 
     await page.locator("#runs-list .run-row").first().waitFor({ state:"visible" });
     const rows = await page.locator("#runs-list").innerText();
@@ -418,7 +412,7 @@ test("reading a site: three parts, updated in place, with a column that drags an
 
     // Choosing a customer keeps the same three parts: the docked chat and the folded sidebar.
     const customer = (n) => ({ id: `c${n}`, name: `Customer ${n}`, device: "desktop", goal: "Buy a mug.", why: "" });
-    job.progress = [...job.progress, { phase: "recon-design", text: "Designing realistic customer journeys…" }];
+    job.progress = [...job.progress, { phase: "recon-design", text: "Working out what this site is for, and who comes here…" }];
     await now.filter({ hasText: "Choosing who should try it" }).waitFor();
     Object.assign(job, { status: "completed", result: { purpose: "explore", pagesAudited: 2, issueCount: 0, suggestedCustomers: [customer(1), customer(2), customer(3)], firstImpressions: [] } });
     await page.locator(".picker-card").first().waitFor();

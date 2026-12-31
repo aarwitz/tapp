@@ -4,8 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { FlowLog, flowVariables, normalizeFlowStep, substituteFlowValue, isOptionalStep } from "./flow-runtime.js";
 import { loadPlaywright, webContextOptions } from "./web-explorer.js";
+import { dismissBlockingOverlay } from "./web-popups.js";
 import { findSignInSubmit } from "./sign-in.js";
 import { botProtectionOn } from "./bot-protection.js";
+import { keyWouldCommit, wouldCommit } from "./live-guard.js";
 
 const DEFAULT_TIMEOUT = 6000;
 
@@ -109,8 +111,7 @@ export async function humanClick(page, locator, { timeout = 10_000 } = {}) {
       try { await locator.click({ timeout: 3000 }); return; } catch { /* fall through */ }
     }
     // 4. A blocking overlay in front of everything.
-    const { dismissBlockingOverlay } = await import("./web-explorer.js");
-    if (await dismissBlockingOverlay(page).catch(() => false)) { await locator.click({ timeout: 3000 }); return; }
+    if (await dismissBlockingOverlay(page, { orHide: true }).catch(() => null)) { await locator.click({ timeout: 3000 }); return; }
     throw error;
   }
 }
@@ -285,8 +286,7 @@ async function clickPastOverlay(page, locator) {
   try { await locator.click({ timeout: 3000 }); return; }
   catch (error) {
     if (!/intercept|timeout/i.test(String(error?.message || error))) throw error;
-    const { dismissBlockingOverlay } = await import("./web-explorer.js");
-    if (!await dismissBlockingOverlay(page)) throw error;
+    if (!await dismissBlockingOverlay(page, { orHide: true })) throw error;
     await locator.click({ timeout: 3000 });
   }
 }
@@ -324,7 +324,6 @@ export async function signInOnPage(page, emailValue, passwordValue, budget = DEF
       }
     }
     if (overlaysCleared < 2) {
-      const { dismissBlockingOverlay } = await import("./web-explorer.js");
       if (await dismissBlockingOverlay(page).catch(() => null)) { overlaysCleared += 1; continue; }
     }
     if (!openerPressed && !emailSent) {
@@ -447,6 +446,10 @@ async function pollFor(page, find, timeout) {
   }
 }
 
+function refuseToCommit(commit) {
+  if (commit) throw new Error(`stopped before ‘${commit.label}’: it would send something for real, and this test is not allowed to`);
+}
+
 async function settle(page) {
   try { await page.waitForLoadState("domcontentloaded", { timeout: 3000 }); } catch {}
   await page.waitForTimeout(150);
@@ -547,7 +550,9 @@ async function readPageValue(page, of, pattern, budget) {
   return (m[1] ?? m[0]).trim();
 }
 
-export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout = DEFAULT_TIMEOUT, stepScreenshotDir = "", flowDir = "" }) {
+// `guard` is on when tapp replays a test against somebody's live site: a step that would pay, book
+// or send a form stops there unless the owner allowed it (live-guard.js).
+export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout = DEFAULT_TIMEOUT, stepScreenshotDir = "", flowDir = "", guard = false }) {
   const raw = normalizeFlowStep(step);
   const action = raw.action;
   const target = substituteFlowValue(raw.target, vars);
@@ -565,6 +570,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
     if (action === "tap") {
       const el = await find(target);
       if (!el) throw new Error(`could not find ‘${target}’${await visibleLabelsHint(page)}`);
+      if (guard) refuseToCommit(await wouldCommit(el));
       await humanClick(page, el, { timeout });
     } else if (action === "type" || action === "select") {
       const el = await pollFor(page, () => locateWebElement(page, target, { act: true, field: true }), findBudget);
@@ -606,6 +612,7 @@ export async function executeWebFlowStep({ page, step, vars = {}, defaultTimeout
       const el = onTarget ? await find(onTarget) : null;
       if (onTarget && !el) throw new Error(`could not find ‘${onTarget}’ to press ${key} on`);
       if (el) await el.focus();
+      if (guard) refuseToCommit(await keyWouldCommit(page, key));
       for (let i = 0; i < times; i += 1) {
         if (el) await el.press(key);
         else await page.keyboard.press(key);
@@ -799,7 +806,7 @@ export function resolveGateFlowUrl(declared, gateUrl) {
   }
 }
 
-export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVideoDir, variables = {}, strictOrigin = false, playwright, device = "", viewport = "", urlIsFallback = false, storageStatePath = "" }) {
+export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVideoDir, variables = {}, strictOrigin = false, playwright, device = "", viewport = "", urlIsFallback = false, storageStatePath = "", guard = false, moments = false }) {
   // urlIsFallback = the caller is a gate: the Flow's own page wins, rebased onto the gate's
   // deployment (see resolveGateFlowUrl). An explicit caller url (CLI positional) still overrides.
   const declaredUrl = flow.url || (/^https?:\/\//i.test(flow.app || "") ? flow.app : "");
@@ -845,6 +852,17 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
     if (outcome.status === "fail") failed = true;
   };
 
+  // What each step looked like when it worked, to set beside the picture if it ever fails.
+  const keepMoment = async (n, outcome = null) => {
+    if (!moments || !screenshotDir) return;
+    fs.mkdirSync(screenshotDir, { recursive: true });
+    if (outcome && ["assert_exists", "wait_for", "assert_text"].includes(outcome.action)) {
+      const seen = await locateWebElement(page, outcome.target).catch(() => null);
+      await seen?.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => {});
+    }
+    await page.screenshot({ path: path.join(screenshotDir, `moment-${n}.jpg`), type: "jpeg", quality: 70 }).catch(() => {});
+  };
+
   const requestPhase = async (steps) => {
     for (const step of steps) {
       try {
@@ -861,12 +879,13 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
     if (!failed) {
       await page.goto(startUrl, { waitUntil: "domcontentloaded" });
       await settle(page);
+      await keepMoment(0);
       for (const step of flow.steps) {
         if (strictOrigin && new URL(page.url()).origin !== new URL(startUrl).origin) {
           emit({action:"origin",target:"connected app",status:"fail",detail:"The workflow left the connected app origin. Authorize a supported sign-in route before continuing."});
           break;
         }
-        const outcome = await executeWebFlowStep({ page, step, vars, defaultTimeout: timeout, stepScreenshotDir: screenshotDir, flowDir });
+        const outcome = await executeWebFlowStep({ page, step, vars, defaultTimeout: timeout, stepScreenshotDir: screenshotDir, flowDir, guard });
         const here = pageKey(page);
         if (outcome.status === "pass" && ["type", "select", "upload"].includes(outcome.action)) fillingPage = here;
         if (outcome.status === "fail") {
@@ -879,6 +898,7 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
           }
         }
         emit(outcome);
+        if (outcome.status === "pass") await keepMoment(index, outcome);
         if (outcome.status === "blocked") {
           if (screenshotDir) {
             fs.mkdirSync(screenshotDir, { recursive: true });
@@ -889,6 +909,8 @@ export async function runWebFlow({ flow, url, logPath, screenshotDir, recordVide
         if (outcome.status === "fail" && screenshotDir) {
           fs.mkdirSync(screenshotDir, { recursive: true });
           await page.screenshot({ path: path.join(screenshotDir, `flow-failure-${index}.png`), fullPage: true }).catch(() => {});
+          // What was on the screen at that moment, which is the part a person recognises.
+          await page.screenshot({ path: path.join(screenshotDir, "failed-moment.jpg"), type: "jpeg", quality: 78 }).catch(() => {});
         }
         if (outcome.status === "fail" && !flow.continueOnFailure) break;
       }
