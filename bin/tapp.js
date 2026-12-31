@@ -1244,6 +1244,21 @@ switch (command) {
       console.log(`\n📸 Screenshot: ${out}`);
       break;
     }
+    if (platform === "macos") {
+      requireMacFor("Mac app testing");
+      try {
+        const { lookAtMacosApp, describeMacosScreen } = await import(path.join(packageRoot, "mcp-server", "src", "macos-driver.js"));
+        const out = typeof flags.out === "string" ? path.resolve(flags.out) : path.join(tappHome, "shots", `macos-${Date.now()}.png`);
+        const seen = lookAtMacosApp({ appPath: positionals[0], screenshotPath: out });
+        console.log(describeMacosScreen(seen));
+        if (seen.screenshot.status === "ok") console.log(`\n📸 Screenshot: ${out}`);
+        else console.error(`⚠️ No picture: ${seen.screenshot.detail}`);
+      } catch (error) {
+        console.error(`❌ ${error.message || String(error)}`);
+        process.exit(1);
+      }
+      break;
+    }
     requireMacFor("tapp open");
     const sim = await engine.ensureBootedSim({ autoBoot: true });
     if (sim.error) {
@@ -1404,6 +1419,19 @@ switch (command) {
         else console.log(engine.formatScreen(snap.screenTitle, snap.elements));
         if (snap.scrolled && !snap.scrolled.complete) console.error(`⚠️ The page was still loading more after ${snap.scrolled.passes} scrolls — this is not the whole page.`);
         if (!snap.settled) console.error("⚠️ Page still showed a loading or changing state when the bounded wait ended.");
+      } catch (error) {
+        console.error(`❌ ${error.message || String(error)}`);
+        process.exit(1);
+      }
+      break;
+    }
+    if (platform === "macos") {
+      requireMacFor("Mac app testing");
+      try {
+        const { lookAtMacosApp, describeMacosScreen } = await import(path.join(packageRoot, "mcp-server", "src", "macos-driver.js"));
+        const seen = lookAtMacosApp({ appPath: positionals[0] });
+        if (flags.json) console.log(JSON.stringify({ platform: "macos", app: seen.app, screenTitle: seen.screenTitle, elements: seen.elements }, null, 2));
+        else console.log(describeMacosScreen(seen));
       } catch (error) {
         console.error(`❌ ${error.message || String(error)}`);
         process.exit(1);
@@ -2977,7 +3005,7 @@ Observe — look at the real app (no Tapp account or server required):
   tapp explore [target]    Autonomous exploration → findings, UI map, evidence. An observation, NOT a
                            release decision — 'tapp ci' gates a merge.
                            (--read-only <url>: never clicks, safe on production · --goal "screen": go
-                           straight to a named screen · web: --watch · --platform ios|android|web · --actions N)
+                           straight to a named screen · web: --watch · --platform ios|android|web|macos · --actions N)
   tapp look [target]       One screen: summary + screenshot (--tree adds the accessibility tree,
                            --sim screenshots the booted simulator · web: --tap TEXT · --wait-for TEXT)
                            A capture id, a capture path, or 'latest' reads a finished run instead:
@@ -3009,7 +3037,7 @@ Workspace:
   application model's default target from source: managed web is built/started/stopped, iOS is
   built + installed, Android is built to an APK + installed; otherwise it finds + builds the Xcode
   project in the current dir, or falls back to the app on the simulator), a repo dir, a
-  path/to/App.app, a bundle id, an Android app id/APK (--platform android --app-id ...), or an
+  path/to/App.app (iOS build or Mac app), a bundle id, an Android app id/APK (--platform android --app-id ...), or an
   http(s) URL. For iOS you never need to know a bundle id up front.
 
 Agent Skill (recommended — so a short “Use Tapp to test this app” prompt is enough):

@@ -155,3 +155,9 @@ test("current public baselines do not retain the retired exploration verdict or 
     assert.doesNotMatch(baseline.headline, /ship-ready|release decision: pass/i, relative);
   }
 });
+
+test("the front door names only the platforms tapp drives", () => {
+  const strip = read("browser/index.html").match(/<ul class="platform-logos"[\s\S]*?<\/ul>/)?.[0] || "";
+  assert.match(strip, /macOS/);
+  assert.doesNotMatch(strip, /Windows/, "Windows desktop is not a target (owner decision, 2026-11-25)");
+});

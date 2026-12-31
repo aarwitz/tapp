@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.35.21
+
+**Coding agents can use tapp on Mac apps, and are told so.** The driver has worked since 0.35.0, but
+none of the agent tools mentioned it or accepted a Mac app, so an agent asked to test one said tapp
+could not. `tapp_look`, `tapp_run` and `tapp_explore` now take `appPath`, a path or just a name such as
+"Chess", and `tapp look` works on a Mac app too. Looking lists the controls by the names a Flow can tap.
+
+**On iOS, any id tapp lists can be tapped.** Search boxes were listed on screen with an id and then
+reported as not found when tapped, typed into or waited for by it. Apple Maps was one.
+
+**The website no longer lists Windows.** Windows desktop is not a target; a redesign had brought the
+label back.
+
+**The README is short and opens with a film of tapp on real apps.** The detail is in
+docs/REFERENCE.md. Two dependencies with published advisories, cross-spawn and hono, are updated.
+
 ## 0.35.20
 
 **The website report stops calling remarks broken.** Notes such as a missing headline or no contact

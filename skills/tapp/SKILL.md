@@ -1,6 +1,6 @@
 ---
 name: tapp
-description: Use Tapp to see, drive, explore, and verify real application surfaces on iOS simulators, real iPhones, Android emulators/devices, or the web. Use when a user asks an agent to test an app or UI change, find bugs, inspect or screenshot a screen, exercise a journey, create a replayable flow, gather release evidence, run the deterministic Tapp gate, or check a live website, production, or a site they do not own without touching it (read-only audit). Also use when the user mentions Tapp, @aarwitz/tapp, tapp_* tools, .tapp artifacts, or asks whether agent-authored UI actually works.
+description: Use Tapp to see, drive, explore, and verify real application surfaces on iOS simulators, real iPhones, Android emulators/devices, the web, or macOS desktop apps. Use when a user asks an agent to test an app or UI change, find bugs, inspect or screenshot a screen, exercise a journey, create a replayable flow, gather release evidence, run the deterministic Tapp gate, or check a live website, production, or a site they do not own without touching it (read-only audit). Also use when the user mentions Tapp, @aarwitz/tapp, tapp_* tools, .tapp artifacts, or asks whether agent-authored UI actually works.
 ---
 
 # Tapp
@@ -21,12 +21,12 @@ screen or journey works from source inspection alone.
 | Check production or a site you do not own (never clicks) | `explore --read-only` / `tapp_explore {readOnly:true}` |
 | Read what a web page SAYS (JavaScript-rendered pages included) | `tapp look <url> --text` — `--tree` lists what you can ACT ON and carries no prose |
 | Drive a page step by step, keeping its state | `tapp session start <url>` → `tap`/`type --into`/`wait`/`tree` → `end` (`tapp_session` over MCP) |
+| Use a Mac app | `look /Applications/X.app --tree` / `tapp_look {appPath, tree:true}` for control names, then `run` / `tapp_run` a `platform: macos` Flow of `tap:` steps; `explore X.app` finds bugs |
 | Preserve a journey | `tapp_session {action:"save_flow"}`; replay it with `run` / `tapp_run` |
 | Decide whether a merge passes policy | `ci`; exploration never decides this |
 
-Prefer connected `tapp_*` MCP tools when available: they keep interactive sessions alive and return
-screenshots inline. Otherwise run Tapp from the app repository. Do not require MCP, an account, an
-API key, or a global install for the core workflow.
+Prefer connected `tapp_*` MCP tools: they keep sessions alive and return screenshots inline. Otherwise
+run Tapp from the app repository. The core workflow needs no MCP, account, API key or global install.
 
 **Use the version the project pins.** Where `.tapp/version` exists it is this project's engine, may
 be enforced, and a result from any other engine is not evidence about it — substitute it everywhere:

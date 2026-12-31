@@ -240,6 +240,46 @@ export class MacosDriver {
   }
 }
 
+/** An application by path, or by the name a person uses for it ("Chess"). Empty when not found. */
+export function resolveMacosApp(nameOrPath, { directories = ["/Applications", path.join(os.homedir(), "Applications"), "/System/Applications", "/System/Applications/Utilities"] } = {}) {
+  const wanted = String(nameOrPath || "").trim();
+  if (!wanted) return "";
+  if (isMacosAppBundle(path.resolve(wanted))) return path.resolve(wanted);
+  if (wanted.includes("/")) return "";
+  const bundle = /\.app$/i.test(wanted) ? wanted : `${wanted}.app`;
+  return directories.map((directory) => path.join(directory, bundle)).find(isMacosAppBundle) || "";
+}
+
+/** One window of a Mac app, looked at: its controls, and a picture when Screen Recording is allowed. */
+export function lookAtMacosApp({ appPath, screenshotPath = "", home, driver } = {}) {
+  if (!driver && process.platform !== "darwin") throw new Error("Mac apps can only be driven on a Mac.");
+  const resolved = driver ? appPath : resolveMacosApp(appPath);
+  if (!resolved) throw new Error(`No Mac app at or named ‘${appPath}’`);
+  const d = driver || new MacosDriver({ home });
+  d.launch(resolved);
+  const snap = d.settle();
+  // Menus are inventoried, not pressed (ADR-0010); listing them would bury the window's controls.
+  const elements = snap.elements.filter((element) => !element.inMenu && (element.label || element.id));
+  let shot = null;
+  if (screenshotPath) {
+    fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+    shot = d.screenshot(screenshotPath, snap);
+  }
+  return { platform: "macos", appPath: resolved, app: snap.app, screenTitle: snap.screen, elements, screenshot: shot };
+}
+
+/** The controls as lines an agent can copy into a Flow's `tap:`. */
+export function describeMacosScreen({ screenTitle, elements }, limit = 150) {
+  const actionable = elements.filter((element) => element.enabled && element.hittable && !element.destructive
+    && (element.clickable || element.kind === "field" || element.kind === "secureField"));
+  const texts = elements.filter((element) => element.kind === "text" && element.label !== screenTitle);
+  const lines = [`🌳 **${screenTitle}** — ${actionable.length} controls you can use`];
+  for (const element of actionable.slice(0, limit)) lines.push(`  ${element.kind}: ${element.label || element.id}`);
+  if (actionable.length > limit) lines.push(`  … and ${actionable.length - limit} more`);
+  if (texts.length) lines.push("", `Text: ${texts.slice(0, 20).map((element) => element.label).join(" · ")}`);
+  return lines.join("\n");
+}
+
 /**
  * Is this .app a macOS application or an iOS simulator build? Both are directories called
  * Something.app, and tapp is given either. A macOS bundle keeps its executable in Contents/MacOS;

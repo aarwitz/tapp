@@ -73,7 +73,7 @@ test("without a repository the Studio explains how to open one, goes inside a we
     assert.match(onboarding, /Point tapp at your app\./);
     assert.doesNotMatch(onboarding, /Upload a project folder|Connect to GitHub/);
     assert.equal(await page.locator(".hero-device").count(), 1, "the empty state shows what tapp does");
-    assert.equal(await page.locator(".platform-logos li").count(), 5, "all five supported platforms are shown");
+    assert.equal(await page.locator(".platform-logos li").count(), 4, "the four platforms tapp drives are shown");
 
     // On your own machine a URL from the prompt is a real exploration — it can stop at a sign-in
     // and ask (ADR-0009). This fixture has no sign-in, so it simply goes through.
@@ -129,12 +129,12 @@ test("a hosted Studio is the front door: a website here, everything else on your
     assert.doesNotMatch(front, /npx|terminal|coming soon/i, "nothing to copy into a terminal on the front page");
     assert.equal(await page.evaluate(() => document.scrollingElement.scrollHeight <= innerHeight), true, "the front page fits one screen");
     // Unified runtapp.com front door: "Point tapp at your app.", Docs/GitHub/npm, platform logo
-    // strip (Web, iOS, Android, macOS, Windows), and MIT footer — all fitting one screen.
+    // strip (Web, iOS, Android, macOS), and MIT footer — all fitting one screen.
     assert.match(front, /Point tapp at your app\./);
     assert.match(front, /Docs[\s\S]*GitHub[\s\S]*npm/);
     assert.match(front, /MIT licensed\./);
     const platforms = await page.locator(".platform-logos li").allInnerTexts();
-    assert.deepEqual(platforms.map((s) => s.trim()), ["Web", "iOS", "Android", "macOS", "Windows"]);
+    assert.deepEqual(platforms.map((s) => s.trim()), ["Web", "iOS", "Android", "macOS"], "Windows desktop is not a target (owner decision, 2026-11-25)");
     const desktop = page.viewportSize();
     for (const width of [320, 390, 440]) {
       await page.setViewportSize({ width, height:844 });

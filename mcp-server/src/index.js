@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { FLOW_ACTIONS, validateFlowSteps, flowVariables, normalizeFlowStep } from "./flow-runtime.js";
+import { FLOW_ACTIONS, inferFlowPlatform, validateFlowSteps, flowVariables, normalizeFlowStep } from "./flow-runtime.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -870,7 +870,7 @@ export function agentFacingElements(elements, limit = 160) {
     const roleAndType = `${element?.role || ""} ${element?.type || ""}`.toLowerCase();
     // Unlabelled input/button controls are still actionable by coordinate. Empty windows,
     // applications, groups, images and generic containers are implementation noise.
-    const actionableWithoutText = /button|link|textfield|securetext|textarea|edittext|switch|checkbox/.test(roleAndType);
+    const actionableWithoutText = /button|link|textfield|searchfield|securetext|textarea|edittext|switch|checkbox/.test(roleAndType);
     if (!semanticValues.length && !actionableWithoutText) continue;
     const frame = element?.frame || {};
     const key = JSON.stringify([
@@ -2290,7 +2290,7 @@ function elementBreakdown(elements) {
     const k = kindOf(e);
     if (has(k, "link", "rawvalue: 39") || k.trim() === "a") links++;
     else if (has(k, "button", "rawvalue: 9", "tab", "menuitem", "switch", "checkbox", "radio", "option")) buttons++;
-    else if (has(k, "textfield", "securetextfield", "edittext", "input", "textarea", "select", "combobox", "rawvalue: 49", "rawvalue: 50")) fields++;
+    else if (has(k, "textfield", "securetextfield", "edittext", "input", "textarea", "select", "combobox", "searchfield", "rawvalue: 45", "rawvalue: 49", "rawvalue: 50")) fields++;
     else if (has(k, "statictext", "rawvalue: 48", "text")) texts++;
     else if (has(k, "cell", "rawvalue: 75", "td", "th")) cells++;
     else other++;
@@ -2311,7 +2311,7 @@ export function formatScreen(screenTitle, elements, { full = false } = {}) {
     const k = `${e?.role || ""} ${e?.type || ""}`.toLowerCase();
     return Boolean(
       e?.hittable || e?.clickable ||
-      /button|link|textfield|securetext|edittext|input|textarea|select|combobox|checkbox|switch|tab|menuitem|option|radio|cell|rawvalue: (9|39|49|50|75)/.test(k) ||
+      /button|link|textfield|searchfield|securetext|edittext|input|textarea|select|combobox|checkbox|switch|tab|menuitem|option|radio|cell|rawvalue: (9|39|45|49|50|75)/.test(k) ||
       k.trim() === "a"
     );
   };
@@ -3057,11 +3057,12 @@ const server = new Server(
     // Shown to the model by MCP clients at connect time: the routing rules that keep an agent from
     // reaching for the wrong tool, in the order the mistakes actually happen.
     instructions: [
-      "Tapp gives you hands and eyes on real iOS, Android and web app surfaces. Pick the smallest operation:",
+      "Tapp gives you hands and eyes on real iOS, Android, web and macOS app surfaces. Pick the smallest operation:",
       "- see or screenshot one screen → tapp_look; what is on screen now → tapp_look / tapp_look (tree: true);",
       "- reach a named screen or drive a journey → tapp_session (action start) (+ focus) then session_act;",
       "- find bugs in an app or environment you own → tapp_explore (it clicks, types and submits; minutes);",
       "- check production or a site you do not own → tapp_explore (readOnly: true) only (read-only: never clicks);",
+      "- a Mac app → tapp_look (appPath, tree: true) for its control names, then tapp_run with an inline flow ({platform:\"macos\", app, steps:[{tap:…}]}) to press them, or tapp_explore (appPath) to find bugs; tapp_session does not drive Mac apps;",
       "- a merge decision → the CI gate (tapp ci / GitHub Action), never exploration.",
       "Results are observations with findings, coverage and evidence paths — never a score or ship verdict.",
       "inconclusive:true is not a pass; say what blocked coverage. A clean audit says the page is served without structural defects, not that the product works.",
@@ -3125,6 +3126,7 @@ server.setRequestHandler(GetPromptRequestSchema, async (request) => {
 // answers (see LEGACY_TOOLS) with a `deprecated` pointer to its replacement.
 const AUTH = { authToken: { type: "string", description: "Required when TAPP_MCP_TOKEN is set" } };
 const PLATFORM = { type: "string", enum: ["ios", "android", "web"] };
+const MAC_APP = { type: "string", description: "Mac: a macOS app by path or name, e.g. \"/Applications/Yours.app\" or \"Chess\". Runs on the person's real Mac, so use only the app they asked for" };
 const TARGET_PROPS = {
   appBundleId: { type: "string", description: "iOS: bundle id of the installed app" },
   androidAppId: { type: "string", description: "Android: application id on a connected emulator/device" },
@@ -3142,7 +3144,7 @@ export const TOOLS = [
     name: "tapp_explore",
     title: "Explore the real app (observe — never a verdict)",
     description:
-      "Autonomously explore an iOS app (appBundleId), Android app (androidAppId) or web app (url) like a tester — taps, types, " +
+      "Autonomously explore an iOS app (appBundleId), Android app (androidAppId), web app (url) or Mac app (appPath) like a tester — taps, types, " +
       "navigates — and return findings, coverage and evidence. It OBSERVES: no score, no ship verdict; the deterministic gate " +
       "(`npx -y @aarwitz/tapp@latest ci`) judges. Runs for minutes; for one screen use tapp_look, for a journey use tapp_session. " +
       "readOnly:true turns it into the read-only audit (renders and reads, never clicks, crawls `pages` same-origin pages) — the only " +
@@ -3153,7 +3155,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        ...AUTH, ...TARGET_PROPS,
+        ...AUTH, ...TARGET_PROPS, appPath: MAC_APP,
         readOnly: { type: "boolean", default: false, description: "Read-only audit of `url`: never clicks, types, submits or hovers" },
         goal: { type: "string", description: "A named screen, control or focused task to locate (source-connected) instead of exploring everything" },
         pages: { type: "integer", default: 1, minimum: 1, maximum: 200, description: "readOnly: same-origin pages to audit at most" },
@@ -3187,7 +3189,7 @@ export const TOOLS = [
     title: "See one screen",
     description:
       "The fast way (seconds) to SEE the app: with appBundleId/androidAppId it launches the installed app fresh and returns a screenshot " +
-      "plus the accessibility tree of the screen it lands on; with url it looks at one web page; with none of these it photographs whatever is on the booted simulator right now " +
+      "plus the accessibility tree of the screen it lands on; with url it looks at one web page; with appPath it opens a Mac app and returns its window and controls; with none of these it photographs whatever is on the booted simulator right now " +
       "(tree:true returns the accessibility tree instead). No exploration, no findings. Use appLaunchArgs/appLaunchEnv for a login bypass " +
       "or backend override. For a screen reached by signing in or several taps, use tapp_session. " +
       "Pass `capture` (an id, a path, or \"latest\") to read a finished run instead of a live app: its screens with the moment each " +
@@ -3197,6 +3199,7 @@ export const TOOLS = [
       properties: {
         ...AUTH,
         appBundleId: TARGET_PROPS.appBundleId, androidAppId: TARGET_PROPS.androidAppId, apkPath: TARGET_PROPS.apkPath, androidSerial: TARGET_PROPS.androidSerial,
+        appPath: MAC_APP,
         url: { type: "string", description: "Web: look at ONE page — a screenshot by default, `tree:true` for what you can act on, `text:true` for what it says. No exploration, nothing clicked." },
         text: { type: "boolean", default: false, description: "Web: return the page's visible text and its headings — what it SAYS. `tree` lists what you can ACT ON and carries no prose." },
         scroll: { type: "boolean", default: false, description: "Web: scroll a page that loads as you scroll until it stops growing, before reading it. Says if it was still growing when the bound was reached." },
@@ -3220,6 +3223,7 @@ export const TOOLS = [
       "(.tapp/tasks/*.yml, compiled then replayed), contractPath (.tapp/contracts/*.contract.ts), or scenarioPath / inline `scenario` " +
       "(multi-actor, web). A failed assertion fails the run and is reported like a finding. $TEST_EMAIL/$TEST_PASSWORD come from " +
       "testEmail/testPassword or a configured `actor`. Use tapp_explore to find bugs; use this to prove a fix or guard a regression. " +
+      "Mac apps: {platform:\"macos\", app:\"/Applications/Yours.app\", steps} — take the control names from tapp_look {appPath, tree:true}. " +
       `Steps: ${FLOW_STEP_NAMES} (e.g. {select:{field,value}} for a dropdown, {upload:{field,file}} to choose a local file, ` +
       "{login:{}} for a sign-in form, any step + optional:true). On web every acting step waits for its target, so a slow page needs " +
       "no wait_for first. tapp_validate on a bad Flow lists every step with what it proves.",
@@ -3238,8 +3242,8 @@ export const TOOLS = [
         scenarioPath: { type: "string", description: "Repo-relative Scenario (.yml/.json)" },
         scenario: { type: "object", description: "Inline Scenario instead of scenarioPath" },
         variables: { type: "object", additionalProperties: { type: "string" }, description: "Scenario: non-secret shared variable overrides" },
-        platform: { ...PLATFORM, description: "Overrides platform detection" },
-        ...TARGET_PROPS,
+        platform: { type: "string", enum: [...PLATFORM.enum, "macos"], description: "Overrides platform detection" },
+        ...TARGET_PROPS, appPath: MAC_APP,
         testEmail: { type: "string", description: "Value for $TEST_EMAIL" },
         testPassword: { type: "string", description: "Value for $TEST_PASSWORD" },
         actor: { type: "string", description: "Configured actor; resolves $TEST_EMAIL/$TEST_PASSWORD from its env-var bindings" },
@@ -3414,7 +3418,7 @@ export const TOOLS = [
     name: "tapp_session",
     title: "Drive the app step by step (persistent session)",
     description:
-      "A persistent interactive session for an iOS/Android app, an owned web URL, or a managed web target: launches once and stays up across turns. Supports concurrent multi-actor web contexts via `actor` (default 'default', reusing saved ActorStore sessions). " +
+      "A persistent interactive session for an iOS/Android app, an owned web URL, or a managed web target (not Mac apps: use tapp_look + tapp_run): launches once and stays up across turns. Supports concurrent multi-actor web contexts via `actor` (default 'default', reusing saved ActorStore sessions). " +
       "Actions: `start`, `login`, `steps` (batch Flow steps in 1 call, recorded), `script` (async Playwright body `(page, context, log, tapp)` with `tapp.locate/tap/type/steps/saveFlow/request`; local only), " +
       "`tap`, `type`, `select`, `press`, `swipe`, `back`, `open_url`, `wait`, `tree` (`full:true` for raw elements), `text`, `screenshot`, `source`, `network`, `request`, `evaluate`, " +
       "`save_flow` (writes replayable Flow with `url:` and resets recording unless `keepRecording:true`), `reset_recording`, `draft_flow`, `end`. Same-screen acts return compact deltas plus any console/4xx/5xx anomalies.",
@@ -4002,9 +4006,10 @@ async function handleTool(name, args = {}) {
     if (unauthorized) return unauthorized;
     const wantsWeb = isNonEmptyString(args.url);
     const wantsAndroid = isNonEmptyString(args.androidAppId);
-    const targets = [wantsWeb, wantsAndroid, isNonEmptyString(args.appBundleId)].filter(Boolean).length;
+    const wantsMac = isNonEmptyString(args.appPath);
+    const targets = [wantsWeb, wantsAndroid, wantsMac, isNonEmptyString(args.appBundleId)].filter(Boolean).length;
     if (targets !== 1) {
-      return errorResult("Provide exactly one of appBundleId (iOS), androidAppId (Android), or url (web)");
+      return errorResult("Provide exactly one of appBundleId (iOS), androidAppId (Android), url (web), or appPath (Mac app)");
     }
     if (args.watch === true && !wantsWeb) return errorResult("watch is currently available for web exploration only");
 
@@ -4049,6 +4054,23 @@ async function handleTool(name, args = {}) {
         baselineFindings: args.baselineFindings,
         clearData: args.clearData !== false,
         onProgress: notifyProgress("screens reached"),
+      });
+      if (r.error) return errorResult(r.error, r.details || {});
+      return richResult(r.text, r.structured);
+    }
+
+    if (wantsMac) {
+      const { resolveMacosApp } = await import("./macos-driver.js");
+      const appPath = resolveMacosApp(args.appPath);
+      if (process.platform === "darwin" && !appPath) return errorResult(`No Mac app at or named '${args.appPath}'`);
+      const r = await runQaMacos({
+        appPath: appPath || args.appPath,
+        maxActions: args.maxActions,
+        timeout: args.timeout,
+        testEmail: args.testEmail,
+        testPassword: args.testPassword,
+        baselineFindings: args.baselineFindings,
+        onProgress: notifyProgress("windows reached"),
       });
       if (r.error) return errorResult(r.error, r.details || {});
       return richResult(r.text, r.structured);
@@ -4536,8 +4558,7 @@ async function handleTool(name, args = {}) {
 
     const platform = String(
       args.platform || parsedFlow.platform ||
-      (args.androidAppId ? "android" :
-        (args.url || parsedFlow.url || /^https?:\/\//i.test(parsedFlow.app || "")) ? "web" : "ios")
+      (args.androidAppId ? "android" : args.appPath ? "macos" : args.url ? "web" : inferFlowPlatform(parsedFlow))
     ).toLowerCase();
 
     const flowToken = Date.now();
@@ -4629,6 +4650,20 @@ async function handleTool(name, args = {}) {
         run = { ...run, code: result.passed ? 0 : 1, evidenceDir };
       } catch (error) {
         return errorResult("Android Flow failed to start", { detail: error.message || String(error) });
+      }
+    } else if (platform === "macos") {
+      if (process.platform !== "darwin") return errorResult("Mac apps can only be driven on a Mac.");
+      try {
+        const { runMacosFlow } = await import("./macos-flow.js");
+        const { resolveMacosApp } = await import("./macos-driver.js");
+        const wanted = isNonEmptyString(args.appPath) ? args.appPath : parsedFlow.app;
+        const appPath = resolveMacosApp(wanted);
+        if (!appPath) return errorResult(wanted ? `No Mac app at or named '${wanted}'` : "A Mac Flow needs `app:` or appPath with the application");
+        fs.mkdirSync(evidenceDir, { recursive: true });
+        const result = await runMacosFlow({ flow: parsedFlow, appPath, logPath: flowLog, screenshotDir: evidenceDir });
+        run = { ...run, code: result.passed ? 0 : 1, evidenceDir };
+      } catch (error) {
+        return errorResult("Mac Flow failed to start", { detail: error.message || String(error) });
       }
     } else {
       return errorResult("Unsupported Flow platform", { platform });
@@ -5305,6 +5340,27 @@ async function lookAtWebPage({ url, tree = false, text = false, scroll = false, 
   }
 }
 
+/** One Mac app window: its control names (what a Flow's `tap:` takes) and its picture. */
+async function lookAtMac({ appPath, tree = false, maxWidth = 700, authToken }) {
+  const unauthorized = ensureAuthorized({ authToken });
+  if (unauthorized) return unauthorized;
+  try {
+    const { lookAtMacosApp, describeMacosScreen } = await import("./macos-driver.js");
+    const file = path.join(os.tmpdir(), `tapp-mac-${Date.now()}.jpg`);
+    const seen = lookAtMacosApp({ appPath, screenshotPath: tree ? "" : file });
+    const elements = seen.elements.map(({ kind, id, label, value, enabled, secure }) => ({ kind, id, label, enabled, ...(secure ? { secure } : value ? { value } : {}) }));
+    const note = seen.screenshot && seen.screenshot.status !== "ok" ? `\n\n⚠️ No picture: ${seen.screenshot.detail}` : "";
+    const out = richResult(`${describeMacosScreen(seen)}${note}\n\nPress these with tapp_run {flow:{platform:"macos", app:"${seen.appPath}", steps:[{tap:"<name>"}]}}.`,
+      { platform: "macos", app: seen.app, appPath: seen.appPath, screenTitle: seen.screenTitle, elements });
+    if (seen.screenshot?.status === "ok") {
+      await runCommand("sips", ["--resampleWidth", String(Math.max(200, Math.min(1400, asInteger(maxWidth, 700)))), "-s", "format", "jpeg", "-s", "formatOptions", "70", file, "--out", file], { timeoutMs: 30_000 });
+      out.content.push({ type: "image", data: fs.readFileSync(file).toString("base64"), mimeType: "image/jpeg" });
+      fs.rmSync(file, { force: true });
+    }
+    return out;
+  } catch (error) { return errorResult(error.message || String(error)); }
+}
+
 export async function routePublicTool(name, args = {}) {
   const { readOnly, goal, tree, action, ...rest } = args;
   switch (name) {
@@ -5316,6 +5372,7 @@ export async function routePublicTool(name, args = {}) {
       // A capture is a target like any other; the screen is recorded rather than live.
       if (isNonEmptyString(rest.capture)) return lookAtCapture(rest);
       if (isNonEmptyString(rest.url)) return lookAtWebPage({ ...rest, tree: tree === true });
+      if (isNonEmptyString(rest.appPath)) return lookAtMac({ ...rest, tree: tree === true });
       // An address in a field tapp_look does not have must not fall through to "photograph the
       // booted simulator": an agent once passed the live site as `target` and got an unrelated
       // iOS app back. Say which field it meant instead of answering a different question.
@@ -5362,6 +5419,7 @@ export async function routePublicTool(name, args = {}) {
       if (isNonEmptyString(rest.captureId) || isNonEmptyString(rest.runPath)) return handleTool("tapp_capture_summary", { runId: rest.captureId, runPath: rest.runPath });
       return handleTool("tapp_list_captures", rest);
     case "tapp_session": {
+      if (action === "start" && isNonEmptyString(rest.appPath)) return errorResult("tapp_session does not drive Mac apps. Use tapp_look {appPath, tree:true} for the control names, then tapp_run with an inline macos flow.");
       if (action === "start") return handleTool("tapp_session_start", rest);
       if (action === "end") return handleTool("tapp_session_end", rest);
       if (action === "save_flow") return handleTool("tapp_flow_save", rest);

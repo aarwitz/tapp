@@ -84,6 +84,7 @@ installs, returns the bundle id) → `tapp_explore {appBundleId}`.
 | "Is my app broken? Find bugs" | `tapp_explore` — `appBundleId` for iOS, `androidAppId` for Android, `url` for owned web apps; returns an observation (findings + evidence), not a ship verdict — gate a merge with the CI gate (`tapp ci` CLI / the GitHub Action) + a contract | a manual session (exploration is autonomous) |
 | "Is this live site / production / a prospect's site broken?" | `tapp_explore {readOnly:true}` (CLI `tapp explore --read-only <url> --pages N`) — read-only: dead controls, broken images/links/assets, failed requests, JS errors, mixed content, overflow; plus, as separate lists, what a person would notice and what an assistant acting for a customer meets (robots.txt, a bot check, schema.org data, controls it cannot see); writes a capture with evidence | `tapp_explore` (it clicks, types and submits) |
 | "Make this flow a repeatable test" | drive it in a session, then `tapp_session {action:"save_flow"}`; replay with `tapp_run` | re-driving it by hand every time |
+| "Open / test / click through this Mac app" | `tapp_look {appPath, tree:true}` for the control names, then `tapp_run` with an inline `platform: macos` flow; `tapp_explore {appPath}` to find bugs | `tapp_session` (it does not drive Mac apps), or saying tapp cannot |
 | "What's on screen right now?" | `tapp_look` | relaunching the app |
 | "What happened during that run?" / "show me the frame where X" | `tapp_look {capture:"latest", at:"<n\|screen>"}` | re-running the app to reproduce something already recorded |
 | "Scan a recording for something odd" | `tapp_look {capture:"latest", frames:true}` (contact sheets) | pulling frames one at a time, or sampling a handful and calling it a look |
@@ -210,7 +211,7 @@ without a coding agent, model, subscription, or API key. AI generation and `asse
 
 - iOS runs locally on a Mac with Xcode + a simulator. Android needs `adb` and a connected
   emulator/device; source builds also need JDK 17, while prebuilt APK testing does not. Web needs
-  Playwright + Chromium. `tapp doctor` reports each capability separately.
+  Playwright + Chromium. Mac apps need the Accessibility permission. `tapp doctor` reports each capability separately.
 - First tool call builds the test harness once (~2 min, cached in `~/.tapp`). `tapp doctor --install`
   prebuilds it. Switching simulators triggers an automatic rebuild.
 - The app under test must be **installed on the booted simulator** (`tapp_build { action: "install" }` builds

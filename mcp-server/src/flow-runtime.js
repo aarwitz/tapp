@@ -1,6 +1,7 @@
 // Platform-neutral pieces of Tapp's committed Flow runtime. Drivers own how an
 // action reaches a real surface; normalization, variable substitution, marker
 // output, and fail-fast semantics stay identical on every platform.
+import { isMacosAppBundle } from "./macos-driver.js";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -175,7 +176,9 @@ export function inferFlowPlatform(flow = {}) {
   const explicit = String(flow.platform || "").trim().toLowerCase();
   if (explicit) return explicit;
   const target = String(flow.url || flow.app || "").trim();
-  return /^https?:\/\//i.test(target) ? "web" : "ios";
+  if (/^https?:\/\//i.test(target)) return "web";
+  // A Mac bundle is as unambiguous as a URL: a simulator build has no Contents/MacOS.
+  return isMacosAppBundle(target) ? "macos" : "ios";
 }
 
 export function substituteFlowValue(value, vars) {

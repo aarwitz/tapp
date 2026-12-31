@@ -356,3 +356,14 @@ test("TM-1464: iOS honours optional: true like web, Android and macOS (a failed 
   const appDeath = source.indexOf("// App-death is a hard failure for any step");
   assert.ok(source.indexOf("isOptionalFlowStep(step) {") < appDeath, "an app crash is never turned into a skip");
 });
+
+test("any id the tree lists can be tapped, waited for and typed into, whatever control carries it", () => {
+  // Apple Maps' search box is a search field: the tree listed its id and every tap said not_found.
+  const tap = source.slice(source.indexOf("private func sessionTapById"), source.indexOf("private func preferVisible"));
+  assert.match(tap, /app\.searchFields/);
+  assert.match(tap, /tryTapNamed\(app\.descendants\(matching: \.any\)\)/);
+  const field = source.slice(source.indexOf("private func resolveFieldByHint"), source.indexOf("private func fieldDesc"));
+  assert.match(field, /app\.searchFields\.allElementsBoundByIndex/);
+  assert.equal(source.match(/identifier == %@ OR label == %@ OR label CONTAINS\[c\] %@/g)?.length, 2, "wait and presence checks match ids too");
+  assert.match(source, /rawValue: 45\)"\) \{ return "searchField" \}/);
+});

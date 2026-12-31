@@ -689,7 +689,7 @@ class ExplorerTests: XCTestCase {
             existedButNotHittable = true
             return false
         }
-        let queries: [XCUIElementQuery] = [app.buttons, app.staticTexts, app.cells, app.links, app.switches, app.textFields, app.secureTextFields, app.textViews]
+        let queries: [XCUIElementQuery] = [app.buttons, app.staticTexts, app.cells, app.links, app.switches, app.textFields, app.secureTextFields, app.searchFields, app.textViews]
         // TM-922: enumerate rather than subscript. subscripting a query by identifier resolves to ONE element, and
         // when a screen hidden under a full-screen cover shares the identifier XCTest aborts the run
         // with "Multiple matching elements found". Enumerating lets the visible one win.
@@ -708,6 +708,10 @@ class ExplorerTests: XCTestCase {
         for match in exactMatches where tryTap(match) { return "ok" }
         let containsMatches = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", identifier)).allElementsBoundByIndex
         for match in containsMatches where tryTap(match) { return "ok" }
+        // The tree lists every element's id, so any id it lists must be tappable, whatever kind of
+        // control carries it. Apple Maps' search box is one the typed queries above do not cover.
+        if tryTapNamed(app.descendants(matching: .any)) { return "ok" }
+        if !lastAmbiguity.isEmpty { return "ambiguous" }
         // A semantic control can exist below a SwiftUI ScrollView fold. Match Playwright's
         // scroll-into-view behavior with a small deterministic native bound; never retry the
         // action after it has fired, and never turn an absent control into a pass.
@@ -788,7 +792,8 @@ class ExplorerTests: XCTestCase {
         // Let a scroll finish before enumerating: the set of fields is read element by element,
         // and a list still gliding changes under the read.
         waitForAnimationsToSettle()
-        let fields = app.textFields.allElementsBoundByIndex + app.secureTextFields.allElementsBoundByIndex + app.textViews.allElementsBoundByIndex
+        let fields = app.textFields.allElementsBoundByIndex + app.secureTextFields.allElementsBoundByIndex
+            + app.searchFields.allElementsBoundByIndex + app.textViews.allElementsBoundByIndex
         // Read each field's three names ONCE, through the THROWING snapshot API. A bare
         // `element.identifier` re-resolves against the live tree and fails the entire run with
         // "No matches found for Element at index N" if that element has since moved or gone;
@@ -900,7 +905,7 @@ class ExplorerTests: XCTestCase {
         repeat {
             let queries: [XCUIElementQuery] = [app.buttons, app.staticTexts, app.cells, app.links, app.switches, app.textFields, app.otherElements]
             for q in queries where q.byText(target).exists { return true }
-            if app.descendants(matching: .any).matching(NSPredicate(format: "label == %@ OR label CONTAINS[c] %@", target, target)).firstMatch.exists { return true }
+            if app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ OR label == %@ OR label CONTAINS[c] %@", target, target, target)).firstMatch.exists { return true }
             Thread.sleep(forTimeInterval: 0.3)
         } while Date() < deadline
         return false
@@ -1646,7 +1651,7 @@ class ExplorerTests: XCTestCase {
         guard !target.isEmpty else { return false }
         let queries: [XCUIElementQuery] = [app.buttons, app.staticTexts, app.cells, app.links, app.switches, app.textFields, app.otherElements]
         for q in queries where q.byText(target).exists { return true }
-        return app.descendants(matching: .any).matching(NSPredicate(format: "label == %@ OR label CONTAINS[c] %@", target, target)).firstMatch.exists
+        return app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ OR label == %@ OR label CONTAINS[c] %@", target, target, target)).firstMatch.exists
     }
 
     private func elementTextContains(_ of: String, _ needle: String) -> Bool {
@@ -5530,6 +5535,7 @@ class ExplorerTests: XCTestCase {
     private func elementRole(_ type: String) -> String {
         if type.contains("rawValue: 9)") { return "button" }
         if type.contains("rawValue: 49)") { return "textField" }
+        if type.contains("rawValue: 45)") { return "searchField" }
         if type.contains("rawValue: 50)") { return "secureField" }
         if type.contains("rawValue: 52)") { return "textView" }
         if type.contains("rawValue: 48)") { return "text" }

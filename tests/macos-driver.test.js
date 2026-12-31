@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { DESTRUCTIVE_CONTROL, SYSTEM_MENU_TITLES, isMacosAppBundle, macActionableElements, normalizeMacElements } from "../mcp-server/src/macos-driver.js";
+import { DESTRUCTIVE_CONTROL, SYSTEM_MENU_TITLES, describeMacosScreen, isMacosAppBundle, lookAtMacosApp, resolveMacosApp, macActionableElements, normalizeMacElements } from "../mcp-server/src/macos-driver.js";
+import { inferFlowPlatform } from "../mcp-server/src/flow-runtime.js";
 import { isMacAuthSubmit, isMacBlankSnapshot, macMapControls, macStateHash } from "../mcp-server/src/macos-explorer.js";
 
 // A trimmed accessibility tree in the shape the Swift helper emits.
@@ -122,4 +123,37 @@ test("tapp drives a real macOS application", { skip: process.env.TAPP_MACOS_LIVE
   }
   snap = driver.settle({ includeSystemMenus: true });
   assert.equal(driver.tap("Quit Calculator", snap).status, "refused", "and it still refuses the dangerous ones");
+});
+
+test("a Mac app is found by path or by name, and an iOS build is never mistaken for one", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tapp-mac-apps-"));
+  fs.mkdirSync(path.join(dir, "Ledger.app", "Contents", "MacOS"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "Phone.app"));
+  const options = { directories: [dir] };
+  assert.equal(resolveMacosApp("Ledger", options), path.join(dir, "Ledger.app"));
+  assert.equal(resolveMacosApp(path.join(dir, "Ledger.app"), options), path.join(dir, "Ledger.app"));
+  assert.equal(resolveMacosApp("Phone", options), "");
+  assert.equal(resolveMacosApp("../Ledger", options), "");
+  assert.equal(inferFlowPlatform({ app: path.join(dir, "Ledger.app") }), "macos");
+  assert.equal(inferFlowPlatform({ app: path.join(dir, "Phone.app") }), "ios");
+});
+
+test("looking at a Mac app lists the window's controls by the names a Flow can tap", () => {
+  const driver = { launch() {}, settle: () => ({ app: "Ledger", screen: "Ledger", elements: normalizeMacElements(TREE) }) };
+  const seen = lookAtMacosApp({ appPath: "/Applications/Ledger.app", driver });
+  const text = describeMacosScreen(seen);
+  assert.match(text, /field: Email/);
+  assert.match(text, /button: Open My Ledger/);
+  assert.doesNotMatch(text, /Preferences…/, "menus are not listed as window controls");
+});
+
+test("an agent is told tapp drives Mac apps, and how", async () => {
+  const { TOOLS } = await import("../mcp-server/src/index.js");
+  for (const name of ["tapp_explore", "tapp_look", "tapp_run"]) {
+    const tool = TOOLS.find((candidate) => candidate.name === name);
+    assert.ok(tool.inputSchema.properties.appPath, `${name} takes a Mac app`);
+    assert.match(tool.description, /Mac app/, name);
+  }
+  assert.ok(TOOLS.find((tool) => tool.name === "tapp_run").inputSchema.properties.platform.enum.includes("macos"));
+  assert.match(fs.readFileSync("skills/tapp/SKILL.md", "utf8").split("---")[1], /macOS/);
 });
