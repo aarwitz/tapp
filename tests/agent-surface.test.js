@@ -36,11 +36,11 @@ test("the canonical Tapp skill is concise, discoverable, and honest", () => {
   // omits prose on purpose, nor that a session keeps page state the one-shot cannot.
   assert.ok(skill.split("\n").length < 122, "SKILL.md stays compact enough for agent context");
   assert.match(read("skills/tapp/references/commands.md"), /npx -y @aarwitz\/tapp@latest init \. --explore/);
-  for (const relative of ["skills/tapp/SKILL.md", "skills/tapp/references/commands.md", "README.md", "AGENTS.md"]) {
+  for (const relative of ["skills/tapp/SKILL.md", "skills/tapp/references/commands.md", "README.md", "docs/REFERENCE.md", "AGENTS.md"]) {
     assert.doesNotMatch(read(relative), /npx -y @aarwitz\/tapp(?!@)/, `${relative} does not let npx reuse a stale global Tapp`);
   }
-  assert.doesNotMatch(read("README.md"), /"@aarwitz\/tapp",\s*"mcp"/, "copyable MCP config uses the explicit latest tag");
-  assert.match(read("README.md"), /"@aarwitz\/tapp@latest",\s*"mcp"/);
+  assert.doesNotMatch(read("docs/REFERENCE.md"), /"@aarwitz\/tapp",\s*"mcp"/, "copyable MCP config uses the explicit latest tag");
+  assert.match(read("docs/REFERENCE.md"), /"@aarwitz\/tapp@latest",\s*"mcp"/);
   for (const relative of [
     "bin/tapp.js",
     "mcp-server/src/application-model.js",

@@ -56,13 +56,16 @@ test("public onboarding leads with the skill and keeps one-line CLI fallback", (
   assert.match(landing, /npx -y @aarwitz\/tapp@latest app\b/);
   assert.doesNotMatch(landing, /npx -y @aarwitz\/tapp(?!@)/);
   assert.doesNotMatch(landing, /@aarwitz\/tapp app \.|#quickstart/);
-  assert.match(readme, /Inspecting, focused evidence, autonomous exploration, deterministic replay, and gating[\s\S]*need no MCP server/);
-  assert.match(readme, /interactively tap, type, and record an[\s\S]*multi-step journey[\s\S]*persistent session/);
-  assert.match(readme, /only a route already observed in[\s\S]*\.tapp\/ui-map\.json[\s\S]*authorizes navigation/);
+  // The README is the short version; docs/REFERENCE.md carries the detail.
+  const reference = read("docs/REFERENCE.md");
+  assert.match(readme, /docs\/REFERENCE\.md/);
+  assert.match(reference, /Inspecting, focused evidence, autonomous exploration, deterministic replay, and gating[\s\S]*need no MCP server/);
+  assert.match(reference, /interactively tap, type, and record an[\s\S]*multi-step journey[\s\S]*persistent session/);
+  assert.match(reference, /only a route already observed in[\s\S]*\.tapp\/ui-map\.json[\s\S]*authorizes navigation/);
 });
 
 test("public Action examples use a release tag instead of a moving branch", () => {
-  for (const relative of ["README.md", "docs/scenarios.md"]) {
+  for (const relative of ["README.md", "docs/REFERENCE.md", "docs/scenarios.md"]) {
     const source = read(relative);
     assert.doesNotMatch(source, /uses:\s*aarwitz\/tapp@main/, `${relative} does not recommend a moving Action branch`);
     assert.match(source, /uses:\s*aarwitz\/tapp@v\d+\.\d+\.\d+/, `${relative} recommends a release tag`);

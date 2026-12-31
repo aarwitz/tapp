@@ -63,6 +63,7 @@ test("landing proof assets ship together", () => {
     "assets/tapp-mark.svg",
     "assets/tapp-icon.png",
     "assets/tapp-social.png",
+    "assets/tapp-demo.webp",
     "assets/tapp-film.mp4",
     "assets/tapp-film-poster.jpg",
     "assets/tapp-studio-film.mp4",
